@@ -1128,6 +1128,28 @@ def ab(a: int, *, c: int):
     }
 
     #[test]
+    fn signature_help_top_callable_keeps_fixed_parameters() {
+        let test = cursor_test(
+            r#"
+        from typing import Any
+        from ty_extensions import Top
+        from ty_extensions._internal import RegularCallableTypeOf
+
+        def callback(x: int, /, *args: Any, flag: bool, **kwargs: Any) -> None: ...
+
+        def use(f: Top[RegularCallableTypeOf[callback]]):
+            f(1, flag=<CURSOR>)
+        "#,
+        );
+
+        let result = test.signature_help().expect("Should have signature help");
+        let signature = &result.signatures[0];
+        assert_eq!(signature.parameters.len(), 2);
+        assert_eq!(signature.parameters[1].label, "flag: bool");
+        assert_eq!(signature.active_parameter, Some(1));
+    }
+
+    #[test]
     fn signature_help_generic_method_resolves_typevars() {
         let test = cursor_test(
             r#"

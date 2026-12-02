@@ -2790,6 +2790,14 @@ pub(crate) struct SignatureDisplayDetails {
 }
 
 impl<'db> Parameters<'db> {
+    /// Keep the original indices for signature help. In a top signature, the ellipsis
+    /// replaces both variadics, which can have fixed keyword-only parameters between them.
+    pub(super) fn displayed_parameters(&self) -> impl Iterator<Item = (usize, &Parameter<'db>)> {
+        self.iter().enumerate().filter(|(_, parameter)| {
+            !self.is_top() || !(parameter.is_variadic() || parameter.is_keyword_variadic())
+        })
+    }
+
     fn display_with<'a>(
         &'a self,
         db: &'db dyn Db,
@@ -2817,7 +2825,6 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
         fn display_parameters<'db>(
             display: &DisplayParameters<'_, 'db>,
             f: &mut TypeWriter<'_, '_, 'db>,
-            parameters: &[Parameter<'db>],
             arg_separator: &str,
         ) -> fmt::Result {
             let db = display.db;
@@ -2826,12 +2833,7 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
             let mut after_synthetic_unpack = false;
             let mut first = true;
 
-            for parameter in parameters {
-                if display.parameters.is_top()
-                    && (parameter.is_variadic() || parameter.is_keyword_variadic())
-                {
-                    continue;
-                }
+            for (_, parameter) in display.parameters.displayed_parameters() {
                 let is_synthetic_unpack = parameter.definition().is_none()
                     && parameter.is_variadic()
                     && parameter.has_starred_annotation();
@@ -2912,12 +2914,9 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
         let arg_separator = if multiline { ",\n    " } else { ", " };
 
         match self.parameters.kind() {
-            ParametersKind::Standard | ParametersKind::Concatenate(_) => {
-                display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
-            }
             ParametersKind::Top => {
                 if !self.parameters.is_fully_top() {
-                    display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
+                    display_parameters(self, f, arg_separator)?;
                     f.write_str(arg_separator)?;
                 }
                 f.write_str("...")?;
@@ -2928,9 +2927,8 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
                 // simplicity ...
                 f.write_str("...")?;
             }
-            ParametersKind::Gradual => {
-                // ... but otherwise display all the parameters as normal.
-                display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
+            ParametersKind::Standard | ParametersKind::Gradual | ParametersKind::Concatenate(_) => {
+                display_parameters(self, f, arg_separator)?;
             }
             ParametersKind::ParamSpec(typevar) => {
                 let parameter_name = format!("**{}", typevar.name(db));

@@ -3323,19 +3323,51 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         }
     }
 
-    /// Match a required positional prefix against an unpacked variadic with a fixed suffix.
-    /// For example, `(*str, int)` can accept an initial `int` when the repeated part is empty.
-    /// The target tail can supply any remaining suffix, so each split is a possible match.
-    fn check_unpacked_prefix(
+    /// Match the remaining positional prefix against an unpacked variadic when the target
+    /// can specialize its tail. Return the number of matched parameters and their constraints,
+    /// or `None` to continue with ordinary variadic matching.
+    fn try_match_unpacked_prefix(
         &self,
         db: &'db dyn Db,
         variadic: &Parameter<'db>,
-        suffix: &[Parameter<'db>],
-        prefix: &[Parameter<'db>],
-    ) -> ConstraintSet<'db, 'c> {
-        self.without_context_collection(|| {
-            (0..=prefix.len().min(suffix.len())).when_any(db, self.constraints, |overlap| {
-                let source = std::iter::repeat_n(variadic, prefix.len() - overlap).chain(suffix);
+        remaining_source: &[Parameter<'db>],
+        remaining_target: &[Parameter<'db>],
+    ) -> Option<(usize, ConstraintSet<'db, 'c>)> {
+        let prefix_len = remaining_target
+            .iter()
+            .take_while(|p| p.is_positional())
+            .count();
+        let suffix_len = remaining_source
+            .iter()
+            .take_while(|p| p.is_positional())
+            .count();
+        if variadic.has_starred_annotation() {
+            // A caller-owned pack can be empty or have a fixed nonzero length. Only the
+            // suffix guarantees any further positions.
+            if let Type::TypeVar(pack) = variadic.annotated_type()
+                && pack.is_typevartuple(db)
+                && !self.collects(db, pack)
+                && prefix_len > suffix_len
+            {
+                return Some((prefix_len, self.never()));
+            }
+            return None;
+        }
+
+        let prefix = &remaining_target[..prefix_len];
+        if !prefix
+            .iter()
+            .all(|p| p.is_positional_only() && !p.has_default())
+        {
+            return None;
+        }
+
+        // For example, `(*str, int)` can accept an initial `int` when the repeated part is
+        // empty. The target tail can supply any remaining suffix, so try each possible split.
+        let suffix = &remaining_source[..suffix_len];
+        let matches = self.without_context_collection(|| {
+            (0..=prefix_len.min(suffix_len)).when_any(db, self.constraints, |overlap| {
+                let source = std::iter::repeat_n(variadic, prefix_len - overlap).chain(suffix);
                 prefix
                     .iter()
                     .zip(source)
@@ -3343,7 +3375,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                         self.check_type_pair(db, target.annotated_type(), source.annotated_type())
                     })
             })
-        })
+        });
+        Some((prefix_len, matches))
     }
 
     fn check_signature_pair_inner(
@@ -4412,7 +4445,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
 
             match next_parameter {
                 EitherOrBoth::Left(source_parameter) => {
-                    if source_parameter.is_variadic()
+                    if !specialize_target_tail
+                        && source_parameter.is_variadic()
                         && source_parameter.has_starred_annotation()
                         && let Type::TypeVar(typevartuple) = source_parameter.annotated_type()
                         && typevartuple.is_typevartuple(db)
@@ -4557,31 +4591,22 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             | ParameterKind::PositionalOrKeyword { .. },
                         ) => {
                             if specialize_target_tail
-                                && source_has_unpacked_suffix
-                                && !source_param.has_starred_annotation()
-                            {
-                                let prefix = &target_parameters.as_slice()
-                                    [target_index..target_parameters.positional().count()];
-                                if prefix
-                                    .iter()
-                                    .all(|p| p.is_positional_only() && !p.has_default())
-                                {
-                                    let remaining = parameters.source_iter.as_slice();
-                                    let suffix_len =
-                                        remaining.iter().take_while(|p| p.is_positional()).count();
-                                    let matches = self.check_unpacked_prefix(
+                                && (source_has_unpacked_suffix
+                                    || source_param.has_starred_annotation())
+                                && let Some((matched, constraints)) = self
+                                    .try_match_unpacked_prefix(
                                         db,
                                         source_param,
-                                        &remaining[..suffix_len],
-                                        prefix,
-                                    );
-                                    result.intersect(db, self.constraints, matches);
-                                    for _ in 1..prefix.len() {
-                                        parameters.next_target();
-                                    }
-                                    target_index += prefix.len();
-                                    continue;
+                                        parameters.source_iter.as_slice(),
+                                        &target_parameters.as_slice()[target_index..],
+                                    )
+                            {
+                                result.intersect(db, self.constraints, constraints);
+                                for _ in 1..matched {
+                                    parameters.next_target();
                                 }
+                                target_index += matched;
+                                continue;
                             }
                             if !check_types(
                                 &mut result,

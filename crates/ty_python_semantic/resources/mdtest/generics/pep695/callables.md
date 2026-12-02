@@ -484,8 +484,8 @@ def _(prefixed: Top[Callable[Concatenate[int, ...], None]], unrestricted: Top[Ca
     replace_prefix(unrestricted)  # error: [invalid-argument-type]
 ```
 
-An arbitrary parameter list can be empty. Even when the first parameter's type is `Any`,
-the guard still requires a positional parameter, so the negative branch is reachable.
+An arbitrary parameter list can be empty. Even when the first parameter's type is `Any`, the guard
+still requires a positional parameter, so the negative branch is reachable.
 
 ```py
 def forward[**P](f: Callable[P, None], guard: Callable[[object], TypeIs[Callable[Concatenate[Any, ...], None]]]):

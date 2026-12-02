@@ -1062,15 +1062,9 @@ fn displayed_parameters_for_signature<'db>(
             let mut displayed_parameters = Vec::new();
             let mut parameter_to_displayed_parameter_mapping = vec![None; parameters.len()];
 
-            for (parameter_index, parameter) in parameters.iter().enumerate() {
-                // The ellipsis in a top signature replaces both variadics. Fixed keyword-only
-                // parameters after the variadic still have entries in the display details.
-                if parameters.is_top()
-                    && (parameter.is_variadic() || parameter.is_keyword_variadic())
-                {
-                    continue;
-                }
-                let displayed_index = displayed_parameters.len();
+            for (displayed_index, (parameter_index, parameter)) in
+                parameters.displayed_parameters().enumerate()
+            {
                 let Some(range) = display_details
                     .parameter_ranges
                     .get(displayed_index)

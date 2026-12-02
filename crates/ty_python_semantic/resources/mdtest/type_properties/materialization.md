@@ -308,8 +308,8 @@ def _(top: Top[GradualParams], bottom: Bottom[GradualParams]) -> None:
     reveal_type(bottom)  # revealed: (*args: object, **kwargs: object) -> int
 ```
 
-Both materializations preserve explicit parameters and materialize their types contravariantly.
-The top materialization permits no calls because the gradual tail could require additional arguments.
+Both materializations preserve explicit parameters and materialize their types contravariantly. The
+top materialization permits no calls because the gradual tail could require additional arguments.
 
 ```py
 from typing import Concatenate
@@ -358,8 +358,8 @@ static_assert(not is_assignable_to(Top[IntPrefix], LongerPrefix))
 static_assert(not is_assignable_to(Top[Callable[..., str]], IntPrefix))
 ```
 
-An unpacked tuple can supply part of the prefix from its fixed suffix. For example, both
-`suffix(1)` and `suffix("s", 1)` are valid calls.
+An unpacked tuple can supply part of the prefix from its fixed suffix. For example, both `suffix(1)`
+and `suffix("s", 1)` are valid calls.
 
 ```py
 def suffix(*args: *tuple[*tuple[str, ...], int]) -> str:
@@ -373,11 +373,14 @@ static_assert(is_subtype_of(Suffix, Top[Callable[Concatenate[str, int, ...], str
 static_assert(not is_subtype_of(Suffix, Top[LongerPrefix]))
 ```
 
-An unknown pack, on the other hand, could have a fixed nonzero length.
+An unknown pack could be empty or have a fixed nonzero length. A parameter before the pack always
+occupies the first position. A parameter after the pack might occur later.
 
 ```py
 def packed[*Ts]():
+    static_assert(is_subtype_of(Callable[[int, *Ts], str], Top[IntPrefix]))
     static_assert(not is_subtype_of(Callable[[*Ts, int], str], Top[IntPrefix]))
+    static_assert(not is_subtype_of(Callable[[*Ts], str], Top[Callable[Concatenate[Any, ...], str]]))
 ```
 
 The bottom materialization accepts `other="two"` with `value` omitted, or any number of positional
@@ -436,8 +439,8 @@ static_assert(not is_subtype_of(TopCallable, RegularCallableTypeOf[takes_objects
 
 ## Overloads covering a union in a callable prefix
 
-The overloads together accept every member of the union. They cover the top materialization
-because the tail can be empty. Other materializations can require additional parameters.
+The overloads together accept every member of the union. They cover the top materialization because
+the tail can be empty. Other materializations can require additional parameters.
 
 ```py
 from typing import Callable, Concatenate, Protocol, overload
