@@ -612,7 +612,7 @@ impl<'db> CallableSignature<'db> {
         target.iter().any(|signature| {
             signature.supports_overload_aggregation(db, TypeVarSet::None)
                 && signature
-                    .single_required_positional_parameter_type()
+                    .unary_overload_target_type()
                     .is_some_and(Type::is_union)
         }) && self
             .iter()
@@ -1160,7 +1160,7 @@ impl<'db> Signature<'db> {
     /// (It permits no calls, and has return type `object`.)
     fn is_top(&self) -> bool {
         self.return_ty.is_object()
-            && self.parameters.is_top()
+            && self.parameters.is_fully_top()
             && self.receiver_constraints().is_none()
     }
 
@@ -1406,6 +1406,21 @@ impl<'db> Signature<'db> {
                 Some(parameter.annotated_type())
             }
             _ => None,
+        }
+    }
+
+    /// A unary overload set can also cover a single positional-only prefix when
+    /// the target's remaining parameters can be empty.
+    fn unary_overload_target_type(&self) -> Option<Type<'db>> {
+        match self.parameters.as_slice() {
+            [parameter, _, _]
+                if (self.parameters.is_top() || self.parameters.is_gradual())
+                    && parameter.is_positional_only()
+                    && !parameter.has_default() =>
+            {
+                Some(parameter.annotated_type())
+            }
+            _ => self.single_required_positional_parameter_type(),
         }
     }
 
@@ -2626,7 +2641,12 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             return None;
         }
 
-        let other_parameter_type = target_signature.single_required_positional_parameter_type()?;
+        // For subtyping, unary overloads would have to cover every materialization
+        // of a gradual tail, including signatures with additional required parameters.
+        if target_signature.parameters.is_gradual() && !self.relation.is_assignability() {
+            return None;
+        }
+        let other_parameter_type = target_signature.unary_overload_target_type()?;
         // Keep this aggregate path narrowly scoped to unary target callables whose parameter
         // domain is an explicit union.
         //
@@ -3137,9 +3157,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             result
         };
         let when = checker.with_signature_recursion_guard(source, target, || {
-            // A target that permits no calls imposes no receiver requirements. Still compare
+            // A top target without fixed parameters imposes no receiver requirements. Still compare
             // return types so that their constraints contribute to inference.
-            if target.parameters.is_top() {
+            if target.parameters.is_fully_top() {
                 return check_parameters_and_return();
             }
 
@@ -3301,6 +3321,29 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         } else {
             self.check_type_pair(db, source.return_ty, target)
         }
+    }
+
+    /// Match a required positional prefix against an unpacked variadic with a fixed suffix.
+    /// For example, `(*str, int)` can accept an initial `int` when the repeated part is empty.
+    /// The target tail can supply any remaining suffix, so each split is a possible match.
+    fn check_unpacked_prefix(
+        &self,
+        db: &'db dyn Db,
+        variadic: &Parameter<'db>,
+        suffix: &[Parameter<'db>],
+        prefix: &[Parameter<'db>],
+    ) -> ConstraintSet<'db, 'c> {
+        self.without_context_collection(|| {
+            (0..=prefix.len().min(suffix.len())).when_any(db, self.constraints, |overlap| {
+                let source = std::iter::repeat_n(variadic, prefix.len() - overlap).chain(suffix);
+                prefix
+                    .iter()
+                    .zip(source)
+                    .when_all(db, self.constraints, |(target, source)| {
+                        self.check_type_pair(db, target.annotated_type(), source.annotated_type())
+                    })
+            })
+        })
     }
 
     fn check_signature_pair_inner(
@@ -3563,29 +3606,29 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let mut keyword_collision_checks = true;
         let source_is_gradual = source_parameters.is_gradual();
         let target_is_gradual = target_parameters.is_gradual();
+        let target_is_top = target_parameters.is_top();
         // A bottom-materialized gradual tail accepts arbitrary positional and keyword arguments.
         // Its fixed parameters can bind the same calls as in the original signature.
         let match_variadic_prefix = source_is_gradual
             || target_is_gradual
+            || target_is_top
             || source_parameters.has_unrestricted_variadics(db);
-        let specialize_target_tail = target_is_gradual && self.relation.is_assignability();
-        // Keep every fixed parameter for both keyword collisions and ordinary matching. A
-        // gradual target can specialize its tail to the source's remaining parameters. Strict
-        // subtyping must also hold when the tail accepts unrestricted arguments.
-        let gradual_target = (target_is_gradual
-            && !(specialize_target_tail && target_parameters.is_fully_gradual()))
-        .then(|| {
-            if specialize_target_tail {
-                target_parameters.without_variadics()
-            } else {
-                target_parameters.with_unrestricted_variadics()
-            }
-        });
+        // A top target includes every choice of tail, so it suffices to match its fixed
+        // parameters. The same holds for assignability to a gradual target. Subtyping
+        // a gradual target must also work when the tail accepts arbitrary arguments.
+        let specialize_target_tail =
+            target_is_top || (target_is_gradual && self.relation.is_assignability());
+        let normalized_target = if specialize_target_tail {
+            (!target_parameters.is_fully_gradual() && !target_parameters.is_fully_top())
+                .then(|| target_parameters.without_variadics())
+        } else {
+            target_is_gradual.then(|| target_parameters.with_unrestricted_variadics())
+        };
         if (target_parameters.is_standard()
             && (source_has_unpacked_suffix || target_has_unpacked_suffix || match_variadic_prefix))
-            || gradual_target.is_some()
+            || normalized_target.is_some()
         {
-            let target_parameters = gradual_target.as_ref().unwrap_or(&target_parameters);
+            let target_parameters = normalized_target.as_ref().unwrap_or(&target_parameters);
             let target_variadic = target_parameters.variadic();
             let keyword_variadic = target_parameters.keyword_variadic();
             let positional_count = target_parameters.positional().count();
@@ -3703,9 +3746,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             }
         };
 
-        // The top signature is supertype of (and assignable from) all other signatures. It is a
-        // subtype of no signature except itself, and assignable only to the gradual signature.
-        if target_parameters.is_top() {
+        if target_parameters.is_fully_top() {
             return result;
         }
 
@@ -3718,6 +3759,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             // early. We also need to compare the return types here so a return-type mismatch still
             // preserves the inferred ParamSpec binding.
             match (source_paramspec, target_paramspec) {
+                // For a caller-owned ParamSpec, compare just its fixed parameters below.
+                (Some((_, tail)), None) if target_is_top && !self.collects(db, tail) => {}
+
                 // self: `P`
                 // other: `P`
                 (Some(([], source_bound_typevar)), Some(([], target_bound_typevar))) => {
@@ -4036,7 +4080,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                                         ParameterKind::Variadic { .. },
                                         ParameterKind::PositionalOnly { .. }
                                         | ParameterKind::PositionalOrKeyword { .. },
-                                    ) => {
+                                    ) if !source_parameters.is_top() => {
                                         if !check_types(
                                             &mut result,
                                             target_param.annotated_type(),
@@ -4126,6 +4170,13 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                         let mut target_index = 0usize;
                         while let Some(next_parameter) = parameters.next() {
                             match next_parameter {
+                                // The top tail can absorb any remaining source prefix. Keep
+                                // the tail and any fixed keyword parameters as a bound on P.
+                                EitherOrBoth::Both(_, target_param)
+                                    if target_is_top && target_param.is_variadic() =>
+                                {
+                                    break;
+                                }
                                 EitherOrBoth::Left(_) => {
                                     return self.never();
                                 }
@@ -4205,6 +4256,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     let (_, target_params) = parameters.into_remaining();
                     let target_params =
                         target_parameters.with_transformed_parameters(target_params.cloned());
+                    if target_params.is_fully_top() {
+                        return result;
+                    }
                     let upper = Type::Callable(CallableType::paramspec_value_from_signatures(
                         db,
                         CallableSignature::single(
@@ -4232,17 +4286,10 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             return result;
         }
 
-        if source_parameters.is_top() {
-            if target_is_gradual {
-                return if self.relation == TypeRelation::Assignability {
-                    result
-                } else {
-                    self.never()
-                };
-            }
+        if source_parameters.is_top() && !specialize_target_tail {
             if let Some(context) = self.report_context() {
                 context.push(ErrorContext::TopCallableAssignedToNonTop {
-                    return_type: source.return_ty,
+                    callable: Type::Callable(CallableType::single(db, source.clone())),
                 });
             }
             return self.never();
@@ -4255,7 +4302,12 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             {
                 return result;
             }
-            if source_is_gradual && !self.relation.is_assignability() {
+            if source_parameters.is_top()
+                || (target_is_top && source_is_gradual && !self.relation.is_assignability())
+            {
+                // The source tail may be empty, so it cannot supply any fixed target parameters.
+                source_parameters = source_parameters.without_variadics();
+            } else if source_is_gradual && !self.relation.is_assignability() {
                 if target_is_gradual && matches!(self.relation, TypeRelation::Redundancy { .. }) {
                     source_parameters = source_parameters.with_unrestricted_variadics();
                 } else {
@@ -4263,11 +4315,11 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     return self.never();
                 }
             }
-            if let Some(parameters) = gradual_target {
+            if let Some(parameters) = normalized_target {
                 target_parameters = parameters;
                 if specialize_target_tail
                     && let Some((prefix, tail)) = source_parameters.as_paramspec_with_prefix()
-                    && !tail.is_inferable(db, self.inferable)
+                    && (target_is_top || !tail.is_inferable(db, self.inferable))
                 {
                     // Only the fixed prefix of a caller-owned ParamSpec is guaranteed.
                     source_parameters = Parameters::standard(prefix.iter().cloned());
@@ -4504,6 +4556,33 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             ParameterKind::PositionalOnly { .. }
                             | ParameterKind::PositionalOrKeyword { .. },
                         ) => {
+                            if specialize_target_tail
+                                && source_has_unpacked_suffix
+                                && !source_param.has_starred_annotation()
+                            {
+                                let prefix = &target_parameters.as_slice()
+                                    [target_index..target_parameters.positional().count()];
+                                if prefix
+                                    .iter()
+                                    .all(|p| p.is_positional_only() && !p.has_default())
+                                {
+                                    let remaining = parameters.source_iter.as_slice();
+                                    let suffix_len =
+                                        remaining.iter().take_while(|p| p.is_positional()).count();
+                                    let matches = self.check_unpacked_prefix(
+                                        db,
+                                        source_param,
+                                        &remaining[..suffix_len],
+                                        prefix,
+                                    );
+                                    result.intersect(db, self.constraints, matches);
+                                    for _ in 1..prefix.len() {
+                                        parameters.next_target();
+                                    }
+                                    target_index += prefix.len();
+                                    continue;
+                                }
+                            }
                             if !check_types(
                                 &mut result,
                                 target_param.annotated_type(),
@@ -4998,8 +5077,8 @@ pub(crate) enum ParametersKind<'db> {
     /// [the typing specification]: https://typing.python.org/en/latest/spec/callables.html#meaning-of-in-callable
     Gradual,
 
-    /// Represents the "top" parameters: top materialization of Gradual parameters, or infinite
-    /// union of all possible parameter signatures.
+    /// The top materialization of a gradual parameter list. Every choice of variadic
+    /// parameters is possible, but the fixed parameters are shared by all choices.
     Top,
 
     /// Represents a parameter list containing a `ParamSpec` as the _only_ parameter.
@@ -5242,7 +5321,7 @@ impl<'db> Parameters<'db> {
     /// Return a copy of this parameter list with the given prefix parameters.
     fn with_prefix(&self, prefix_parameters: impl IntoIterator<Item = Parameter<'db>>) -> Self {
         let mut prefix_parameters = prefix_parameters.into_iter().collect::<Vec<_>>();
-        if prefix_parameters.is_empty() || self.is_top() {
+        if prefix_parameters.is_empty() {
             return self.clone();
         }
 
@@ -5264,7 +5343,7 @@ impl<'db> Parameters<'db> {
                 ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
             }
             ParametersKind::Concatenate(tail) => ParametersKind::Concatenate(tail),
-            ParametersKind::Top => return self.clone(),
+            ParametersKind::Top => ParametersKind::Top,
         };
 
         prefix_parameters.extend(self.iter().cloned());
@@ -5391,6 +5470,11 @@ impl<'db> Parameters<'db> {
 
     pub(crate) fn is_top(&self) -> bool {
         matches!(self.data.kind, ParametersKind::Top)
+    }
+
+    /// Only a top parameter list without fixed parameters includes every signature.
+    pub(super) fn is_fully_top(&self) -> bool {
+        self.is_top() && self.len() == 2
     }
 
     /// Returns whether this is the bottom parameter list, `(*args: object, **kwargs: object)`,
@@ -5697,8 +5781,8 @@ impl<'db> Parameters<'db> {
             && self.is_gradual()
         {
             match materialization_kind {
-                // A gradual tail may require additional arguments, so no call is guaranteed.
-                MaterializationKind::Top => return Self::top(),
+                MaterializationKind::Top if self.is_fully_gradual() => return Self::top(),
+                MaterializationKind::Top => ParametersKind::Top,
                 MaterializationKind::Bottom if self.is_fully_gradual() => return Self::bottom(),
                 // Materializing the parameter types below turns the gradual variadics into
                 // `*object, **object` and retains any explicit parameters.
@@ -5729,7 +5813,17 @@ impl<'db> Parameters<'db> {
         let type_mapping = type_mapping.flip();
         let value: Box<[_]> = self
             .iter()
-            .map(|param| param.apply_type_mapping_impl(db, &type_mapping, tcx, visitor))
+            .map(|param| {
+                // As in `Parameters::top`, permissive placeholders let argument matching
+                // check the fixed parameters independently of the unknown tail.
+                if kind == ParametersKind::Top
+                    && (param.is_variadic() || param.is_keyword_variadic())
+                {
+                    param.clone().with_annotated_type(Type::object())
+                } else {
+                    param.apply_type_mapping_impl(db, &type_mapping, tcx, visitor)
+                }
+            })
             .collect();
         let parameters = Self::new(value, kind);
         if matches!(type_mapping, TypeMapping::FreshenBoundTypeVars { .. })

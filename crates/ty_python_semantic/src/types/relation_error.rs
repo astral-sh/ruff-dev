@@ -16,6 +16,9 @@ use crate::types::tuple::TupleLength;
 use crate::types::{DisplaySettings, Type, TypedDictType};
 use crate::{FxOrderSet, ProgramEnvironment};
 
+pub(super) const TOP_CALLABLE_EXPLANATION: &str =
+    "The `...` can represent any remaining parameters, including additional required arguments";
+
 /// The relation explained by a diagnostic node, independently of the checker that owns the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ErrorRelation {
@@ -198,7 +201,7 @@ pub(crate) enum ErrorContext<'db> {
     MissingVariadicPositionalParameter,
     MissingVariadicKeywordParameter,
     TopCallableAssignedToNonTop {
-        return_type: Type<'db>,
+        callable: Type<'db>,
     },
     ParameterNameMismatch {
         source_name: Name,
@@ -601,12 +604,12 @@ impl<'db> ErrorContext<'db> {
             Self::MissingVariadicKeywordParameter => {
                 "the signature must accept arbitrary keyword arguments".to_string()
             }
-            Self::TopCallableAssignedToNonTop { return_type } => {
+            Self::TopCallableAssignedToNonTop { callable } => {
                 help_messages.insert(HelpMessages::TopCallableExplanation);
                 format!(
-                    "Object of type `Top[(...) -> {}]` is not safe to call; \
+                    "Object of type `{}` is not safe to call; \
                     its signature is not known",
-                    return_type.display(db, env)
+                    callable.display(db, env)
                 )
             }
             Self::ParameterNameMismatch {
@@ -791,11 +794,7 @@ impl<'db> HelpMessages<'db> {
                     mapping_type = mapping_target.display(db, env)
                 ));
             }
-            HelpMessages::TopCallableExplanation => diag.help(
-                "This type includes all possible parameter sets, \
-                so it cannot safely be called \
-                because there is no valid set of arguments for it",
-            ),
+            HelpMessages::TopCallableExplanation => diag.help(TOP_CALLABLE_EXPLANATION),
             HelpMessages::ConsiderAddingADefaultValue { parameter_name } => match parameter_name {
                 Some(name) => {
                     diag.help(format_args!("Parameter `{name}` must have a default value"));

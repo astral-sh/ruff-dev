@@ -308,9 +308,8 @@ def _(top: Top[GradualParams], bottom: Bottom[GradualParams]) -> None:
     reveal_type(bottom)  # revealed: (*args: object, **kwargs: object) -> int
 ```
 
-Explicit parameters still constrain calls to the bottom materialization. Their types materialize
-contravariantly. The top materialization permits no calls because the gradual tail could require
-additional arguments.
+Both materializations preserve explicit parameters and materialize their types contravariantly.
+The top materialization permits no calls because the gradual tail could require additional arguments.
 
 ```py
 from typing import Concatenate
@@ -326,15 +325,59 @@ def fixed_parameters(bottom: Bottom[Handle], top: Top[Handle]) -> None:
     reveal_type(bottom)
     bottom(object(), flag=True)  # ok
     bottom(object())  # error: [missing-argument]
+    reveal_type(top)  # revealed: Top[(value: Never, /, name: str = "", *, flag: Never, ...) -> int]
     top(object(), flag=True)  # error: [call-to-function-with-unknown-signature]
 
 static_assert(is_assignable_to(Bottom[Handle], Handle))
 static_assert(is_assignable_to(Handle, Bottom[Handle]))
 static_assert(is_subtype_of(Bottom[Handle], Handle))
 static_assert(not is_subtype_of(Handle, Bottom[Handle]))
+static_assert(is_subtype_of(Handle, Top[Handle]))
 
-def positional_prefix(bottom: Bottom[Callable[Concatenate[int, ...], str]]) -> None:
+type IntPrefix = Callable[Concatenate[int, ...], str]
+type LongerPrefix = Callable[Concatenate[int, str, ...], str]
+
+def positional_prefix(bottom: Bottom[IntPrefix], top: Top[IntPrefix]) -> None:
     reveal_type(bottom)  # revealed: (int, /, *args: object, **kwargs: object) -> str
+    reveal_type(top)  # revealed: Top[(int, /, ...) -> str]
+    top()  # error: [call-to-function-with-unknown-signature]
+    top(1)  # error: [call-to-function-with-unknown-signature]
+```
+
+The top materialization includes signatures with additional required parameters. A longer prefix
+guarantees more positional parameters, but a shorter prefix cannot guarantee those extra positions.
+
+```py
+static_assert(is_subtype_of(Callable[[object, str], str], Top[IntPrefix]))
+static_assert(not is_subtype_of(Callable[[str], str], Top[IntPrefix]))
+static_assert(not is_subtype_of(Callable[[], str], Top[IntPrefix]))
+static_assert(is_subtype_of(IntPrefix, Top[IntPrefix]))
+static_assert(is_subtype_of(Top[LongerPrefix], Top[IntPrefix]))
+static_assert(not is_subtype_of(Top[IntPrefix], Top[LongerPrefix]))
+static_assert(not is_assignable_to(Top[IntPrefix], LongerPrefix))
+static_assert(not is_assignable_to(Top[Callable[..., str]], IntPrefix))
+```
+
+An unpacked tuple can supply part of the prefix from its fixed suffix. For example, both
+`suffix(1)` and `suffix("s", 1)` are valid calls.
+
+```py
+def suffix(*args: *tuple[*tuple[str, ...], int]) -> str:
+    return ""
+
+type Suffix = RegularCallableTypeOf[suffix]
+
+static_assert(is_subtype_of(Suffix, Top[IntPrefix]))
+static_assert(is_assignable_to(Suffix, IntPrefix))
+static_assert(is_subtype_of(Suffix, Top[Callable[Concatenate[str, int, ...], str]]))
+static_assert(not is_subtype_of(Suffix, Top[LongerPrefix]))
+```
+
+An unknown pack, on the other hand, could have a fixed nonzero length.
+
+```py
+def packed[*Ts]():
+    static_assert(not is_subtype_of(Callable[[*Ts, int], str], Top[IntPrefix]))
 ```
 
 The bottom materialization accepts `other="two"` with `value` omitted, or any number of positional
@@ -389,6 +432,36 @@ def takes_objects(*args: object, **kwargs: object) -> object:
     pass
 
 static_assert(not is_subtype_of(TopCallable, RegularCallableTypeOf[takes_objects]))
+```
+
+## Overloads covering a union in a callable prefix
+
+The overloads together accept every member of the union. They cover the top materialization
+because the tail can be empty. Other materializations can require additional parameters.
+
+```py
+from typing import Callable, Concatenate, Protocol, overload
+from typing_extensions import TypeIs, assert_never
+from ty_extensions import Top, static_assert
+from ty_extensions._internal import is_assignable_to, is_subtype_of
+
+class Callback(Protocol):
+    @overload
+    def __call__(self, x: int, /) -> bool: ...
+    @overload
+    def __call__(self, x: str, /) -> bool: ...
+
+Prefix = Callable[Concatenate[int | str, ...], bool]
+
+static_assert(is_subtype_of(Callback, Top[Prefix]))
+static_assert(is_assignable_to(Callback, Prefix))
+static_assert(not is_subtype_of(Callback, Prefix))
+static_assert(not is_subtype_of(Callback, Top[Callable[Concatenate[int | bytes, ...], bool]]))
+static_assert(not is_subtype_of(Callback, Top[Callable[Concatenate[int | str, ...], str]]))
+
+def _(callback: Callback, guard: Callable[[object], TypeIs[Prefix]]):
+    if not guard(callback):
+        assert_never(callback)
 ```
 
 ## Bottom callable assignability

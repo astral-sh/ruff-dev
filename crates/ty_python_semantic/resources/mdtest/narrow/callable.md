@@ -127,6 +127,23 @@ def resolve(value: str):
         reveal_type(value())  # revealed: object
 ```
 
+When a top callable has a fixed prefix, its return type only constrains calls that match that
+prefix. Here the guard tells us what happens when the first argument is an integer.
+
+```py
+from typing import Concatenate, Protocol
+from typing_extensions import TypeIs
+
+class Callback(Protocol):
+    def __call__(self, value: object = ..., /) -> object: ...
+
+def _(f: Callback, guard: Callable[[object], TypeIs[Callable[Concatenate[int, ...], int]]]):
+    if guard(f):
+        reveal_type(f(1))  # revealed: int
+        reveal_type(f("s"))  # revealed: object
+        reveal_type(f())  # revealed: object
+```
+
 ## Narrowing with named expressions (walrus operator)
 
 When `callable()` is used with a named expression, the target of the named expression should be

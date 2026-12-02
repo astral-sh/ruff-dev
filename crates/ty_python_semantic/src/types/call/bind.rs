@@ -69,6 +69,7 @@ use crate::types::known_instance::{
     FieldInstance, InternedConstraintSetSolution, MethodWrapper, MethodWrapperKind,
 };
 use crate::types::protocol_class::has_all_protocol_members_defined;
+use crate::types::relation_error::TOP_CALLABLE_EXPLANATION;
 use crate::types::signatures::{
     CallableSignature, Parameter, ParameterDisplayName, ParameterKind, Parameters, ParametersKind,
     PartialApplication,
@@ -583,11 +584,9 @@ impl<'db> BindingsElement<'db> {
 
     /// Filter bindings in an intersection once at least one binding succeeded.
     ///
-    /// We keep successful bindings, and also keep top-callable failures. Top callables contribute
-    /// useful return-type information (e.g. `Awaitable[object]`) for narrowed intersections like
-    /// `f: KnownCallable & Top[Callable[..., Awaitable[object]]]`, even though the top-callable
-    /// call itself is unsafe. (We know that somewhere in the infinite-union of the top callable,
-    /// there is a callable with the right parameters to match the call.)
+    /// A top callable can constrain the return type when another binding accepts the call.
+    /// Its unknown parameters can match any remaining arguments, but its fixed parameters
+    /// still have to match.
     ///
     /// Likewise, a narrowed class can provide a more specific constructor signature than `type[T]`.
     /// Even when the `type[T]` constructor rejects the arguments, its return type still constrains
@@ -596,7 +595,10 @@ impl<'db> BindingsElement<'db> {
         if self.is_intersection() && self.as_result(db).is_ok() {
             self.items.retain(|item| {
                 item.as_result(db).is_ok()
-                    || item.error_priority(db) == CallErrorPriority::TopCallable
+                    || item
+                        .callable()
+                        .matching_overloads()
+                        .any(|(_, overload)| overload.signature.parameters().is_top())
                     || item.as_constructor().is_some_and(|constructor| {
                         matches!(constructor.constructed_instance_type(), Type::TypeVar(_))
                     })
@@ -10232,7 +10234,9 @@ impl<'db> Binding<'db> {
         if parameters.is_top() {
             self.errors
                 .push(BindingError::CalledTopCallable(self.signature_type));
-            return;
+            if parameters.is_fully_top() {
+                return;
+            }
         }
 
         if matches!(parameters.kind(), ParametersKind::Gradual)
@@ -10266,6 +10270,14 @@ impl<'db> Binding<'db> {
         );
         checker.check_argument_types(constraints);
         (self.inferable_typevars, self.inference, self.return_ty) = checker.finish();
+
+        // A mismatch rules out this signature in an intersection. Report only the unknown
+        // signature, since supplying the fixed parameters still wouldn't make the call safe.
+        if parameters.is_top() && self.has_errors_affecting_overload_resolution() {
+            self.errors
+                .retain(|error| !error.affects_overload_resolution());
+            self.mark_as_unmatched_overload();
+        }
     }
 
     fn check_keyword_unpack_key_types(
@@ -11140,9 +11152,7 @@ pub(crate) enum BindingError<'db> {
     /// This overload binding of the callable does not match the arguments.
     // TODO: We could expand this with an enum to specify why the overload is unmatched.
     UnmatchedOverload,
-    /// The callable type is a top materialization (e.g., `Top[Callable[..., object]]`), which
-    /// represents the infinite union of all callables. While such types *are* callable (they pass
-    /// `callable()`), any specific call should fail because we don't know the actual signature.
+    /// The callable has a top-materialized signature, which can require additional arguments.
     CalledTopCallable(Type<'db>),
     /// The `@dataclass` decorator was applied to an invalid target.
     InvalidDataclassApplication(InvalidDataclassTarget),
@@ -11987,10 +11997,7 @@ impl<'db> BindingError<'db> {
                         "Object of type `{callable_ty_display}` is not safe to call; \
                         its signature is not known"
                     ));
-                    diag.info(
-                        "This type includes all possible callables, so it cannot safely be called \
-                        because there is no valid set of arguments for it",
-                    );
+                    diag.info(TOP_CALLABLE_EXPLANATION);
                     if let Some(compound_diag) = compound_diag {
                         compound_diag.add_context(db, env, &mut diag);
                     }

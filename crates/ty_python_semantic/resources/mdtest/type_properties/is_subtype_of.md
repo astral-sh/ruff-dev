@@ -2090,6 +2090,10 @@ type GradualIntCallable = Callable[Concatenate[int, ...], None]
 
 static_assert(not is_subtype_of(RegularCallableTypeOf[positional_or_keyword], GradualIntCallable))
 static_assert(is_subtype_of(RegularCallableTypeOf[positional_only], GradualIntCallable))
+
+def _(other: GradualIntCallable, condition: bool):
+    callback = positional_or_keyword if condition else other
+    callback(1, value=2)  # error: [parameter-already-assigned]
 ```
 
 An unrestricted variadic parameter can satisfy additional positional parameters in the target.

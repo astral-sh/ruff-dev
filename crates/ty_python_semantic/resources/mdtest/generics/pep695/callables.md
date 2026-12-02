@@ -466,6 +466,34 @@ def check(restricted: Restricted[int]) -> None:
     reveal_type(infer(restricted.method))
 ```
 
+## Inferring a `ParamSpec` after a known prefix
+
+A `ParamSpec` can capture the top tail after a matching positional parameter. Substituting that tail
+into another `Concatenate` preserves the new prefix.
+
+```py
+from typing import Any, Callable, Concatenate
+from typing_extensions import TypeIs
+from ty_extensions import Top
+
+def replace_prefix[**P](f: Callable[Concatenate[int, P], None]) -> Callable[Concatenate[str, P], None]:
+    raise NotImplementedError
+
+def _(prefixed: Top[Callable[Concatenate[int, ...], None]], unrestricted: Top[Callable[..., None]]):
+    reveal_type(replace_prefix(prefixed))  # revealed: Top[(str, /, ...) -> None]
+    replace_prefix(unrestricted)  # error: [invalid-argument-type]
+```
+
+An arbitrary parameter list can be empty. Even when the first parameter's type is `Any`,
+the guard still requires a positional parameter, so the negative branch is reachable.
+
+```py
+def forward[**P](f: Callable[P, None], guard: Callable[[object], TypeIs[Callable[Concatenate[Any, ...], None]]]):
+    replace_prefix(f)  # error: [invalid-argument-type]
+    if not guard(f):
+        reveal_type(f)  # revealed: ((**P@forward) -> None) & ~Top[(Never, /, ...) -> None]
+```
+
 ## Intersecting inferred union upper bounds
 
 Multiple callable arguments can infer multiple union upper bounds for the same type variable. We

@@ -745,27 +745,27 @@ info: incompatible return types: `int` is not assignable to `str`
 
 ## Uncallable top signatures
 
-A top callable represents every possible callable signature, so no specific call is guaranteed to be
-accepted. It therefore cannot be assigned to a callable that promises to accept an integer.
+Even when the first parameter is known, a top callable may require more arguments. The diagnostic
+preserves the known prefix when explaining why a single integer might be insufficient.
 
 ```py
-from typing import Callable
+from typing import Callable, Concatenate
 from ty_extensions import Top
 
-def assign(source: Top[Callable[..., int]]) -> None:
+def assign(source: Top[Callable[Concatenate[int, ...], int]]) -> None:
     target: Callable[[int], int] = source  # snapshot: invalid-assignment
 ```
 
 ```snapshot
-error[invalid-assignment]: Object of type `Top[(...) -> int]` is not assignable to `(int, /) -> int`
+error[invalid-assignment]: Object of type `Top[(int, /, ...) -> int]` is not assignable to `(int, /) -> int`
  --> src/mdtest_snippet.py:5:36
   |
 5 |     target: Callable[[int], int] = source  # snapshot: invalid-assignment
-  |             --------------------   ^^^^^^ Incompatible value of type `Top[(...) -> int]`
+  |             --------------------   ^^^^^^ Incompatible value of type `Top[(int, /, ...) -> int]`
   |             |
   |             Declared type
-info: Object of type `Top[(...) -> int]` is not safe to call; its signature is not known
-help: This type includes all possible parameter sets, so it cannot safely be called because there is no valid set of arguments for it
+info: Object of type `Top[(int, /, ...) -> int]` is not safe to call; its signature is not known
+help: The `...` can represent any remaining parameters, including additional required arguments
 ```
 
 ## `TypedDict`

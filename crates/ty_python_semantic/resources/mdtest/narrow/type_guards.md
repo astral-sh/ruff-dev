@@ -638,6 +638,26 @@ def _(arg: Callable[[str], object] | Callable[[int], object]):
         reveal_type(arg)  # revealed: (str, /) -> object
 ```
 
+## Narrowing callables with a positional prefix
+
+A callable that accepts a `str` might also accept an `int`, so the positive branch keeps both
+signatures. Only the callable known to accept an `int` is excluded from the negative branch.
+
+```py
+from typing import Callable, Concatenate
+from typing_extensions import TypeIs
+
+def _(
+    f: Callable[[str], bool] | Callable[[int, str], bool],
+    accepts_int: Callable[[object], TypeIs[Callable[Concatenate[int, ...], bool]]],
+):
+    if accepts_int(f):
+        # revealed: (((str, /) -> bool) & ((int, /, *args: Any, **kwargs: Any) -> bool)) | ((int, str, /) -> bool)
+        reveal_type(f)
+    else:
+        reveal_type(f)  # revealed: ((str, /) -> bool) & ~Top[(int, /, ...) -> bool]
+```
+
 ## Generic union parameters
 
 Guards infer type arguments separately for each union member, so narrowing preserves the selected

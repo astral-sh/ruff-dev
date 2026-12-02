@@ -2827,6 +2827,11 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
             let mut first = true;
 
             for parameter in parameters {
+                if display.parameters.is_top()
+                    && (parameter.is_variadic() || parameter.is_keyword_variadic())
+                {
+                    continue;
+                }
                 let is_synthetic_unpack = parameter.definition().is_none()
                     && parameter.is_variadic()
                     && parameter.has_starred_annotation();
@@ -2887,10 +2892,8 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
         let multiline = if self.settings.multiline {
             match self.parameters.kind() {
                 ParametersKind::Standard => self.parameters.len() > 1,
-                ParametersKind::Gradual | ParametersKind::Top | ParametersKind::ParamSpec(_) => {
-                    false
-                }
-                ParametersKind::Concatenate(_) => {
+                ParametersKind::Gradual | ParametersKind::ParamSpec(_) => false,
+                ParametersKind::Top | ParametersKind::Concatenate(_) => {
                     // The tail already represents 2 parameters. Additionally, there should be more
                     // than 1 prefix parameters to use multiline, so the limit becomes 3.
                     self.parameters.len() > 3
@@ -2913,9 +2916,10 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
                 display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
             }
             ParametersKind::Top => {
-                // TODO: Remove `...`, always display all the parameters
-                // Top parameters are displayed the same as gradual parameters, we just wrap the
-                // entire signature in `Top[]`
+                if !self.parameters.is_fully_top() {
+                    display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
+                    f.write_str(arg_separator)?;
+                }
                 f.write_str("...")?;
             }
             ParametersKind::Gradual if self.parameters.len() == 2 => {
