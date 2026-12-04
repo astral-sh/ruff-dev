@@ -673,25 +673,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     &unpacked_keyword_types,
                     &mut |expr, tcx| self.get_or_infer_expression(expr, tcx),
                 );
-
-                // A lookup doesn't use the expected TypedDict to infer its type. Avoid
-                // interning a whole schema for each set of overrides, unless this use
-                // constrains an unannotated collection at its original assignment.
-                let argument = &arguments.args[0];
-                let tcx = if matches!(
-                    argument,
-                    ast::Expr::Name(_) | ast::Expr::Attribute(_) | ast::Expr::Subscript(_)
-                ) && self
-                    .index
-                    .unannotated_collection_initializer(argument)
-                    .is_none()
-                {
-                    TypeContext::default()
-                } else {
-                    let target = typed_dict_with_relaxed_keys(db, typed_dict, &keyword_keys);
-                    TypeContext::preference(Some(Type::TypedDict(target)))
-                };
-                self.get_or_infer_expression(argument, tcx);
+                let positional_target = typed_dict_with_relaxed_keys(db, typed_dict, &keyword_keys);
+                let target_ty = Type::TypedDict(positional_target);
+                self.get_or_infer_expression(
+                    &arguments.args[0],
+                    TypeContext::preference(Some(target_ty)),
+                );
             }
             TypedDictConstructorForm::MixedLiteralAndKeywords(dict_expr) => {
                 self.infer_typed_dict_constructor_dict_literal_values(typed_dict, dict_expr);
