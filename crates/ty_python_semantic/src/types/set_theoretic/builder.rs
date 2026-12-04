@@ -1994,24 +1994,7 @@ impl<'db> IntersectionBuilder<'db> {
                     self.add_positive_impl::<L>(*pos, seen_aliases)?;
                 }
                 let negatives = other.negative(db);
-                if let [inner] = &mut self.intersections[..]
-                    && inner.can_use_set_membership(negatives)
-                {
-                    if inner.can_copy_literal_exclusions(db, &self.env, negatives) {
-                        inner.negative = negatives.clone();
-                        return ControlFlow::Continue(());
-                    }
-                    // Distinct built-in literal exclusions never simplify each other. With
-                    // matching flags, set membership also detects equal literal values.
-                    for neg in negatives {
-                        inner.add_negative_impl(
-                            db,
-                            &self.env,
-                            *neg,
-                            ExclusionComparison::SetMembership,
-                        );
-                    }
-                } else {
+                if !self.try_add_literal_exclusions(negatives) {
                     for neg in negatives {
                         self.add_negative_impl::<L>(*neg, seen_aliases)?;
                     }
@@ -2036,6 +2019,40 @@ impl<'db> IntersectionBuilder<'db> {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    /// Add a group of built-in literal exclusions if we can handle them together.
+    pub(super) fn try_add_literal_exclusions(
+        &mut self,
+        exclusions: &NegativeIntersectionElements<'db>,
+    ) -> bool {
+        let [inner] = &mut self.intersections[..] else {
+            return false;
+        };
+        if !inner.can_use_set_membership(exclusions) {
+            return false;
+        }
+
+        if inner.can_copy_literal_exclusions(self.db, &self.env, exclusions) {
+            inner.negative = exclusions.clone();
+            return true;
+        }
+
+        // Distinct built-in literal exclusions never simplify each other. With
+        // matching flags, set membership also detects equal literal values.
+        for &ty in exclusions {
+            inner.add_negative_impl(self.db, &self.env, ty, ExclusionComparison::SetMembership);
+        }
+
+        // Even when we had to simplify against the positives (e.g. Unknown), the
+        // exclusions often survive in the same order. Keep sharing their storage
+        // so the next comparison can extend this prefix without copying it.
+        if exclusions.len() >= NegativeIntersectionElements::MIN_SHARED_LEN
+            && inner.negative == *exclusions
+        {
+            inner.negative = exclusions.clone();
+        }
+        true
     }
 
     pub(crate) fn add_negative(mut self, ty: Type<'db>) -> Self {
@@ -3515,6 +3532,53 @@ mod tests {
         expected.swap_remove(65);
         expected.swap_remove(1);
         assert!(exclusions.iter().eq(&expected));
+    }
+
+    #[test]
+    fn share_literal_exclusions_after_simplification() {
+        let mut db = setup_db();
+        db.write_dedented(
+            "/src/a.py",
+            r#"
+            from typing import NewType
+            Id = NewType("Id", int)
+            x: Id
+            "#,
+        )
+        .unwrap();
+        let env = db.program_environment();
+        let file = ruff_db::files::system_path_to_file(&db, "/src/a.py").unwrap();
+        let module = ProgramFile::new(&db, file, env.program(&db));
+        let id = global_symbol(&db, module, "x").place.expect_type();
+        assert!(matches!(id, Type::NewTypeInstance(_)));
+
+        for positive in [Type::unknown(), id] {
+            let mut builder = IntersectionBuilder::new(&db, &env).add_positive(positive);
+            for i in 0..16 {
+                builder = builder.add_negative(Type::int_literal(i));
+            }
+            let prefix = builder.build().as_intersection().unwrap();
+            let extended = IntersectionBuilder::new(&db, &env)
+                .add_positive(Type::Intersection(prefix))
+                .add_negative(Type::int_literal(16))
+                .build()
+                .as_intersection()
+                .unwrap();
+            assert!(matches!(
+                (prefix.negative(&db), extended.negative(&db)),
+                (Multiple(set), Shared(chunks)) if Arc::ptr_eq(set, &chunks[0])
+            ));
+
+            // Expanding Id to int should retain the same exclusions too.
+            let expanded = extended
+                .with_expanded_typevars_and_newtypes(&db, &env)
+                .as_intersection()
+                .unwrap();
+            assert!(matches!(
+                (prefix.negative(&db), expanded.negative(&db)),
+                (Multiple(set), Shared(chunks)) if Arc::ptr_eq(set, &chunks[0])
+            ));
+        }
     }
 
     #[test]
