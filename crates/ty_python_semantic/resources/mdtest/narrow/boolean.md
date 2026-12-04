@@ -137,6 +137,18 @@ def check_repeated_filter(x: object):
         reveal_type(x)  # revealed: (list[Unknown] & Sequence[int]) | list[int & Unknown]
 ```
 
+The same distinction matters when the filter is shared through an alias. Applying `shared` after
+`first` adds nothing to the union. After `second`, the list check can still infer the element type.
+
+```py
+def check_shared_filter(x: object, skip_filter: bool):
+    first = isinstance(x, list) and is_int_seq(x)
+    second = isinstance(x, (list, bool)) and is_int_seq(x)
+    shared = isinstance(x, list) or x is not None
+    if (first and skip_filter) or (first and shared) or (second and shared):
+        reveal_type(x)  # revealed: (list[Unknown] & Sequence[int]) | list[int & Unknown]
+```
+
 `None` comes first in the union because it satisfies both `x != "b"` and the first alternative of
 the second clause.
 
@@ -159,6 +171,16 @@ def check_replacement(x: int | None):
         reveal_type(x)  # revealed: None
     if (x is None or x == 1) and (x is None or is_str(x)):
         reveal_type(x)  # revealed: str | None
+```
+
+Each use of an alias applies its own remaining checks. Here the first use keeps only `"a"` from the
+`str` replacement. The second keeps `"b"` and also allows `None` from the original type.
+
+```py
+def check_shared_replacement(x: object):
+    text_or_none = is_str(x) or x is None
+    if (text_or_none and x == "a") or (text_or_none and (x == "b" or x is None)):
+        reveal_type(x)  # revealed: Literal["a", "b"] | None
 ```
 
 ## Repeated alternatives and union order
@@ -204,6 +226,18 @@ def check_grouping(x: Any):
         reveal_type(x)  # revealed: Any
     if (outside_sequence(x) and (outside_sequence(x) or outside_a(x) or accepts_anything(x))) and accepts_anything(x):
         reveal_type(x)  # revealed: Any & ~Literal["a"]
+```
+
+When the replacements come from a shared alias, the enclosing condition still determines which
+duplicates to remove. The first condition forms one product and the second forms two.
+
+```py
+def check_shared_grouping(x: Any):
+    guards = outside_sequence(x) or outside_a(x)
+    if (guards or guards) and accepts_anything(x):
+        reveal_type(x)  # revealed: Any & ~Literal["a"]
+    if (guards and accepts_anything(x)) or (guards and accepts_anything(x)):
+        reveal_type(x)  # revealed: Any
 ```
 
 ## A shared guard can overlap a more specific alternative
