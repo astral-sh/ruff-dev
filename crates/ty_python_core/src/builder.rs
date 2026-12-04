@@ -304,7 +304,8 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     collections_by_use: FxHashMap<ExpressionNodeKey, Definition<'db>>,
     // A map from a collection initializer definition to statements containing a constraining use.
     uses_by_collection: FxHashMap<Definition<'db>, Vec<(Statement<'db>, ExpressionNodeKey)>>,
-    collection_writes: FxHashMap<Definition<'db>, SmallVec<[StatementInner<'db>; 1]>>,
+    // `None` disables grouping for an initializer whose uses provide context for a lambda.
+    collection_writes: FxHashMap<Definition<'db>, Option<SmallVec<[StatementInner<'db>; 1]>>>,
     /// Hashset of all [`FileScopeId`]s that correspond to [generator functions].
     ///
     /// [generator functions]: https://docs.python.org/3/glossary.html#term-generator
@@ -3425,8 +3426,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let collection_write_groups = FrozenMap::from_entries(
             self.collection_writes
                 .into_iter()
-                .filter(|(_, writes)| writes.len() > 1)
-                .map(|(collection, writes)| (collection, writes.into_boxed_slice()))
+                .filter_map(|(collection, writes)| {
+                    let writes = writes?;
+                    (writes.len() > 1).then(|| (collection, writes.into_boxed_slice()))
+                })
                 .collect(),
         );
         let mut positions = Vec::new();
@@ -5655,20 +5658,25 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
                 continue;
             }
 
-            // A plain assignment can only constrain its single subscript target (see
-            // `CurrentStatement::constrains_collection`), so it belongs to at most one
-            // group. Returns and annotated assignments can constrain several collections.
-            //
             // A lambda body can query its enclosing statement for the parameter types.
-            // Keep that query independent so this cycle doesn't include unrelated writes.
-            if !contains_lambda
-                && stmt.is_assign_stmt()
+            // Grouping even the other writes can change where that cycle starts and which
+            // constraints are visible during inference. Keep all writes independent if any
+            // constraining use provides context for a lambda.
+            if contains_lambda {
+                self.collection_writes.insert(collection_def, None);
+            } else if stmt.is_assign_stmt()
                 && let Statement::Other(write) = standalone_statement
             {
-                self.collection_writes
+                // A plain assignment can only constrain its single subscript target (see
+                // `CurrentStatement::constrains_collection`), so it belongs to at most one
+                // group. Returns and annotated assignments can constrain several collections.
+                if let Some(writes) = self
+                    .collection_writes
                     .entry(collection_def)
-                    .or_default()
-                    .push(write);
+                    .or_insert_with(|| Some(SmallVec::new()))
+                {
+                    writes.push(write);
+                }
             }
 
             self.uses_by_collection

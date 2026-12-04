@@ -4263,6 +4263,24 @@ def make():
     return b
 ```
 
+Even the two writes to `a` outside the lambda assignments participate in the cycle. If the `else`
+branch runs, `a[1]` is an integer, so calling it must still produce an error.
+
+```py
+def choose(flag: bool):
+    a = {}
+    b = {}
+    a[0] = 1
+    b[0] = 2
+    if flag:
+        a[1] = lambda x: b.get(x)
+        b[1] = lambda x: a.get(x)
+    else:
+        a[1] = b[0]
+    a[1](0)  # error: [not-callable]
+    return b
+```
+
 ## Unconstrained collection use-sites
 
 Calling a method that does not constrain a collection's element type does not affect its inferred

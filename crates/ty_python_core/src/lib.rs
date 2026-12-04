@@ -636,7 +636,8 @@ impl<'db> SemanticIndex<'db> {
     }
 
     /// The subscript assignments inferred together for this initializer.
-    /// A single write uses ordinary statement inference and has no group.
+    /// Single writes and collections with a constraining use that encloses a lambda
+    /// use ordinary statement inference and have no group.
     pub fn grouped_collection_writes(&self, collection: Definition<'db>) -> &[StatementInner<'db>] {
         self.collection_write_groups
             .get(&collection)
