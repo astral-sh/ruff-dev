@@ -2203,7 +2203,9 @@ fn typed_dict_tag<'db>(
     db: &'db dyn Db,
     class: ClassType<'db>,
 ) -> Option<(Name, StringLiteralType<'db>)> {
-    let (literal, _) = class.static_class_literal_and_specialization(db)?;
+    let ClassType::NonGeneric(ClassLiteral::Static(literal)) = class else {
+        return None;
+    };
     let [Type::SpecialForm(SpecialFormType::TypedDict(_))] = literal.explicit_bases(db) else {
         return None;
     };
@@ -2214,7 +2216,8 @@ fn typed_dict_tag<'db>(
             if !field.is_required() {
                 return None;
             }
-            Some((name.clone(), field.declared_ty.as_string_literal()?))
+            let tag = field.declared_ty.as_string_literal()?;
+            Some((name.clone(), tag))
         })
 }
 
@@ -2225,9 +2228,12 @@ fn simplify_tagged_intersection<'db>(
     second: TypedDictType<'db>,
     polarity: IntersectionPolarity,
 ) -> Option<IntersectionSimplification> {
-    let (name, tag) = typed_dict_tag(db, first).as_ref()?;
     match second {
         TypedDictType::Class(other) => {
+            if first == other {
+                return None;
+            }
+            let (name, tag) = typed_dict_tag(db, first).as_ref()?;
             let (other_name, other_tag) = typed_dict_tag(db, other).as_ref()?;
             if name != other_name || tag == other_tag {
                 return None;
@@ -2249,6 +2255,7 @@ fn simplify_tagged_intersection<'db>(
             {
                 return None;
             }
+            let (name, tag) = typed_dict_tag(db, first).as_ref()?;
             let field = constraint.items(db).get(name)?;
             if field.is_required() || !field.is_read_only() {
                 return None;
@@ -3133,6 +3140,7 @@ mod tests {
     use crate::types::enums::enum_member_literals;
     use crate::types::tuple::TupleType;
     use crate::types::type_alias::TypeAliasType;
+    use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictSchema, TypedDictType};
     use crate::types::{
         BoundTypeVarInstance, BytesLiteralType, KnownClass, KnownInstanceType, LiteralValueType,
         LiteralValueTypeKind, Signature, StringLiteralType, Truthiness, TypePair,
@@ -3626,8 +3634,6 @@ mod tests {
 
     #[test]
     fn tagged_intersection_simplification_matches_relations() {
-        use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictSchema, TypedDictType};
-
         let mut db = setup_db();
         db.write_dedented(
             "/src/a.py",
