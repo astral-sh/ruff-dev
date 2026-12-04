@@ -2460,6 +2460,26 @@ fn benchmark_int_match_fallthrough(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[int_match_fallthrough]", &code);
 }
 
+/// Each arm can fail because the class pattern fails or because the same guard fails.
+/// Splitting the failed guard by class membership at every arm gives exponentially many paths.
+fn benchmark_guarded_class_match(criterion: &mut Criterion) {
+    let mut code = String::from("class Ready: pass\n");
+    for i in 0..10 {
+        writeln!(code, "class C{i}: pass").unwrap();
+    }
+    code.push_str("def dispatch(x: object) -> int:\n    match x:\n");
+    for i in 0..10 {
+        writeln!(
+            code,
+            "        case C{i}() if isinstance(x, Ready): return {i}"
+        )
+        .unwrap();
+    }
+    code.push_str("    return -1\n");
+
+    benchmark_micro_case(criterion, "ty_micro[guarded_class_match]", &code);
+}
+
 /// Benchmarks guarded `match` fallthrough over a gradual literal subject.
 ///
 /// This generates a large version of this Python shape:
@@ -3407,6 +3427,7 @@ criterion_group!(
     benchmark_large_isinstance_narrowing,
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
+    benchmark_guarded_class_match,
     benchmark_literal_match_fallthrough_guarded_any,
     benchmark_str_equality_fallthrough,
     benchmark_literal_equality_fallthrough_guarded_any,
