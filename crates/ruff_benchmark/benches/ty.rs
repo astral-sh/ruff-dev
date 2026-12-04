@@ -2477,6 +2477,22 @@ fn benchmark_returning_match_cases(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[returning_match_cases]", &code);
 }
 
+/// Exercise the same growing place table in an `if`/`elif` dispatch chain.
+fn benchmark_returning_elif_clauses(criterion: &mut Criterion) {
+    let mut code = String::from("def dispatch(op: str, payload: dict[str, int]) -> int:\n");
+    for i in 0..1000 {
+        let keyword = if i == 0 { "if" } else { "elif" };
+        writeln!(
+            code,
+            "    {keyword} op == 'event_{i}': return payload['field_{i}']"
+        )
+        .unwrap();
+    }
+    code.push_str("    else: return 0\n");
+
+    benchmark_micro_case(criterion, "ty_micro[returning_elif_clauses]", &code);
+}
+
 /// Benchmarks guarded `match` fallthrough over a gradual literal subject.
 ///
 /// This generates a large version of this Python shape:
@@ -3425,6 +3441,7 @@ criterion_group!(
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
     benchmark_returning_match_cases,
+    benchmark_returning_elif_clauses,
     benchmark_literal_match_fallthrough_guarded_any,
     benchmark_str_equality_fallthrough,
     benchmark_literal_equality_fallthrough_guarded_any,
