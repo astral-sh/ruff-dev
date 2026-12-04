@@ -2732,6 +2732,29 @@ fn benchmark_single_use_boolean_aliases(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[single_use_boolean_aliases]", &code);
 }
 
+/// Each step checks the same pair of conditions for every parameter. Interning a
+/// new conjunction for each parameter at each step would retain quadratic space.
+fn benchmark_repeated_boolean_alias(criterion: &mut Criterion) {
+    const SIZE: usize = 64;
+
+    let parameters = (0..SIZE).map(|i| format!("x{i}: int | None")).join(", ");
+    let checks = (0..SIZE)
+        .map(|i| format!("(x{i} is not None and x{i} != {i})"))
+        .join(" and ");
+    let mut code = String::from("def enabled(i: int) -> bool: raise NotImplementedError\n\n");
+    writeln!(code, "def check({parameters}):").unwrap();
+    writeln!(code, "    ready = {checks}").unwrap();
+    code.push_str("    ok0 = ready and enabled(0)\n");
+    for i in 1..=SIZE {
+        let previous = i - 1;
+        writeln!(code, "    ok{i} = ready and ok{previous} and enabled({i})").unwrap();
+    }
+    writeln!(code, "    valid = ok{SIZE} and x0 is not None").unwrap();
+    code.push_str("    if valid:\n        return x0 + 1\n");
+
+    benchmark_micro_case(criterion, "ty_micro[repeated_boolean_alias]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
 ///
 /// Excluding rejected gradual string literals must not expand the complement of each intersection
@@ -3501,6 +3524,7 @@ criterion_group!(
     benchmark_impossible_boolean_guard,
     benchmark_shared_boolean_aliases,
     benchmark_single_use_boolean_aliases,
+    benchmark_repeated_boolean_alias,
     benchmark_gradual_literal_union_equality,
     benchmark_gradual_intersection_union_equality,
     benchmark_gradual_intersection_negation,

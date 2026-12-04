@@ -3499,6 +3499,9 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         )]))
     }
 
+    // Inlining this into the recursive predicate evaluator reserves stack space for
+    // the assignment target and its constraints even when following a plain alias.
+    #[inline(never)]
     fn evaluate_expr_named(
         &mut self,
         expr_named: &ast::ExprNamed,
