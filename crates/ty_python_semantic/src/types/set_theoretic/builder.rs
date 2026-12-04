@@ -3569,6 +3569,19 @@ mod tests {
                 (Multiple(set), Shared(chunks)) if Arc::ptr_eq(set, &chunks[0])
             ));
 
+            // Starting with a later exclusion gives the same members in a different
+            // order. Reusing the incoming set would move that exclusion back.
+            let reordered = IntersectionBuilder::new(&db, &env)
+                .add_negative(Type::int_literal(1))
+                .add_positive(Type::Intersection(prefix))
+                .build()
+                .as_intersection()
+                .unwrap();
+            assert_eq!(
+                reordered.iter_negative(&db).next(),
+                Some(Type::int_literal(1))
+            );
+
             // Expanding Id to int should retain the same exclusions too.
             let expanded = extended
                 .with_expanded_typevars_and_newtypes(&db, &env)
