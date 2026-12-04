@@ -701,6 +701,24 @@ def _(
     Target(maybe, b=2)
 ```
 
+When copying a `TypedDict`, we still check keyword overrides for invalid values and duplicate
+arguments.
+
+```py
+def _(target: Target):
+    reveal_type(Target(target, b=2))  # revealed: Target
+    Target(target, b="wrong")  # error: [invalid-argument-type]
+    Target(target, **{"b": 1}, b=2)  # error: [parameter-already-assigned]
+```
+
+For other mappings, the diagnostic shows the keys left after the overrides.
+
+```py
+def _(mapping: dict[str, int]):
+    # error: [invalid-argument-type] "Argument of type `dict[str, int]` is not assignable to `<TypedDict with items 'a'>`"
+    Target(mapping, b=2)
+```
+
 Mixed constructors should stay lenient for non-`TypedDict` positional mappings once the keyword
 arguments cover the full schema:
 
