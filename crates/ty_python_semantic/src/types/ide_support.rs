@@ -926,6 +926,24 @@ pub fn definitions_for_imported_symbol<'db>(
     )
 }
 
+/// Walk an overloaded declaration's definitions from newest to oldest, including
+/// the implementation if present. Reference searches can stop at a known prefix.
+pub fn overload_definition_chain<'db>(
+    model: &SemanticModel<'db>,
+    function: &ast::StmtFunctionDef,
+) -> Option<impl Iterator<Item = Definition<'db>> + 'db> {
+    let db = model.db();
+    let literal = function
+        .inferred_type(model)?
+        .as_function_literal()?
+        .literal(db);
+    Some(
+        literal
+            .overload_chain(db)?
+            .filter_map(move |overload| overload.signature(db).definition()),
+    )
+}
+
 /// Returns the definition and overload co-definitions for a function declaration.
 ///
 /// For overloaded functions this includes sibling overload declarations and the
