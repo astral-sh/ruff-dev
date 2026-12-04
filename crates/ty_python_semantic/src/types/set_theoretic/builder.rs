@@ -3625,6 +3625,77 @@ mod tests {
     }
 
     #[test]
+    fn tagged_intersection_simplification_matches_relations() {
+        use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictSchema, TypedDictType};
+
+        let mut db = setup_db();
+        db.write_dedented(
+            "/src/a.py",
+            r#"
+            from typing import Literal, TypedDict
+            class Start(TypedDict):
+                kind: Literal["start"]
+                value: int
+            class Stop(TypedDict):
+                kind: Literal["stop"]
+                reason: str
+            class Optional(TypedDict, total=False):
+                kind: Literal["stop"]
+            start: Start
+            stop: Stop
+            optional: Optional
+            "#,
+        )
+        .unwrap();
+        let env = db.program_environment();
+        let file = ruff_db::files::system_path_to_file(&db, "/src/a.py").unwrap();
+        let module = ProgramFile::new(&db, file, env.program(&db));
+        let get = |name| global_symbol(&db, module, name).place.expect_type();
+        let start = get("start");
+        let stop = get("stop");
+        let optional = get("optional");
+        let has_tag = |name| {
+            get(name)
+                .as_typed_dict()
+                .and_then(TypedDictType::defining_class)
+                .is_some_and(|class| super::typed_dict_tag(&db, class).is_some())
+        };
+        assert!(has_tag("start"));
+        assert!(!has_tag("optional"));
+
+        // A subscript comparison excludes a synthesized schema with a single
+        // optional, read-only field. Check both a single excluded tag and a union.
+        let exclude = |ty| {
+            let field = TypedDictFieldBuilder::new(ty).read_only(true).build();
+            Type::TypedDict(TypedDictType::from_schema_items(
+                &db,
+                TypedDictSchema::from_iter([(Name::from("kind"), field)]),
+            ))
+        };
+        let tag = Type::string_literal(&db, "start");
+        let tags = UnionType::from_elements(&db, &env, [tag, Type::string_literal(&db, "pause")]);
+        for first in [start, stop, optional] {
+            for second in [start, stop, optional, exclude(tag), exclude(tags)] {
+                for polarity in [
+                    IntersectionPolarity::Positive,
+                    IntersectionPolarity::Negative,
+                    IntersectionPolarity::Mixed,
+                ] {
+                    assert_eq!(
+                        simplify_intersection_pair(&db, &env, first, second, polarity),
+                        simplify_intersection_pair_impl(
+                            &db,
+                            TypePair::new(&db, env.program(&db), first, second),
+                            polarity,
+                        ),
+                        "{first:?}, {second:?}, {polarity:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn literal_intersection_simplification_matches_relations() {
         let db = setup_db();
         let db = &db;
@@ -3657,6 +3728,12 @@ mod tests {
 
         for &first in &literals {
             for &second in &literals {
+                assert_eq!(
+                    IntersectionType::from_two_elements(db, &env, first, second),
+                    IntersectionBuilder::new(db, &env)
+                        .positive_elements([first, second])
+                        .build(),
+                );
                 for polarity in [
                     IntersectionPolarity::Positive,
                     IntersectionPolarity::Negative,
