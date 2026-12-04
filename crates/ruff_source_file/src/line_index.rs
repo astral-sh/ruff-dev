@@ -212,13 +212,6 @@ impl LineIndex {
         }
     }
 
-    /// Returns the length of the line in characters, respecting the given encoding
-    pub fn line_len(&self, line: OneIndexed, text: &str, encoding: PositionEncoding) -> usize {
-        let line_range = self.line_range(line, text);
-
-        self.characters_between(line_range, text, encoding)
-    }
-
     /// Return the number of lines in the source code.
     pub fn line_count(&self) -> usize {
         self.line_starts().len()
@@ -568,7 +561,9 @@ impl<T: Deref<Target = str>> SourceLocations<T> {
 
     /// The length of the line, including its line ending, in the selected encoding.
     pub fn line_len(&self, line: OneIndexed) -> usize {
-        self.index.line_len(line, &self.source, self.encoding)
+        let range = self.index.line_range(line, &self.source);
+        self.index
+            .characters_between(range, &self.source, self.encoding)
     }
 
     /// Returns the same location as [`LineIndex::source_location`].
