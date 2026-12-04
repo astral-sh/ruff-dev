@@ -247,8 +247,8 @@ def complementary(
     reveal_type(reverse)  # revealed: P & ~R
 ```
 
-Keep both alternatives when other terms differ or when the two occurrences of a gradual type
-can materialize differently.
+Keep both alternatives when other terms differ or when the two occurrences of a gradual type can
+materialize differently.
 
 ```py
 def distinct(
@@ -261,12 +261,11 @@ def distinct(
     reveal_type(gradual)  # revealed: (P & list[Any]) | (P & ~list[Any])
 ```
 
-Even a shared term can materialize independently on each side. Here one occurrence of
-`list[Any]` can materialize as `list[int]` and the other as `list[str]`.
+Even a shared term can materialize independently on each side. Here one occurrence of `list[Any]`
+can materialize as `list[int]` and the other as `list[str]`.
 
 ```py
 def takes_lists(value: (list[int] & Q) | (list[str] & ~Q)): ...
-
 def shared(value: (list[Any] & Q) | (list[Any] & ~Q)):
     takes_lists(value)  # ok
 ```

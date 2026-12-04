@@ -746,7 +746,8 @@ def ambiguous_guard(value: int | str, flag: bool) -> None:
 ## Repeated guards on the match subject
 
 An object can belong to multiple classes. After both cases fail, either the subject matched neither
-class or it failed the shared guard. When the guard fails, it no longer matters which classes matched.
+class or it failed the shared guard. When the guard fails, it no longer matters which classes
+matched.
 
 ```py
 class Ready: ...
