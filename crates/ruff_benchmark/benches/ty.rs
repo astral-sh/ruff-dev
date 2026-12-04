@@ -2711,6 +2711,27 @@ fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[shared_boolean_aliases]", &code);
 }
 
+/// Only the last alias is used twice. Recomputing it visits the whole chain again,
+/// but caching every intermediate map of narrowed parameters takes quadratic space.
+fn benchmark_single_use_boolean_aliases(criterion: &mut Criterion) {
+    const DEPTH: usize = 128;
+
+    let parameters = (0..=DEPTH).map(|i| format!("x{i}: int | None")).join(", ");
+    let mut code = format!("def check({parameters}):\n    ok0 = x0 is not None\n");
+    for i in 1..=DEPTH {
+        let previous = i - 1;
+        writeln!(code, "    ok{i} = ok{previous} and x{i} is not None").unwrap();
+    }
+    writeln!(
+        code,
+        "    valid = (ok{DEPTH} and x0 != 0) or (ok{DEPTH} and x{DEPTH} != 0)"
+    )
+    .unwrap();
+    writeln!(code, "    if valid:\n        return x0 + x{DEPTH}").unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[single_use_boolean_aliases]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
 ///
 /// Excluding rejected gradual string literals must not expand the complement of each intersection
@@ -3479,6 +3500,7 @@ criterion_group!(
     benchmark_repeated_boolean_guard,
     benchmark_impossible_boolean_guard,
     benchmark_shared_boolean_aliases,
+    benchmark_single_use_boolean_aliases,
     benchmark_gradual_literal_union_equality,
     benchmark_gradual_intersection_union_equality,
     benchmark_gradual_intersection_negation,

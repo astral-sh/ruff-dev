@@ -1352,7 +1352,9 @@ struct NarrowingConstraintsBuilder<'db, 'ast> {
     predicate: PredicateNode<'db>,
     is_positive: bool,
     is_provisional: bool,
+    seen_aliases: FxHashSet<(Expression<'db>, bool)>,
     alias_constraints: FxHashMap<(Expression<'db>, bool), Option<NarrowingConstraints<'db>>>,
+    revisiting_alias: bool,
 }
 
 impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
@@ -1370,7 +1372,9 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             predicate,
             is_positive,
             is_provisional: false,
+            seen_aliases: FxHashSet::default(),
             alias_constraints: FxHashMap::default(),
+            revisiting_alias: false,
         }
     }
 
@@ -1406,9 +1410,9 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         self.evaluate_expression_node_predicate(expression_node, expression, is_positive)
     }
 
-    /// Check `is_valid_alias` at each use, but evaluate the defining expression only
-    /// once per outcome. Keeping this cache local lets aliases share the enclosing
-    /// predicate's provisional inference state.
+    /// Check `is_valid_alias` at each use and cache repeated outcomes within this predicate.
+    /// In a chain like `ok2 = ok1 and x2 is not None`, each map includes all earlier
+    /// places. Saving every intermediate map would take quadratic space.
     fn evaluate_alias_predicate(
         &mut self,
         expression: Expression<'db>,
@@ -1417,6 +1421,13 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         let key = (expression, is_positive);
         if let Some(constraints) = self.alias_constraints.get(&key) {
             return constraints.clone();
+        }
+
+        // Recomputing a shared alias also revisits its single-use dependencies. Only
+        // cache the alias itself. Any sharing within it was discovered on the first visit.
+        let cache_result = !self.revisiting_alias && !self.seen_aliases.insert(key);
+        if cache_result {
+            self.revisiting_alias = true;
         }
 
         let mut constraints = self.evaluate_expression_predicate(expression, is_positive);
@@ -1429,7 +1440,10 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 constraint.share_for_alias(self.db);
             }
         }
-        self.alias_constraints.insert(key, constraints.clone());
+        if cache_result {
+            self.revisiting_alias = false;
+            self.alias_constraints.insert(key, constraints.clone());
+        }
         constraints
     }
 
