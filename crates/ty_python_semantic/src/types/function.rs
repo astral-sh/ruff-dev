@@ -475,9 +475,9 @@ impl<'db> OverloadLiteral<'db> {
         index.expect_single_definition(db, node)
     }
 
-    /// Visit the declarations ending here, starting with the most recent one.
-    fn overload_chain(self, db: &'db dyn Db) -> impl Iterator<Item = Self> + 'db {
-        std::iter::successors(Some(self), move |current| {
+    /// Walk the preceding overload declarations, newest first.
+    fn previous_overloads(self, db: &'db dyn Db) -> impl Iterator<Item = Self> + 'db {
+        std::iter::successors(self.previous_overload_in_chain(db), move |current| {
             current.previous_overload_in_chain(db)
         })
     }
@@ -991,13 +991,16 @@ impl<'db> FunctionLiteral<'db> {
         self.last_definition.spans(db)
     }
 
-    /// Walk an overloaded function's declarations without collecting every prefix.
-    pub(super) fn overload_chain(
+    pub(super) fn declarations_rev(
         self,
         db: &'db dyn Db,
-    ) -> Option<impl Iterator<Item = OverloadLiteral<'db>> + 'db> {
-        self.overloaded
-            .then(|| self.last_definition.overload_chain(db))
+    ) -> impl Iterator<Item = OverloadLiteral<'db>> + 'db {
+        let previous = self
+            .overloaded
+            .then_some(self.last_definition)
+            .into_iter()
+            .flat_map(move |last| last.previous_overloads(db));
+        std::iter::once(self.last_definition).chain(previous)
     }
 
     fn overloads_and_implementation(
@@ -1013,7 +1016,7 @@ impl<'db> FunctionLiteral<'db> {
             db: &'db dyn Db,
             self_overload: OverloadLiteral<'db>,
         ) -> (Box<[OverloadLiteral<'db>]>, Option<OverloadLiteral<'db>>) {
-            let mut overloads: Vec<_> = self_overload.overload_chain(db).skip(1).collect();
+            let mut overloads: Vec<_> = self_overload.previous_overloads(db).collect();
 
             // Overloads are inserted in reverse order, from bottom to top.
             overloads.reverse();

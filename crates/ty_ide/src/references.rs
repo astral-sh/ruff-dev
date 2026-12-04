@@ -29,7 +29,7 @@ use ty_project::parallel::{ParallelIteratorExt, minimum_parallel_job_len};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeKind};
-use ty_python_semantic::types::ide_support::overload_definition_chain;
+use ty_python_semantic::types::ide_support::function_definitions_rev;
 use ty_python_semantic::{
     Db as SemanticDb, FixtureExposure, FixtureNameSource, ImportAliasResolution,
     ResolvedDefinition, SemanticModel, fixture_bindings_for_parameter,
@@ -841,11 +841,17 @@ impl<'a> LocalReferencesFinder<'a> {
     fn matches_declaration(&mut self, target: &GotoTarget<'_>) -> bool {
         let targets = &self.search.target_definitions;
         let aliases = self.search.import_alias_resolution;
-        if let GotoTarget::FunctionDef(function) = target
-            && let Some(mut chain) = overload_definition_chain(self.model, function)
-        {
-            // Each declaration includes all preceding overloads in its chain. Reuse
-            // their result instead of resolving the same prefix at every declaration.
+        if let GotoTarget::FunctionDef(function) = target {
+            let mut chain = function_definitions_rev(self.model, function);
+            if chain.next().is_some_and(|definition| {
+                targets.contains(&ResolvedDefinition::Definition(definition))
+            }) {
+                return true;
+            }
+
+            // Only cache preceding overloads. The first definition can also appear
+            // on its own when a decorator strips the overloads. Each predecessor
+            // always includes the same prefix, so we can reuse its match result.
             let mut pending = SmallVec::<[_; 2]>::new();
             let matched = chain
                 .find_map(|definition| {
