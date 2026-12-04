@@ -2074,10 +2074,11 @@ enum PendingNodeKind {
     Fork,
 }
 
-/// Narrowing from the node that stores this prefix through `fork`, starting at `ALWAYS_TRUE`.
+/// Narrowing from the node that stores this prefix through `fork`, starting at `input`.
 #[derive(Clone, Copy, Debug)]
 struct NarrowingPrefix {
     fork: PendingReachabilityId,
+    input: ScopedNarrowingConstraint,
     constraint: ScopedNarrowingConstraint,
 }
 
@@ -2300,19 +2301,22 @@ impl PendingReachability {
         &pending.state
     }
 
-    /// Combines the narrowing gates after `ancestor` through `target` into one constraint.
+    /// Applies the narrowing gates after `ancestor` through `target` to `input`.
     ///
     /// `ancestor` must be an ancestor of `target`.
-    fn narrowing_constraint_between(
+    fn apply_narrowing_between(
         &mut self,
         ancestor: PendingReachabilityId,
         target: PendingReachabilityId,
+        input: ScopedNarrowingConstraint,
         narrowing_constraints: &mut NarrowingConstraintsBuilder,
     ) -> ScopedNarrowingConstraint {
         let mut unapplied = SmallVec::<[PendingReachabilityId; 4]>::new();
         let mut current = target;
-        let mut constraint = ScopedNarrowingConstraint::ALWAYS_TRUE;
-        let prefix = self.constraints[ancestor].narrowing_prefix;
+        let mut constraint = input;
+        let prefix = self.constraints[ancestor]
+            .narrowing_prefix
+            .filter(|prefix| prefix.input == input);
         while current != ancestor {
             // The previous fork need not be on this path. Only reuse its
             // conjunction if the walk actually reaches it.
@@ -2534,9 +2538,18 @@ impl PendingReachability {
                 // of that test is possible.
                 PendingNarrowing::Join(self.current, tip)
             } else {
-                let current =
-                    self.narrowing_constraint_between(common_ancestor, self.current, narrowing);
-                let incoming = self.narrowing_constraint_between(common_ancestor, tip, narrowing);
+                let current = self.apply_narrowing_between(
+                    common_ancestor,
+                    self.current,
+                    ScopedNarrowingConstraint::ALWAYS_TRUE,
+                    narrowing,
+                );
+                let incoming = self.apply_narrowing_between(
+                    common_ancestor,
+                    tip,
+                    ScopedNarrowingConstraint::ALWAYS_TRUE,
+                    narrowing,
+                );
                 PendingNarrowing::Constraint(narrowing.add_or_constraint(current, incoming))
             };
             let parent = &self.constraints[common_ancestor];
@@ -2570,8 +2583,9 @@ impl PendingReachability {
 
     /// Materializes a place on the incoming branch, reusing narrowing up to its last fork.
     ///
-    /// When all bindings start at `ALWAYS_TRUE`, they follow the same sequence of ANDs.
-    /// Computing that prefix once preserves the order even at the constraint limit.
+    /// In a short-circuit expression, a place narrowed by one operand can reach many
+    /// later forks with that same initial constraint. Extend its previous result instead
+    /// of walking back to that operand for every fork.
     fn materialize_branch<'a>(
         &mut self,
         pending: &'a mut PendingPlaceState,
@@ -2584,15 +2598,20 @@ impl PendingReachability {
         let bindings = pending.state.bindings().as_slice();
         // Both cursors lie on the path to the tip, so their indices give their order.
         if start.index() < fork.index()
-            && !bindings.is_empty()
-            && bindings.iter().all(|binding| {
-                binding.narrowing_constraint() == ScopedNarrowingConstraint::ALWAYS_TRUE
-            })
+            && let Some((first, rest)) = bindings.split_first()
+            && rest
+                .iter()
+                .all(|binding| binding.narrowing_constraint() == first.narrowing_constraint())
         {
-            let constraint = self.narrowing_constraint_between(start, fork, narrowing_constraints);
-            self.constraints[start].narrowing_prefix = Some(NarrowingPrefix { fork, constraint });
-            Rc::make_mut(&mut pending.state)
-                .record_narrowing_constraint(narrowing_constraints, constraint);
+            let input = first.narrowing_constraint();
+            let constraint =
+                self.apply_narrowing_between(start, fork, input, narrowing_constraints);
+            self.constraints[start].narrowing_prefix = Some(NarrowingPrefix {
+                fork,
+                input,
+                constraint,
+            });
+            Rc::make_mut(&mut pending.state).map_narrowing_constraints(|_| constraint);
             pending.narrowing = fork;
         }
         self.materialize_ref(
@@ -3336,16 +3355,31 @@ impl<'db> UseDefMapBuilder<'db> {
         &mut self,
         reachability_constraint: ScopedReachabilityConstraintId,
     ) {
+        self.record_reachability_constraint_with_prefix(reachability_constraint, None);
+    }
+
+    /// Apply the next condition and return the narrowing that the following operand inherits.
+    pub(super) fn record_reachability_constraint_with_prefix(
+        &mut self,
+        reachability_constraint: ScopedReachabilityConstraintId,
+        narrowing_prefix: Option<ScopedNarrowingConstraint>,
+    ) -> ScopedNarrowingConstraint {
         self.checkpoint_flow = self
             .reachability_constraints
             .add_and_constraint(self.checkpoint_flow, reachability_constraint);
-        let narrowing_constraint = if self.reachability_narrowing_enabled {
+        let mut narrowing_constraint = if self.reachability_narrowing_enabled {
             self.reachability_constraints
                 .narrowing_gate(reachability_constraint, &mut self.narrowing_constraints)
         } else {
             ScopedNarrowingConstraint::ALWAYS_TRUE
         };
+        if let Some(prefix) = narrowing_prefix {
+            narrowing_constraint = self
+                .narrowing_constraints
+                .add_and_constraint(prefix, narrowing_constraint);
+        }
         self.record_reachability_constraint_impl(reachability_constraint, narrowing_constraint);
+        narrowing_constraint
     }
 
     /// Restricts this path to the given call outcome and returns its reachability constraint.

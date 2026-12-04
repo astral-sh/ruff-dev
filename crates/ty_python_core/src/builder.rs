@@ -3802,15 +3802,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 .exception_context_stack_manager
                 .has_active_exception_handler(self))
         .then(|| self.flow_snapshot());
-        let mut reachability_constraints = SmallVec::<[ScopedReachabilityConstraintId; 1]>::new();
+        let mut narrowing_prefix = None;
         let mut last_condition_flow_snapshots = None;
 
         for (index, value) in values.iter().enumerate() {
-            for id in &reachability_constraints {
-                self.current_use_def_map_mut()
-                    .record_reachability_constraint(*id); // TODO: nicer API
-            }
-
             let in_type_checking_block = self.in_type_checking_block;
             self.current_use_def_map_mut()
                 .record_range_reachability(value.range(), in_type_checking_block);
@@ -3849,12 +3844,17 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     snapshots.push(self.flow_restore(continuation));
                 }
                 self.record_narrowing_constraint_id_for_places(predicate_id, &possibly_narrowed);
-                // The continuation carries the conditions that led to this operand. Named
-                // expressions can introduce new bindings that still need the earlier gates.
-                if !has_named_expression {
-                    reachability_constraints.clear();
-                }
-                reachability_constraints.push(reachability_constraint);
+
+                // A new binding inherits the current reachability but starts with no
+                // narrowing. If an operand can assign to a name, carry the earlier narrowing
+                // gates forward as one conjunction instead of replaying them individually.
+                let narrowing = self
+                    .current_use_def_map_mut()
+                    .record_reachability_constraint_with_prefix(
+                        reachability_constraint,
+                        narrowing_prefix,
+                    );
+                narrowing_prefix = has_named_expression.then_some(narrowing);
             } else {
                 last_condition_flow_snapshots = self.take_condition_flow_snapshots(value);
             }
