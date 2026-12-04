@@ -145,7 +145,7 @@ impl<'db> UnionType<'db> {
     }
 
     /// The union type includes values in any of these types.
-    pub fn elements(self, db: &'db dyn Db) -> &'db [Type<'db>] {
+    pub fn elements<D: salsa::Database + ?Sized>(self, db: &'db D) -> &'db [Type<'db>] {
         self.members(db).elements()
     }
 

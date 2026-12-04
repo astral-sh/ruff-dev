@@ -3147,7 +3147,7 @@ mod tests {
         let suffix_elements = suffix.expect_union().elements(&db);
         let middle_elements = middle.expect_union().elements(&db);
         assert_eq!(middle_elements, &members[2..127]);
-        assert!(std::ptr::eq(middle_elements, &suffix_elements[1..126]));
+        assert_eq!(middle_elements.as_ptr(), suffix_elements[1..].as_ptr());
 
         // A freshly built union with the same members must intern to the same type.
         assert_eq!(
