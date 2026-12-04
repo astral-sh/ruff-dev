@@ -905,7 +905,14 @@ fn benchmark_string_literal_union_comparison(criterion: &mut Criterion) {
             return next((item.kind for item in items if item.kind == target.kind), None)
             "
         );
+        let membership = format!(
+            "
+        def contains(item: Item) -> bool:
+            return item.kind in {{{other_members}}}
+            "
+        );
         for (name, body) in [
+            ("membership", membership.as_str()),
             (
                 "equality",
                 "

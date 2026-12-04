@@ -480,14 +480,14 @@ pub(super) enum LiteralComparisonKind {
     Identity,
 }
 
-/// Two unions of builtin literal values whose Cartesian product is expensive to compare.
+/// Two groups of builtin literal values whose Cartesian product is expensive to compare.
 #[derive(Clone, Copy)]
-pub(super) struct WideLiteralComparison<'db> {
-    left: &'db [Type<'db>],
-    right: &'db [Type<'db>],
+pub(super) struct WideLiteralComparison<'a, 'db> {
+    left: &'a [Type<'db>],
+    right: &'a [Type<'db>],
 }
 
-impl<'db> WideLiteralComparison<'db> {
+impl<'a, 'db> WideLiteralComparison<'a, 'db> {
     const MAX_PAIRS: usize = 4096;
 
     pub(super) fn new(
@@ -508,8 +508,41 @@ impl<'db> WideLiteralComparison<'db> {
                 .as_union()
                 .map(|union| union.elements(db))
         };
-        let left = elements(left)?;
-        let right = elements(right)?;
+        Self::from_elements(db, elements(left)?, elements(right)?)
+    }
+
+    /// Test all fixed container elements against the same union in one pass.
+    pub(super) fn membership_truthiness(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        needle: Type<'db>,
+        elements: &'a [Type<'db>],
+    ) -> Option<Truthiness> {
+        if elements.len() < 2 || !matches!(needle, Type::Union(_) | Type::TypeAlias(_)) {
+            return None;
+        }
+        let needle = needle
+            .expand_top_level_aliases(db, env)
+            .as_union()?
+            .elements(db);
+        // A single element can equal every alternative in `Literal[0, False]` or
+        // `Literal[1, True]`. With more than two distinct builtin literals, no single
+        // element can prove membership. Just as in the element-wise test, any overlap
+        // then gives an ambiguous result, even if the container covers the whole union.
+        if needle.len() <= 2 {
+            return None;
+        }
+        Some(
+            Self::from_elements(db, needle, elements)?
+                .truthiness(db, LiteralComparisonKind::Equality),
+        )
+    }
+
+    fn from_elements(
+        db: &'db dyn Db,
+        left: &'a [Type<'db>],
+        right: &'a [Type<'db>],
+    ) -> Option<Self> {
         (left.len().saturating_mul(right.len()) > Self::MAX_PAIRS
             && left
                 .iter()

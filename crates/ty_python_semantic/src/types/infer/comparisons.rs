@@ -809,6 +809,12 @@ fn fixed_membership_truthiness<'db>(
 ) -> Truthiness {
     let db = context.db();
     let env = context.program_environment();
+    if let Some(truthiness) =
+        WideLiteralComparison::membership_truthiness(db, env, needle, elements)
+    {
+        return truthiness;
+    }
+
     let soundness_policy =
         ComparisonSoundnessPolicy::from_analysis_settings(db.analysis_settings(context.file()));
     let mut equality = ContainerElementEqualityEvaluator::new(db, env, soundness_policy);

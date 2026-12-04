@@ -103,6 +103,16 @@ def _(tens: Digit, ones: Digit, other_ones: Digit, missing: bool):
         reveal_type(low)  # revealed: Literal[42]
 ```
 
+Membership in a fixed container can rule out disjoint values. A shared value, including an integer
+equal to a boolean, makes membership possible.
+
+```py
+    code = 100 * other_ones + low  # 0 through 999
+    outside = (1000, 1001, 1002, 1003, 1004)
+    reveal_type(code not in outside)  # revealed: Literal[True]
+    reveal_type(code in [*outside, False])  # revealed: bool
+```
+
 If the overlap is itself wide, narrowing by builtin type can retain values outside it.
 
 ```py
