@@ -349,6 +349,31 @@ def repeated_calls() -> None:
         reveal_type(state)  # revealed: Literal[0, "changed"]
 ```
 
+Each subscript assignment can raise before the write succeeds. The handler sees the local and member
+bindings from before each write, including intermediate values overwritten on normal exit.
+
+```py
+def populate(row: dict[str, int]) -> None:
+    row["a"] = 0
+    row["b"] = 0
+    stage = "start"
+    try:
+        row["a"] = 1
+        stage = "a"
+        row["b"] = 2
+        stage = "b"
+        row["a"] = 3
+        stage = "done"
+    except Exception:
+        reveal_type(stage)  # revealed: Literal["start", "a", "b"]
+        reveal_type(row["a"])  # revealed: Literal[0, 1]
+        reveal_type(row["b"])  # revealed: Literal[0, 2]
+    else:
+        reveal_type(stage)  # revealed: Literal["done"]
+        reveal_type(row["a"])  # revealed: Literal[3]
+        reveal_type(row["b"])  # revealed: Literal[2]
+```
+
 A branch that does not change any bindings preserves the state visible to the handler:
 
 ```py
