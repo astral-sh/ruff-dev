@@ -4246,6 +4246,23 @@ x24[1] = "b"
 reveal_type(x24)  # revealed: dict[int | str, str | int]
 ```
 
+## Mutually recursive lambdas assigned to dictionaries
+
+Inferring each lambda's parameter type can revisit the assignment that contains it. The annotation
+on `both` should still constrain writes to `a` and the call through `a[1]`.
+
+```py
+def make():
+    a = {}
+    b = {}
+    a[0] = 1  # error: [invalid-assignment]
+    both: tuple[dict[int, str], dict[int, int]] = (a, b)
+    a[1] = lambda x: b.get(x)  # error: [invalid-assignment]
+    b[1] = lambda x: a.get(x)
+    a[1](0)  # error: [not-callable]
+    return b
+```
+
 ## Unconstrained collection use-sites
 
 Calling a method that does not constrain a collection's element type does not affect its inferred

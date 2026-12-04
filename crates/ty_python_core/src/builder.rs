@@ -5625,9 +5625,8 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
         self.visit_stmt_impl(stmt);
         let current_statement = self.pop_statement();
 
-        if current_statement.lambda_expressions.is_empty()
-            && current_statement.collection_uses.is_empty()
-        {
+        let contains_lambda = !current_statement.lambda_expressions.is_empty();
+        if !contains_lambda && current_statement.collection_uses.is_empty() {
             return;
         }
 
@@ -5659,7 +5658,11 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
             // A plain assignment can only constrain its single subscript target (see
             // `CurrentStatement::constrains_collection`), so it belongs to at most one
             // group. Returns and annotated assignments can constrain several collections.
-            if stmt.is_assign_stmt()
+            //
+            // A lambda body can query its enclosing statement for the parameter types.
+            // Keep that query independent so this cycle doesn't include unrelated writes.
+            if !contains_lambda
+                && stmt.is_assign_stmt()
                 && let Statement::Other(write) = standalone_statement
             {
                 self.collection_writes
