@@ -65,6 +65,9 @@ enum NarrowingConstraintKind<'db> {
 struct AliasedConstraint<'db> {
     #[returns(copy)]
     op: BoolOp,
+    /// Cache this so checking an enclosing alias never has to walk a shared subtree.
+    #[returns(copy)]
+    is_pure_conjunction: bool,
     #[returns(deref)]
     operands: Box<[NarrowingConstraint<'db>]>,
 }
@@ -100,11 +103,60 @@ impl<'db> NarrowingConstraint<'db> {
         Self(NarrowingConstraintKind::Replacement(ty))
     }
 
+    fn is_pure_conjunction(&self, db: &'db dyn Db) -> bool {
+        match &self.0 {
+            NarrowingConstraintKind::Intersection(_) => true,
+            NarrowingConstraintKind::Replacement(_) => false,
+            NarrowingConstraintKind::Alias(alias) => alias.is_pure_conjunction(db),
+            NarrowingConstraintKind::Combined(combined) => {
+                combined.op == BoolOp::And
+                    && combined
+                        .operands
+                        .iter()
+                        .all(|operand| operand.is_pure_conjunction(db))
+            }
+        }
+    }
+
+    fn operands(&self, db: &'db dyn Db) -> &[Self] {
+        match &self.0 {
+            NarrowingConstraintKind::Alias(alias) => alias.operands(db),
+            NarrowingConstraintKind::Combined(combined) => &combined.operands,
+            _ => &[],
+        }
+    }
+
     pub(super) fn share_for_alias(&mut self, db: &'db dyn Db) {
-        if let NarrowingConstraintKind::Combined(combined) = &mut self.0 {
+        if !matches!(self.0, NarrowingConstraintKind::Combined(_)) {
+            return;
+        }
+        let is_pure_conjunction = self.is_pure_conjunction(db);
+        while let NarrowingConstraintKind::Combined(combined) = &mut self.0 {
+            if is_pure_conjunction {
+                // A conjunction applies each operation only on its first occurrence.
+                // Reuse A in A and A, and the larger operand in A and (A and B) or
+                // (A and B) and B. Alternatives and replacements can change how often
+                // a result contributes to the union, so leave their grouping intact.
+                combined.operands.dedup_by(|right, left| {
+                    if left == right || left.operands(db).last() == Some(right) {
+                        return true;
+                    }
+                    if right.operands(db).first() == Some(left) {
+                        std::mem::swap(left, right);
+                        return true;
+                    }
+                    false
+                });
+                if combined.operands.len() == 1 {
+                    // The remaining operand may itself need interning.
+                    *self = combined.operands.remove(0);
+                    continue;
+                }
+            }
             self.0 = NarrowingConstraintKind::Alias(AliasedConstraint::new(
                 db,
                 combined.op,
+                is_pure_conjunction,
                 std::mem::take(&mut combined.operands).into_boxed_slice(),
             ));
         }
@@ -713,5 +765,48 @@ mod tests {
             constraint.apply_to(&db, &env, subject),
             UnionType::from_two_elements(&db, &env, none, Type::int_literal(32)),
         );
+    }
+
+    #[test]
+    fn repeated_conjunctions_reuse_the_alias() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let a = NarrowingConstraint::intersection(Type::none(db, &env).negate(db, &env));
+        let b = NarrowingConstraint::intersection(Type::int_literal(0).negate(db, &env));
+        let mut ab = a.clone().merge_constraint_and(b.clone());
+        ab.share_for_alias(db);
+        for mut repeated in [
+            ab.clone().merge_constraint_and(ab.clone()),
+            a.clone().merge_constraint_and(ab.clone()),
+            ab.clone().merge_constraint_and(b.clone()),
+        ] {
+            repeated.share_for_alias(db);
+            assert_eq!(repeated, ab);
+        }
+
+        // Reusing the right operand can expose an inline conjunction. Intern it too.
+        let mut abc = ab
+            .clone()
+            .merge_constraint_and(NarrowingConstraint::intersection(Type::object()));
+        let mut nested = ab.clone().merge_constraint_and(abc.clone());
+        abc.share_for_alias(db);
+        nested.share_for_alias(db);
+        assert_eq!(nested, abc);
+
+        // Changing the first occurrence of an operation can change the result.
+        let mut reversed = b.clone().merge_constraint_and(ab.clone());
+        reversed.share_for_alias(db);
+        assert_ne!(reversed, ab);
+
+        let replacement =
+            NarrowingConstraint::replacement(Type::object()).merge_constraint_and(a.clone());
+        let mut either = a;
+        either.merge_constraint_or(b);
+        for mut constraint in [either, replacement] {
+            constraint.share_for_alias(db);
+            let mut repeated = constraint.clone().merge_constraint_and(constraint.clone());
+            repeated.share_for_alias(db);
+            assert_ne!(repeated, constraint);
+        }
     }
 }
