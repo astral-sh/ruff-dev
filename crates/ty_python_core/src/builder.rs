@@ -5071,7 +5071,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
                     self.visit_body(&case.body);
 
-                    post_case_snapshots.push(self.flow_snapshot());
+                    // The merge below ignores unreachable exits. In a dispatch table where
+                    // each case reads a different place and returns, saving those snapshots
+                    // would retain a growing copy of the place states for every case.
+                    if self.current_use_def_map().reachability
+                        != ScopedReachabilityConstraintId::ALWAYS_FALSE
+                    {
+                        post_case_snapshots.push(self.flow_snapshot());
+                    }
 
                     if i != cases.len() - 1 || !has_catchall {
                         // We need to restore the state after each case, but not after the last
