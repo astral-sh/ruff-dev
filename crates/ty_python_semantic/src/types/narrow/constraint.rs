@@ -518,16 +518,22 @@ impl<'a, 'db> Evaluation<'a, 'db> {
             let mut step = root.step;
             loop {
                 self.path.push(step);
-                if !state.ty.is_never() {
-                    match &self.paths.steps[step] {
-                        Step::Finish => self.add_result(start, state.ty),
-                        Step::Apply { op, next } => {
-                            self.apply(db, env, &mut state, *op);
-                            step = *next;
-                            continue;
+                match &self.paths.steps[step] {
+                    // A TypeGuard can replace the subject with a divergent type materialized
+                    // at its lower bound. It satisfies `is_never()`, but the union still needs
+                    // the marker to resolve the cycle.
+                    Step::Finish => {
+                        if state.ty != Type::Never {
+                            self.add_result(start, state.ty);
                         }
-                        Step::Choose(alternatives) => self.choose(start, step, state, alternatives),
                     }
+                    _ if state.ty.is_never() => {}
+                    Step::Apply { op, next } => {
+                        self.apply(db, env, &mut state, *op);
+                        step = *next;
+                        continue;
+                    }
+                    Step::Choose(alternatives) => self.choose(start, step, state, alternatives),
                 }
 
                 let Some(next) = self.advance() else { break };
@@ -661,6 +667,23 @@ mod tests {
     use super::NarrowingConstraint;
     use crate::db::tests::setup_db;
     use crate::types::{Type, UnionType};
+
+    #[test]
+    fn completed_replacements_preserve_recursive_markers() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let marker =
+            Type::divergent(salsa::plumbing::Id::from_bits(1)).bottom_materialization(db, &env);
+        let replacement = NarrowingConstraint::replacement(marker);
+        let mut either = replacement.clone();
+        either.merge_constraint_or(replacement.clone());
+        assert_eq!(either.apply_to(db, &env, Type::object()), marker);
+
+        // An intersection after the replacement still rules out this path.
+        let both =
+            replacement.merge_constraint_and(NarrowingConstraint::intersection(Type::object()));
+        assert_eq!(both.apply_to(db, &env, Type::object()), Type::Never);
+    }
 
     #[test]
     fn repeated_alternatives_share_the_remaining_checks() {

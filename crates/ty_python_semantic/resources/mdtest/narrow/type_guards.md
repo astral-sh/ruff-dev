@@ -1577,3 +1577,28 @@ while True:
         value = {value}  # error: [possibly-unresolved-reference]
     reveal_type(value)  # revealed: Divergent | set[Divergent]
 ```
+
+## Repeated guards with a recursive target
+
+Repeating a guard with `or` preserves its recursive target. If we lose the recursive type and narrow
+`x` to `Never`, we miss the invalid return of `1` in the second function.
+
+```py
+from collections.abc import Callable
+from typing_extensions import TypeGuard
+from ty_extensions import Bottom
+from ty_extensions._internal import TypeOf
+
+source = lambda: source
+Guard = Callable[[object], TypeGuard[Bottom[TypeOf[source()()]]]]
+
+def single(x: object, guard: Guard) -> str:
+    if guard(x):
+        return x and 1  # error: [invalid-explicit-return] "expected `str`, found `Literal[1]`"
+    return ""
+
+def repeated(x: object, guard: Guard) -> str:
+    if guard(x) or guard(x):
+        return x and 1  # error: [invalid-explicit-return] "expected `str`, found `Literal[1]`"
+    return ""
+```
