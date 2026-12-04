@@ -2491,13 +2491,12 @@ struct CurrentPlaceStates {
 
 impl CurrentPlaceStates {
     fn get_mut(&mut self, place: ScopedPlaceId) -> Option<&mut PendingPlaceState> {
+        let place_count = self.symbols.len() + self.members.len();
         let state = match place {
             ScopedPlaceId::Symbol(symbol) => self.symbols.get_mut(symbol),
             ScopedPlaceId::Member(member) => self.members.get_mut(member),
         }?;
-        if let Some(changes) = &mut self.changes {
-            changes.touch(place);
-        }
+        CheckpointChanges::touch(&mut self.changes, place, place_count);
         Some(state)
     }
 
@@ -2507,9 +2506,11 @@ impl CurrentPlaceStates {
             ScopedPlaceId::Member(_) => ScopedPlaceId::Member(self.members.push(state)),
         };
         debug_assert_eq!(place, added);
-        if let Some(changes) = &mut self.changes {
-            changes.touch(place);
-        }
+        CheckpointChanges::touch(
+            &mut self.changes,
+            place,
+            self.symbols.len() + self.members.len(),
+        );
     }
 }
 

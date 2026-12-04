@@ -3097,6 +3097,22 @@ fn benchmark_distinct_writes_in_try(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[distinct_writes_in_try]", &code);
 }
 
+/// Rebinding the owner invalidates every tracked attribute between checkpoints.
+/// In this case a full snapshot costs less than storing the ID of each changed place.
+fn benchmark_rebinding_in_try(criterion: &mut Criterion) {
+    const COUNT: usize = 200;
+    let mut code = String::from(
+        "from typing import Any\ndef read() -> Any: ...\ndef transform(row: Any) -> None:\n",
+    );
+    for index in 0..COUNT {
+        writeln!(&mut code, "    row.field_{index} = {index}").ok();
+    }
+    code.push_str("    try:\n");
+    code.push_str(&"        row = read()\n".repeat(COUNT));
+    code.push_str("    except Exception:\n        pass\n");
+    benchmark_micro_case(criterion, "ty_micro[rebinding_in_try]", &code);
+}
+
 /// Each call adds a reachability constraint for the next statement. Passing an extra argument
 /// forces a diagnostic at every call, so scanning all ranges for each diagnostic is quadratic.
 fn benchmark_diagnostic_range_reachability(criterion: &mut Criterion) {
@@ -3441,6 +3457,7 @@ criterion_group!(
     benchmark_typeis_narrowing,
     benchmark_repeated_statement_calls,
     benchmark_distinct_writes_in_try,
+    benchmark_rebinding_in_try,
     benchmark_diagnostic_range_reachability,
     benchmark_repeated_suppressing_context_managers,
     benchmark_repeated_narrowed_assignments,

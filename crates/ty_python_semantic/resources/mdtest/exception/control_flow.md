@@ -363,15 +363,16 @@ def populate(row: dict[str, int]) -> None:
         row["b"] = 2
         stage = "b"
         row["a"] = 3
+        row["b"] = 4
         stage = "done"
     except Exception:
         reveal_type(stage)  # revealed: Literal["start", "a", "b"]
-        reveal_type(row["a"])  # revealed: Literal[0, 1]
+        reveal_type(row["a"])  # revealed: Literal[0, 1, 3]
         reveal_type(row["b"])  # revealed: Literal[0, 2]
     else:
         reveal_type(stage)  # revealed: Literal["done"]
         reveal_type(row["a"])  # revealed: Literal[3]
-        reveal_type(row["b"])  # revealed: Literal[2]
+        reveal_type(row["b"])  # revealed: Literal[4]
 ```
 
 A branch that does not change any bindings preserves the state visible to the handler:
@@ -477,6 +478,32 @@ def call_never_returns() -> None:
         may_raise()
     except:
         reveal_type(state)  # revealed: Literal[0]
+```
+
+The second lookup can fail with either branch's assignments in place. Later failures can expose both
+a simultaneous update and a subsequent change to just one variable.
+
+```py
+def read_after_branch(flag: bool, row: dict[str, int]) -> None:
+    left = right = 0
+    try:
+        if flag is True:
+            left = 1
+            row["first"]
+        else:
+            right = 2
+        row["second"]
+        left = right = 3
+        row["third"]
+        right = 4
+        row["fourth"]
+        left = 5
+    except KeyError:
+        reveal_type(left)  # revealed: Literal[0, 1, 3]
+        reveal_type(right)  # revealed: Literal[0, 2, 3, 4]
+    else:
+        reveal_type(left)  # revealed: Literal[5]
+        reveal_type(right)  # revealed: Literal[4]
 ```
 
 ## Nested handlers with merged bindings
@@ -1336,6 +1363,27 @@ def inner_handler_after_outer_checkpoint() -> None:
             reveal_type(caught_inside)  # revealed: Literal[True]
     except:
         pass
+```
+
+The first two lookups see the same bindings, but only the second is inside the nested `try`. Both
+handlers can see the assignment before the third lookup. A failure in the fallback lookup can reach
+only the outer handler.
+
+```py
+def nested_lookups(row: dict[str, int], fallback: str) -> None:
+    stage = 0
+    try:
+        row["first"]
+        try:
+            row["second"]
+            stage = 1
+            row["third"]
+        except KeyError:
+            reveal_type(stage)  # revealed: Literal[0, 1]
+            stage = 2
+            row[fallback]
+    except:
+        reveal_type(stage)  # revealed: Literal[0, 1, 2]
 ```
 
 Code in an unreachable inner handler cannot make the outer handler reachable:

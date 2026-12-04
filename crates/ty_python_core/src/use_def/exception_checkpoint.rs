@@ -1,8 +1,7 @@
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use ruff_index::{Idx, IndexSlice, IndexVec};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     FlowSnapshot, PendingPlaceState, PendingReachability, PendingReachabilityId, UseDefMapBuilder,
@@ -100,10 +99,10 @@ impl ExceptionCheckpointState {
     }
 }
 
-/// A full checkpoint starts a path. Until the path changes, later checkpoints need
-/// only the places touched since the previous one. For example, each assignment in
-/// a row converter can record just the newly written field and its inputs,
-/// avoiding a copy of the growing member table at each call.
+/// A full checkpoint starts a run. On the same path, later checkpoints can store
+/// just the places touched since the previous one. Writing one field at a time
+/// then takes linear space. Rebinding their owner can invalidate all the fields
+/// at once, in which case a new full checkpoint is cheaper.
 #[derive(Debug, Default)]
 pub(crate) struct ExceptionCheckpoints(Vec<CheckpointRun>);
 
@@ -125,14 +124,23 @@ struct CheckpointUpdate {
 #[derive(Debug)]
 pub(super) struct CheckpointChanges {
     since: Revision,
-    // Replay symbols, then members, in ID order. This preserves the order in
-    // which a full merge allocates constraints, including at the arena limits.
-    touched: BTreeSet<ScopedPlaceId>,
+    touched: FxHashSet<ScopedPlaceId>,
 }
 
 impl CheckpointChanges {
-    pub(super) fn touch(&mut self, place: ScopedPlaceId) {
-        self.touched.insert(place);
+    pub(super) fn touch(log: &mut Option<Box<Self>>, place: ScopedPlaceId, place_count: usize) {
+        let Some(changes) = log else {
+            return;
+        };
+        // A sparse entry also stores the place ID. Stop tracking as soon as the
+        // entries would cost as much as copying both place tables. The next full
+        // checkpoint starts tracking again, even on the same control-flow path.
+        if changes.touched.insert(place)
+            && changes.touched.len() * size_of::<(ScopedPlaceId, PendingPlaceState)>()
+                >= place_count * size_of::<PendingPlaceState>()
+        {
+            *log = None;
+        }
     }
 }
 
@@ -150,7 +158,7 @@ impl UseDefMapBuilder<'_> {
         let Some(mut changes) = self.places.changes.take() else {
             self.places.changes = Some(Box::new(CheckpointChanges {
                 since: revision,
-                touched: BTreeSet::new(),
+                touched: FxHashSet::default(),
             }));
             return Checkpoint {
                 revision,
@@ -158,7 +166,11 @@ impl UseDefMapBuilder<'_> {
             };
         };
 
-        let places = std::mem::take(&mut changes.touched)
+        // Replay symbols, then members, in ID order. This preserves the order in
+        // which a full merge allocates constraints, including at the arena limits.
+        let mut touched: Vec<_> = std::mem::take(&mut changes.touched).into_iter().collect();
+        touched.sort_unstable();
+        let places = touched
             .into_iter()
             .map(|place| (place, self.places[place].clone()))
             .collect();
@@ -282,7 +294,8 @@ impl UseDefMapBuilder<'_> {
             for update in run.updates {
                 snapshot.apply_update(&update, &mut symbols, &mut members);
                 let branch = self.start_merge(&snapshot);
-                let first_run = index == 0;
+                // A dense checkpoint can start another run on the same pending path.
+                let same_path = branch.joined == tip;
                 let allow_coverage = !self.has_finally_terminal_predicate;
                 self.finish_merge(
                     branch,
@@ -290,13 +303,13 @@ impl UseDefMapBuilder<'_> {
                     MergePlaces::update(
                         &snapshot.symbol_states,
                         &symbols,
-                        first_run,
+                        same_path,
                         allow_coverage,
                     ),
                     MergePlaces::update(
                         &snapshot.member_states,
                         &members,
-                        first_run,
+                        same_path,
                         allow_coverage,
                     ),
                 );
@@ -356,7 +369,7 @@ pub(super) enum MergePlaces<'a, I: Idx> {
     Update {
         states: &'a IndexSlice<I, PendingPlaceState>,
         changed: &'a [I],
-        first_run: bool,
+        same_path: bool,
     },
 }
 
@@ -364,14 +377,14 @@ impl<'a, I: Idx> MergePlaces<'a, I> {
     fn update(
         states: &'a IndexSlice<I, PendingPlaceState>,
         changed: &'a [I],
-        first_run: bool,
+        same_path: bool,
         allow_coverage: bool,
     ) -> Self {
         if allow_coverage {
             Self::Update {
                 states,
                 changed,
-                first_run,
+                same_path,
             }
         } else {
             Self::Checkpoint {
@@ -407,13 +420,13 @@ impl<'a, I: Idx> MergePlaces<'a, I> {
             Self::Update {
                 states,
                 changed,
-                first_run,
+                same_path,
             } => {
-                // During the first run the accumulator starts at the same pending node and
-                // never leaves it. Unchanged places either still share their state or were
+                // While the accumulator stays at the same pending node as the checkpoint,
+                // unchanged places either still share their state or were
                 // already merged at this node, so they have no pending gates to apply.
                 // After a branch, even a covered place may need to resume at a different join.
-                let id = if can_use_coverage && *first_run {
+                let id = if can_use_coverage && *same_path {
                     *changed.first()?
                 } else {
                     I::new(next)
@@ -433,9 +446,71 @@ impl<'a, I: Idx> MergePlaces<'a, I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scope::ScopeKind;
 
     const FLOW: Option<ScopedReachabilityConstraintId> =
         Some(ScopedReachabilityConstraintId::AMBIGUOUS);
+
+    #[test]
+    fn sparse_updates_resume_after_a_full_checkpoint() {
+        let mut builder = UseDefMapBuilder::new(ScopeKind::Function);
+        let mut checkpoints = ExceptionCheckpoints::default();
+        for i in 0..8 {
+            builder.add_place(ScopedSymbolId::new(i).into());
+        }
+        let first = builder.take_checkpoint();
+        checkpoints.push(&builder, &first);
+
+        // Touch a member before a symbol. Replay must follow the full merge's ID order.
+        let member = ScopedMemberId::new(0).into();
+        let symbol = ScopedSymbolId::new(8).into();
+        builder.add_place(member);
+        builder.add_place(symbol);
+        let sparse = builder.take_checkpoint();
+        checkpoints.push(&builder, &sparse);
+
+        // Most places change, then only one does. Neither checkpoint changes paths.
+        for i in 1..32 {
+            builder.add_place(ScopedMemberId::new(i).into());
+        }
+        let dense = builder.take_checkpoint();
+        checkpoints.push(&builder, &dense);
+        builder.add_place(ScopedMemberId::new(32).into());
+        let sparse = builder.take_checkpoint();
+        checkpoints.push(&builder, &sparse);
+
+        assert_eq!(checkpoints.0.len(), 2);
+        let first = &checkpoints.0[0];
+        let second = &checkpoints.0[1];
+        assert_eq!(first.updates.len(), 1);
+        assert_eq!(first.updates[0].places.len(), 2);
+        assert_eq!(first.updates[0].places[0].0, symbol);
+        assert_eq!(first.updates[0].places[1].0, member);
+        assert_eq!(second.first.member_states.len(), 32);
+        assert_eq!(second.updates.len(), 1);
+        assert_eq!(second.updates[0].places.len(), 1);
+        assert!(builder.merge_exception_checkpoints(checkpoints).is_some());
+    }
+
+    #[test]
+    fn losing_coverage_mid_update_resumes_at_the_next_place() {
+        let mut builder = UseDefMapBuilder::new(ScopeKind::Function);
+        for i in 0..5 {
+            builder.add_place(ScopedSymbolId::new(i).into());
+        }
+        let changed = [ScopedSymbolId::new(1), ScopedSymbolId::new(4)];
+        let mut places = MergePlaces::update(&builder.places.symbols, &changed, true, true);
+        assert_eq!(places.next_place(0, true).unwrap().0, 1);
+
+        // An arena filled while merging place 1. Even unchanged places must now
+        // contribute, including places added after this checkpoint.
+        for index in 2..=5 {
+            let (id, state, covered) = places.next_place(index, false).unwrap();
+            assert_eq!(id, index);
+            assert_eq!(state.is_some(), index < 5);
+            assert!(!covered);
+        }
+    }
 
     #[test]
     fn unchanged_branches_preserve_binding_identity() {
