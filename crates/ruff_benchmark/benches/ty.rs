@@ -2188,6 +2188,25 @@ def f(subject: Union[{members}]) -> None:
     }
 }
 
+/// Each successful check adds a positive bound. Rechecking all earlier pairs
+/// for every operand used to take cubic time and retain cubic query metadata.
+fn benchmark_positive_intersection_narrowing(criterion: &mut Criterion) {
+    const CLASSES: usize = 128;
+    let mut code = String::new();
+    for i in 0..CLASSES {
+        writeln!(code, "class C{i}: ...").unwrap();
+    }
+    let checks = (0..CLASSES)
+        .map(|i| format!("isinstance(x, C{i})"))
+        .join(" and ");
+    writeln!(code, "def f(x: object) -> bool:\n    return {checks}").unwrap();
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[positive_intersection_narrowing]",
+        &code,
+    );
+}
+
 /// Benchmark for narrowing through a long `isinstance` elif chain.
 ///
 /// This pattern is common in visitor-style dispatch code (e.g. koda-validate's
@@ -3404,6 +3423,7 @@ criterion_group!(
     benchmark_large_union_narrowing,
     benchmark_class_or_pattern_captures,
     benchmark_mapping_class_pattern_fallthrough,
+    benchmark_positive_intersection_narrowing,
     benchmark_large_isinstance_narrowing,
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
