@@ -8457,6 +8457,22 @@ static_assert(is_subtype_of(NativeReadOnlyExtra[int], NativeReadOnlyExtra[object
 static_assert(not is_subtype_of(NativeReadOnlyExtra[object], NativeReadOnlyExtra[int]))
 ```
 
+A subclass checks overrides against the inherited field types and new keys against the inherited
+extra item type, even when an intermediate class specializes both.
+
+```py
+class Options[T](TypedDict, extra_items=ReadOnly[T]):
+    value: T
+    label: str
+
+class IntOptions(Options[int]): ...
+
+# error: [invalid-typed-dict-header] "Item `extra` of type `str` is not assignable to extra items type `int`"
+class InvalidOptions(IntOptions):
+    value: str  # error: [invalid-typed-dict-field] "Inherited mutable field type `int` is incompatible with `str`"
+    extra: str
+```
+
 ### `closed=False` TypedDict cannot inherit from an `extra_items` TypedDict
 
 Explicitly setting `closed=False` on a subclass of an `extra_items` TypedDict (or a `closed=True`
