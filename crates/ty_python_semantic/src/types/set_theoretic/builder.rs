@@ -48,15 +48,17 @@ use super::{RecursivelyDefined, WIDE_UNION};
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
+use crate::types::typed_dict::SynthesizedTypedDictKind;
 use crate::types::visitor::any_over_type;
 use crate::types::{
     BytesLiteralType, ClassLiteral, ClassType, EnumLiteralType, IntersectionType,
     KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueType, LiteralValueTypeKind,
-    NegativeIntersectionElements, StringLiteralType, SubclassOfInner, SubclassOfType, Type,
-    TypePair, TypeVarBoundOrConstraints, UnionType,
+    NegativeIntersectionElements, SpecialFormType, StringLiteralType, SubclassOfInner,
+    SubclassOfType, Type, TypePair, TypeVarBoundOrConstraints, TypedDictType, UnionType,
 };
 use crate::{Db, FxIndexSet, FxOrderMap, FxOrderSet, ProgramEnvironment};
 use itertools::Itertools;
+use ruff_python_ast::name::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -2192,6 +2194,82 @@ enum IntersectionSimplification {
     Disjoint,
 }
 
+/// A required string literal field can distinguish this variant from other `TypedDict`s.
+/// Restrict this shortcut to direct subclasses so a nominal subtype check cannot take
+/// precedence over the field types. Track each class separately so that an edit to its tag
+/// invalidates the result and a cycle through its annotations falls back to the usual checks.
+#[salsa::tracked(returns(ref), cycle_result=|_, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+fn typed_dict_tag<'db>(
+    db: &'db dyn Db,
+    class: ClassType<'db>,
+) -> Option<(Name, StringLiteralType<'db>)> {
+    let (literal, _) = class.static_class_literal_and_specialization(db)?;
+    let [Type::SpecialForm(SpecialFormType::TypedDict(_))] = literal.explicit_bases(db) else {
+        return None;
+    };
+    TypedDictType::Class(class)
+        .items(db)
+        .iter()
+        .find_map(|(name, field)| {
+            if !field.is_required() {
+                return None;
+            }
+            Some((name.clone(), field.declared_ty.as_string_literal()?))
+        })
+}
+
+/// Avoid caching a relation for every pair of variants when the tags alone decide it.
+fn simplify_tagged_intersection<'db>(
+    db: &'db dyn Db,
+    first: ClassType<'db>,
+    second: TypedDictType<'db>,
+    polarity: IntersectionPolarity,
+) -> Option<IntersectionSimplification> {
+    let (name, tag) = typed_dict_tag(db, first).as_ref()?;
+    match second {
+        TypedDictType::Class(other) => {
+            let (other_name, other_tag) = typed_dict_tag(db, other).as_ref()?;
+            if name != other_name || tag == other_tag {
+                return None;
+            }
+            Some(match polarity {
+                IntersectionPolarity::Positive => IntersectionSimplification::Disjoint,
+                IntersectionPolarity::Mixed => IntersectionSimplification::SecondRedundant,
+                IntersectionPolarity::Negative => IntersectionSimplification::Unchanged,
+            })
+        }
+        TypedDictType::Synthesized(constraint) => {
+            // A comparison like `event["kind"] == "start"` excludes a schema with just
+            // one optional read-only field. It accepts every other key and places no
+            // restrictions on mutability. A required tag either satisfies it or rules it out.
+            if !matches!(polarity, IntersectionPolarity::Mixed)
+                || constraint.kind(db) != SynthesizedTypedDictKind::Schema
+                || !constraint.openness(db).is_implicitly_open()
+                || constraint.items(db).len() != 1
+            {
+                return None;
+            }
+            let field = constraint.items(db).get(name)?;
+            if field.is_required() || !field.is_read_only() {
+                return None;
+            }
+            let tags = match field.declared_ty {
+                Type::Union(union) => union.elements(db),
+                _ => std::slice::from_ref(&field.declared_ty),
+            };
+            let mut excluded = false;
+            for candidate in tags {
+                excluded |= candidate.as_string_literal()? == *tag;
+            }
+            Some(if excluded {
+                IntersectionSimplification::Disjoint
+            } else {
+                IntersectionSimplification::SecondRedundant
+            })
+        }
+    }
+}
+
 fn simplify_intersection_pair<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -2225,6 +2303,12 @@ fn simplify_intersection_pair<'db>(
             }
             (IntersectionPolarity::Negative, false) => IntersectionSimplification::Unchanged,
         };
+    }
+
+    if let (Type::TypedDict(TypedDictType::Class(first)), Type::TypedDict(second)) = (first, second)
+        && let Some(result) = simplify_tagged_intersection(db, first, second, polarity)
+    {
+        return result;
     }
 
     simplify_intersection_pair_impl(

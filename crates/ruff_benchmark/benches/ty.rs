@@ -1847,6 +1847,42 @@ fn benchmark_dict_literal_union_context(criterion: &mut Criterion) {
     );
 }
 
+fn benchmark_typed_dict_tag_narrowing(criterion: &mut Criterion) {
+    let count = 128;
+    let mut code = String::from("from typing import Literal, TypedDict, Union\n");
+    for i in 0..count {
+        writeln!(
+            code,
+            "class Event{i}(TypedDict):\n    kind: Literal['event{i}']\n    value{i}: int"
+        )
+        .unwrap();
+    }
+    let members = (0..count).map(|i| format!("Event{i}")).join(", ");
+    writeln!(code, "def dispatch(event: Union[{members}]) -> int:").unwrap();
+    let mut comparisons = code.clone();
+    code.push_str("    match event:\n");
+    for i in 0..count {
+        writeln!(
+            code,
+            "        case {{'kind': 'event{i}'}}: return event['value{i}']"
+        )
+        .unwrap();
+        writeln!(
+            comparisons,
+            "    if event['kind'] == 'event{i}': return event['value{i}']"
+        )
+        .unwrap();
+    }
+    code.push_str("    return -1\n");
+    comparisons.push_str("    return -1\n");
+    benchmark_micro_case(criterion, "ty_micro[typed_dict_tag_match]", &code);
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[typed_dict_tag_comparison]",
+        &comparisons,
+    );
+}
+
 fn benchmark_typed_dict_union_assignability(criterion: &mut Criterion) {
     let variants = |name: &str, count| {
         (0..count)
@@ -3396,6 +3432,7 @@ criterion_group!(
     benchmark_vararg_parameter_type_accumulation,
     benchmark_typed_dict_get_large_literal_union,
     benchmark_dict_literal_union_context,
+    benchmark_typed_dict_tag_narrowing,
     benchmark_typed_dict_union_assignability,
     benchmark_very_large_tuple,
     benchmark_nested_tuple_comparison,
