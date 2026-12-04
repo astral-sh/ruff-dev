@@ -279,6 +279,9 @@ impl<'db> Paths<'db> {
         group: Option<usize>,
     ) -> Option<usize> {
         match &constraint.0 {
+            // Intersecting with Never rules out every combination of earlier alternatives.
+            // Replacements to the right already have their own starts.
+            NarrowingConstraintKind::Intersection(op) if op.ty().is_never() => None,
             NarrowingConstraintKind::Intersection(op) => {
                 *self.occurrences.entry(*op).or_default() += 1;
                 Some(self.push(Step::Apply { op: *op, next }))

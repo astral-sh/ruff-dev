@@ -2673,6 +2673,26 @@ fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
     }
 }
 
+/// Each pair doubles the number of possible intersections, but the final check rules
+/// them all out. Save the checks in variables so that only the return reads the narrowed type.
+fn benchmark_impossible_boolean_guard(criterion: &mut Criterion) {
+    const PAIRS: Range<usize> = 0..10;
+
+    let mut code = String::new();
+    for i in PAIRS {
+        writeln!(code, "class A{i}: ...\nclass B{i}: ...").unwrap();
+    }
+    code.push_str("def check(x: object):\n");
+    for i in PAIRS {
+        writeln!(code, "    pair{i} = isinstance(x, (A{i}, B{i}))").unwrap();
+    }
+    let condition = PAIRS.map(|i| format!("pair{i}")).join(" and ");
+    code.push_str("    allowed = isinstance(x, ())\n");
+    writeln!(code, "    if {condition} and allowed:\n        return x").unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[impossible_boolean_guard]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
 ///
 /// Excluding rejected gradual string literals must not expand the complement of each intersection
@@ -3439,6 +3459,7 @@ criterion_group!(
     benchmark_enum_union_equality,
     benchmark_disjoint_membership_exclusions,
     benchmark_repeated_boolean_guard,
+    benchmark_impossible_boolean_guard,
     benchmark_gradual_literal_union_equality,
     benchmark_gradual_intersection_union_equality,
     benchmark_gradual_intersection_negation,
