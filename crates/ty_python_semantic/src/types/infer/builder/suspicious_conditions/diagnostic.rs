@@ -1528,7 +1528,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             let place = places.symbol_id(&name.id)?;
             let (constraint, _) = infer_narrowing_constraints(db, predicate, place.into());
             NarrowingConstraint::intersection(ty)
-                .merge_constraint_and(constraint?)
+                .merge_constraint_and(db, constraint?)
                 .evaluate_constraint_type(db, env)
                 .is_never()
                 .then_some(name)

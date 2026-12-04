@@ -1282,9 +1282,66 @@ impl<'db> NarrowingConstraint<'db> {
             .chain(combined.iter().map(Cow::Borrowed))
     }
 
+    /// Recognize `None | (~Literal[a] & ~Literal[b] & ...)`.
+    ///
+    /// Each exclusion keeps `None` and cannot introduce a positive specialization of
+    /// the subject. This matters when applying these constraints to a gradual type. For
+    /// example, `P[Any] & None` need not absorb `P[int] & None` for a protocol `P`.
+    fn none_or_literal_exclusions(
+        &self,
+        db: &'db dyn Db,
+    ) -> Option<(&Conjunctions<'db>, &Conjunctions<'db>)> {
+        let NarrowingConstraintKind::Combined(combined) = &self.0 else {
+            return None;
+        };
+        if !combined.replacement_disjuncts.is_empty() {
+            return None;
+        }
+        // Keep the leading `None` in place. An earlier cross term could otherwise
+        // determine the order of the resulting union.
+        let [none, exclusions] = combined.intersection_disjuncts.as_slice() else {
+            return None;
+        };
+        let [NarrowingOperation::Intersection(guard)] = none.conjuncts.as_slice() else {
+            return None;
+        };
+        if !guard.is_none(db) {
+            return None;
+        }
+        for operation in &exclusions.conjuncts {
+            let NarrowingOperation::Intersection(Type::Intersection(intersection)) = operation
+            else {
+                return None;
+            };
+            if !intersection.is_simple_negation(db) {
+                return None;
+            }
+            let Type::LiteralValue(literal) = intersection.iter_negative(db).next()? else {
+                return None;
+            };
+            if !literal.is_concrete_builtin() {
+                return None;
+            }
+        }
+        Some((none, exclusions))
+    }
+
     /// Merge two constraints, taking their intersection but respecting "replacement" semantics (with
     /// `other` winning)
-    pub(crate) fn merge_constraint_and(&self, other: Self) -> Self {
+    pub(crate) fn merge_constraint_and(&self, db: &'db dyn Db, other: Self) -> Self {
+        // Failing each clause of `(x is not None and x == "a") or (x is not None and x == "b")`
+        // gives `(None | ~"a") & (None | ~"b")`. Distributing the shared guard doubles the
+        // number of alternatives with every clause. Keep `None | (~"a" & ~"b")` instead.
+        if let Some((none, left)) = self.none_or_literal_exclusions(db)
+            && let Some((other_none, right)) = other.none_or_literal_exclusions(db)
+            && none == other_none
+        {
+            return Self::from_disjuncts(
+                smallvec![none.clone(), left.clone().and_with(right.clone())],
+                smallvec![],
+            );
+        }
+
         // Distribute AND over OR: (A1 | A2 | ...) AND (B1 | B2 | ...)
         // becomes (A1 & B1) | (A1 & B2) | ... | (A2 & B1) | ...
         //
@@ -1411,7 +1468,7 @@ enum PatternNarrowingResult<'db> {
 impl<'db> PatternNarrowingResult<'db> {
     fn merge_alternatives(
         alternatives: impl Iterator<Item = Self>,
-        merge_constraints: fn(
+        merge_constraints: impl Fn(
             Option<NarrowingConstraints<'db>>,
             Option<NarrowingConstraints<'db>>,
         ) -> Option<NarrowingConstraints<'db>>,
@@ -1460,6 +1517,7 @@ impl<'db> ExpressionNarrowingConstraints<'db> {
 }
 
 fn insert_narrowing_constraint<'db>(
+    db: &'db dyn Db,
     constraints: &mut NarrowingConstraints<'db>,
     place: ScopedPlaceId,
     constraint: NarrowingConstraint<'db>,
@@ -1467,7 +1525,7 @@ fn insert_narrowing_constraint<'db>(
     constraints
         .entry(place)
         .and_modify(|existing| {
-            *existing = existing.merge_constraint_and(constraint.clone());
+            *existing = existing.merge_constraint_and(db, constraint.clone());
         })
         .or_insert(constraint);
 }
@@ -1482,6 +1540,7 @@ fn insert_narrowing_constraint<'db>(
 /// - Take the right conjunct if it has a `replacement`
 /// - Intersect the constraints normally otherwise
 fn merge_constraints_and<'db>(
+    db: &'db dyn Db,
     into: &mut NarrowingConstraints<'db>,
     from: NarrowingConstraints<'db>,
 ) {
@@ -1494,7 +1553,7 @@ fn merge_constraints_and<'db>(
             Entry::Occupied(mut entry) => {
                 let into_constraint = entry.get();
 
-                entry.insert(into_constraint.merge_constraint_and(from_constraint));
+                entry.insert(into_constraint.merge_constraint_and(db, from_constraint));
             }
             Entry::Vacant(entry) => {
                 entry.insert(from_constraint);
@@ -1814,7 +1873,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                     // When this alias is used for narrowing, that is, within a block like `if is_none: ...`,
                     // both the constraint `is_none: Literal[True]` and the constraint `x: None` should be imposed.
                     // The former is `constraints` and the latter is `aliased_constraints`.
-                    Self::merge_optional_constraints_and(constraints, aliased_constraints)
+                    Self::merge_optional_constraints_and(self.db, constraints, aliased_constraints)
                 } else {
                     constraints
                 }
@@ -1833,7 +1892,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                         NarrowingConstraints::from_iter([(place, constraint)])
                     });
 
-                Self::merge_optional_constraints_and(constraints, nominal_constraints)
+                Self::merge_optional_constraints_and(self.db, constraints, nominal_constraints)
             }
             ast::Expr::Subscript(subscript) => {
                 let constraints = self.evaluate_simple_expr(expression_node, is_positive);
@@ -1852,7 +1911,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                         NarrowingConstraints::from_iter([(place, constraint)])
                     });
 
-                Self::merge_optional_constraints_and(constraints, subscript_constraints)
+                Self::merge_optional_constraints_and(self.db, constraints, subscript_constraints)
             }
             ast::Expr::Compare(expr_compare) => {
                 self.evaluate_expr_compare(expr_compare, expression, is_positive)
@@ -1975,12 +2034,13 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
     }
 
     fn merge_optional_constraints_and(
+        db: &'db dyn Db,
         left: Option<NarrowingConstraints<'db>>,
         right: Option<NarrowingConstraints<'db>>,
     ) -> Option<NarrowingConstraints<'db>> {
         match (left, right) {
             (Some(mut left), Some(right)) => {
-                merge_constraints_and(&mut left, right);
+                merge_constraints_and(db, &mut left, right);
                 Some(left)
             }
             (Some(left), None) => Some(left),
@@ -2023,10 +2083,12 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             }
             Truthiness::Ambiguous => {
                 let body_constraints = Self::merge_optional_constraints_and(
+                    db,
                     self.evaluate_expression_node_predicate(&expr_if.test, expression, true),
                     self.evaluate_expression_node_predicate(&expr_if.body, expression, is_positive),
                 );
                 let orelse_constraints = Self::merge_optional_constraints_and(
+                    db,
                     self.evaluate_expression_node_predicate(&expr_if.test, expression, false),
                     self.evaluate_expression_node_predicate(
                         &expr_if.orelse,
@@ -2074,12 +2136,15 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             {
                 PatternNarrowingResult::Possible(Some(constraints))
             }
-            PatternPredicateKind::Or(predicates) => PatternNarrowingResult::merge_alternatives(
-                predicates.iter().map(|predicate| {
-                    self.evaluate_negative_pattern_predicate_kind(predicate, subject)
-                }),
-                Self::merge_optional_constraints_and,
-            ),
+            PatternPredicateKind::Or(predicates) => {
+                let db = self.db;
+                PatternNarrowingResult::merge_alternatives(
+                    predicates.iter().map(|predicate| {
+                        self.evaluate_negative_pattern_predicate_kind(predicate, subject)
+                    }),
+                    |left, right| Self::merge_optional_constraints_and(db, left, right),
+                )
+            }
             PatternPredicateKind::As(Some(pattern), _) => {
                 self.evaluate_negative_pattern_predicate_kind(pattern, subject)
             }
@@ -3870,7 +3935,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
 
         match (target_constraints, value_constraints) {
             (Some(mut target), Some(value)) => {
-                merge_constraints_and(&mut target, value);
+                merge_constraints_and(self.db, &mut target, value);
                 Some(target)
             }
             (Some(constraints), None) | (None, Some(constraints)) => Some(constraints),
@@ -4285,6 +4350,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     );
                     if narrowed != arg_type {
                         insert_narrowing_constraint(
+                            db,
                             &mut constraints,
                             self.expect_place(&target),
                             NarrowingConstraint::replacement(narrowed),
@@ -4334,7 +4400,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     *operator,
                     is_positive,
                 ) {
-                    insert_narrowing_constraint(&mut constraints, place, constraint);
+                    insert_narrowing_constraint(db, &mut constraints, place, constraint);
                 } else if let Some((place, constraint)) = self.narrow_tuple_subscript(
                     value_type,
                     &subscript.value,
@@ -4343,7 +4409,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     *operator,
                     is_positive,
                 ) {
-                    insert_narrowing_constraint(&mut constraints, place, constraint);
+                    insert_narrowing_constraint(db, &mut constraints, place, constraint);
                 }
             };
 
@@ -4519,7 +4585,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     )
                     && !rebound_after(&attribute.value)
                 {
-                    insert_narrowing_constraint(&mut constraints, place, constraint);
+                    insert_narrowing_constraint(db, &mut constraints, place, constraint);
                 }
             }
         }
@@ -4619,12 +4685,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             {
                 let place = self.expect_place(&narrowable);
                 let constraint = NarrowingConstraint::intersection(ty);
-                constraints
-                    .entry(place)
-                    .and_modify(|existing| {
-                        *existing = existing.merge_constraint_and(constraint.clone());
-                    })
-                    .or_insert(constraint);
+                insert_narrowing_constraint(db, &mut constraints, place, constraint);
             }
 
             // Right-hand side narrowing for:
@@ -4647,12 +4708,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             {
                 let place = self.expect_place(&narrowable);
                 let constraint = NarrowingConstraint::intersection(ty);
-                constraints
-                    .entry(place)
-                    .and_modify(|existing| {
-                        *existing = existing.merge_constraint_and(constraint.clone());
-                    })
-                    .or_insert(constraint);
+                insert_narrowing_constraint(db, &mut constraints, place, constraint);
 
                 // Use the narrowed type for subsequent comparisons in a chain.
                 last_rhs_ty = Some(IntersectionType::from_two_elements(
@@ -4792,6 +4848,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                                 )
                         {
                             insert_narrowing_constraint(
+                                db,
                                 &mut constraints,
                                 tuple_place,
                                 tuple_constraint,
@@ -4882,6 +4939,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                             )
                     {
                         insert_narrowing_constraint(
+                            db,
                             &mut constraints,
                             tuple_place,
                             tuple_constraint,
@@ -5037,8 +5095,11 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             ) {
                 PatternNarrowingResult::Impossible => return PatternNarrowingResult::Impossible,
                 PatternNarrowingResult::Possible(element_constraints) => {
-                    constraints =
-                        Self::merge_optional_constraints_and(constraints, element_constraints);
+                    constraints = Self::merge_optional_constraints_and(
+                        self.db,
+                        constraints,
+                        element_constraints,
+                    );
                 }
             }
         }
@@ -5096,7 +5157,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             return PatternNarrowingResult::Possible(None);
         };
         if NarrowingConstraint::intersection(subject_ty)
-            .merge_constraint_and(constraint.clone())
+            .merge_constraint_and(db, constraint.clone())
             .evaluate_constraint_type(db, &self.env)
             .is_never()
         {
@@ -5221,7 +5282,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                 let mut aggregation: Option<NarrowingConstraints> = None;
                 for sub_constraint in sub_constraints.into_iter().flatten() {
                     if let Some(ref mut some_aggregation) = aggregation {
-                        merge_constraints_and(some_aggregation, sub_constraint);
+                        merge_constraints_and(db, some_aggregation, sub_constraint);
                     } else {
                         aggregation = Some(sub_constraint);
                     }
@@ -5824,5 +5885,37 @@ impl<'db> NarrowingEvaluatorExtension<'db> for NarrowingEvaluator<'_, 'db> {
         place: ScopedPlaceId,
     ) -> Type<'db> {
         narrow_type_by_constraint(db, env, self, base_type, place)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NarrowingConstraint, NarrowingConstraintKind, Type};
+    use crate::db::tests::setup_db;
+
+    #[test]
+    fn keep_repeated_none_checks_factored() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let clause = |value| {
+            let mut constraint = NarrowingConstraint::intersection(Type::none(&db, &env));
+            constraint.merge_constraint_or(NarrowingConstraint::intersection(
+                Type::int_literal(value).negate(&db, &env),
+            ));
+            constraint
+        };
+
+        let mut result = clause(0);
+        for value in 1..8 {
+            result = result.merge_constraint_and(&db, clause(value));
+        }
+        let NarrowingConstraintKind::Combined(combined) = result.0 else {
+            panic!("expected a disjunction");
+        };
+        let [none, exclusions] = combined.intersection_disjuncts.as_slice() else {
+            panic!("expected two alternatives");
+        };
+        assert_eq!(none.conjuncts.len(), 1);
+        assert_eq!(exclusions.conjuncts.len(), 8);
     }
 }

@@ -83,6 +83,71 @@ def _(x: A | None | Literal[1]):
     isinstance(x, A) or x is not None and reveal_type(x)  # revealed: Literal[1]
 ```
 
+## Repeated guards
+
+If none of the clauses match, either the shared guard failed or all the comparisons failed.
+
+```py
+def check(x: str | None):
+    if (x is not None and x == "a") or (x is not None and x == "b") or (x is not None and x == "c"):
+        reveal_type(x)  # revealed: Literal["a", "b", "c"]
+    else:
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
+```
+
+An earlier cross term can simplify to `None` before the two copies of the guard meet. Preserve the
+order of the inferred union in that case.
+
+```py
+def check_order(x: str | None):
+    if (x != "b" or x is None) and (x is None or x == "a"):
+        reveal_type(x)  # revealed: None | Literal["a"]
+```
+
+A `TypeGuard` can replace the previous type. Its position still matters.
+
+```py
+from typing import TypeGuard
+
+def is_str(x: object) -> TypeGuard[str]:
+    return isinstance(x, str)
+
+def check_replacement(x: int | None):
+    if (x is None or is_str(x)) and (x is None or x == 1):
+        reveal_type(x)  # revealed: None
+    if (x is None or x == 1) and (x is None or is_str(x)):
+        reveal_type(x)  # revealed: str | None
+```
+
+## A shared guard can overlap a more specific alternative
+
+Even when both clauses allow `None`, a positive constraint can contribute another specialization of
+the subject. Dropping that alternative would hide an invalid call to `append`.
+
+```toml
+[analysis]
+strict-generic-narrowing = true
+```
+
+```py
+from typing import Any, Literal, Protocol, TypeVar
+from typing_extensions import TypeIs
+
+T = TypeVar("T", bound=str)
+
+class P(Protocol[T]):
+    def __dir__(self) -> list[T]: ...
+
+def is_names(x: object) -> TypeIs[P[Literal["name"]]]:
+    raise NotImplementedError
+
+def check(x: P[Any]):
+    if (x is None or is_names(x)) and (x is None or x is True):
+        if x is None:
+            reveal_type(x)  # revealed: (P[Any] & None) | (P[Literal["name"]] & None)
+            x.__dir__().append("bad")  # error: [invalid-argument-type]
+```
+
 ## Narrowing after a nested boolean expression
 
 A later operand sees the narrowing from earlier operands. After the expression, only the narrowing

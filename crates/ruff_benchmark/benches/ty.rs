@@ -2647,6 +2647,24 @@ fn benchmark_disjoint_membership_exclusions(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[disjoint_membership_exclusions]", code);
 }
 
+/// The false branch of each clause allows `None`. Distributing that alternative over every
+/// other clause would produce exponentially many ways to reach the final return.
+fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
+    let condition = (0..14)
+        .map(|i| format!(r#"(x is not None and x == "s{i}")"#))
+        .join(" or ");
+    let code = format!(
+        "
+        def select(x: str | None):
+            if {condition}:
+                return x
+            return None
+        "
+    );
+
+    benchmark_micro_case(criterion, "ty_micro[repeated_boolean_guard]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
 ///
 /// Excluding rejected gradual string literals must not expand the complement of each intersection
@@ -3412,6 +3430,7 @@ criterion_group!(
     benchmark_literal_equality_fallthrough_guarded_any,
     benchmark_enum_union_equality,
     benchmark_disjoint_membership_exclusions,
+    benchmark_repeated_boolean_guard,
     benchmark_gradual_literal_union_equality,
     benchmark_gradual_intersection_union_equality,
     benchmark_gradual_intersection_negation,
