@@ -106,29 +106,42 @@ impl<'db> NarrowingConstraint<'db> {
     /// Flatten left-associative runs so long conditions stay shallow. Keep the grouping
     /// of a nested right operand when it determines which replacement paths are distinct.
     fn merge(&mut self, op: BoolOp, mut other: Self) {
+        // Repeating an intersection directly never changes an ordered conjunction.
+        // Drop it here so successive reads can reuse the same narrowing input. Repeated
+        // replacements, or intersections separated by a replacement, can still matter.
         if let NarrowingConstraintKind::Combined(left) = &mut self.0
             && left.op == op
         {
-            left.operands.push(other);
+            if !matches!(other.0, NarrowingConstraintKind::Intersection(_))
+                || left.operands.last() != Some(&other)
+            {
+                left.operands.push(other);
+            }
             return;
         }
 
-        let left = std::mem::replace(self, Self::intersection(Type::Never));
-        if matches!(left.0, NarrowingConstraintKind::Intersection(_))
-            && let NarrowingConstraintKind::Combined(right) = &mut other.0
-            && right.op == op
-        {
-            // Prepending an intersection cannot introduce another replacement.
-            right.operands.insert(0, left);
-            *self = other;
-        } else {
-            *self = Self(NarrowingConstraintKind::Combined(Box::new(
-                CombinedNarrowingConstraint {
-                    op,
-                    operands: vec![left, other],
-                },
-            )));
+        if matches!(self.0, NarrowingConstraintKind::Intersection(_)) {
+            if *self == other {
+                return;
+            }
+            if let NarrowingConstraintKind::Combined(right) = &mut other.0
+                && right.op == op
+            {
+                // Prepending an intersection cannot introduce another replacement.
+                if right.operands.first() != Some(self) {
+                    right.operands.insert(0, self.clone());
+                }
+                *self = other;
+                return;
+            }
         }
+        let left = std::mem::replace(self, Self::intersection(Type::Never));
+        *self = Self(NarrowingConstraintKind::Combined(Box::new(
+            CombinedNarrowingConstraint {
+                op,
+                operands: vec![left, other],
+            },
+        )));
     }
 
     pub(crate) fn apply_to(
