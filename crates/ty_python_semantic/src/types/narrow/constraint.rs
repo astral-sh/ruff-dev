@@ -733,11 +733,22 @@ impl<'a, 'db> Evaluation<'a, 'db> {
             (position <= matched).then_some(matched + usize::from(position == matched))
         };
         let mut matches: Outputs<usize> = Outputs::default();
-        let mut extend = |matched, step| {
-            // Most alternatives in a flat condition are single checks. Reject
-            // incompatible ones without allocating an entry for each occurrence.
-            if let Step::Apply(op) = self.paths.steps[step] {
-                return advance(matched, op);
+        let mut extend = |mut matched, mut step| {
+            // A sequence of individual checks has at most one match. Walk short
+            // sequences without allocating a cache entry for each check. Limit
+            // this work so callers of a long shared sequence still reuse its tail.
+            for _ in 0..8 {
+                match self.paths.steps[step] {
+                    Step::Apply(op) => return advance(matched, op),
+                    Step::Then(first, next) => {
+                        let Step::Apply(op) = self.paths.steps[first] else {
+                            break;
+                        };
+                        matched = advance(matched, op)?;
+                        step = next;
+                    }
+                    _ => break,
+                }
             }
 
             let mut longest = None;
