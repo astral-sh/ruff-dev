@@ -5,15 +5,20 @@
 //! `(None | ~"a") & (None | ~"b") & ...`. Distributing eagerly doubles the number of
 //! conjunctions at each step, even though most paths narrow `str | None` to `None`.
 //!
-//! [`Paths`] links each alternative to the remaining conditions. We walk these paths in
-//! the same order as the distributed conjunctions, sharing a suffix when it can't change
-//! the result. Two details matter for precision. A repeated generic filter can behave
-//! differently after intervening checks, and union normalization can depend on how often
-//! a type occurs.
+//! [`Paths`] compiles each alias once. The caller keeps its remaining checks on a stack.
+//! We walk paths in the order of the distributed conjunctions, reusing exits from shared
+//! aliases and skipping suffixes that can't change the union. Two details matter for
+//! precision. A repeated generic filter can behave differently after intervening checks,
+//! and union normalization can depend on how often a type occurs.
+
+mod paths;
+
+use std::rc::Rc;
 
 use ruff_python_ast::BoolOp;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use self::paths::{Outputs, Paths, Step};
 use super::filter_generic_narrowing_constraint;
 use crate::types::{IntersectionType, Type, UnionBuilder, UnionType};
 use crate::{Db, FxOrderSet, ProgramEnvironment};
@@ -202,11 +207,10 @@ impl<'db> NarrowingConstraint<'db> {
         }
 
         let mut paths = Paths::default();
-        let finish = paths.push(Step::Finish);
-        if let Some(step) = paths.prepend(db, self, finish, None) {
-            paths.add_start(subject, step, None);
-        }
-        Evaluation::new(&paths, UnionBuilder::new(db, env)).evaluate(db, env)
+        let Some(root) = paths.build(db, self, subject) else {
+            return Type::Never;
+        };
+        Evaluation::new(&paths, UnionBuilder::new(db, env)).evaluate(db, env, root)
     }
 }
 
@@ -243,158 +247,6 @@ impl<'db> NarrowingInput<'db> {
         }
 
         cached(db, self).unwrap_or_else(|| evaluate(db, self))
-    }
-}
-
-/// Each path represents one ordered conjunction. Alternatives point to a common suffix
-/// instead of copying it. Every edge points to a lower index.
-enum Step<'db> {
-    Finish,
-    Apply {
-        op: NarrowingOperation<'db>,
-        next: usize,
-    },
-    Choose(Vec<usize>),
-}
-
-struct Start<'db> {
-    ty: Type<'db>,
-    step: usize,
-    /// Starts in the same product contribute each distinct conjunction only once.
-    group: usize,
-}
-
-#[derive(Default)]
-struct Paths<'db> {
-    steps: Vec<Step<'db>>,
-    starts: Vec<Start<'db>>,
-    occurrences: FxHashMap<NarrowingOperation<'db>, usize>,
-}
-
-impl<'db> Paths<'db> {
-    fn push(&mut self, step: Step<'db>) -> usize {
-        let index = self.steps.len();
-        self.steps.push(step);
-        index
-    }
-
-    fn add_start(&mut self, ty: Type<'db>, step: usize, group: Option<usize>) {
-        *self
-            .occurrences
-            .entry(NarrowingOperation::Intersection(ty))
-            .or_default() += 1;
-        self.starts.push(Start {
-            ty,
-            step,
-            group: group.unwrap_or(self.starts.len()),
-        });
-    }
-
-    /// Return the entry for paths that intersect the incoming type. A replacement starts
-    /// its own path, ignoring everything to its left but still following the same suffix.
-    ///
-    /// Distributing an AND removes duplicate conjunctions within each product. In particular,
-    /// for A and B, the replacements from B come first, followed by one product of all the
-    /// replacements from A with the intersections from B. Keep these groups separate.
-    fn prepend(
-        &mut self,
-        db: &'db dyn Db,
-        constraint: &NarrowingConstraint<'db>,
-        next: usize,
-        group: Option<usize>,
-    ) -> Option<usize> {
-        let (op, operands) = match &constraint.0 {
-            // Intersecting with Never rules out every combination of earlier alternatives.
-            // Replacements to the right already have their own starts.
-            NarrowingConstraintKind::Intersection(op) if op.ty().is_never() => return None,
-            NarrowingConstraintKind::Intersection(op) => {
-                *self.occurrences.entry(*op).or_default() += 1;
-                return Some(self.push(Step::Apply { op: *op, next }));
-            }
-            NarrowingConstraintKind::Replacement(ty) => {
-                self.add_start(*ty, next, group);
-                return None;
-            }
-            NarrowingConstraintKind::Combined(combined) => {
-                (combined.op, combined.operands.as_slice())
-            }
-            NarrowingConstraintKind::Alias(alias) => (alias.op(db), alias.operands(db)),
-        };
-        match op {
-            BoolOp::And => {
-                let (right, left) = operands.split_last().unwrap();
-                let mut next = self.prepend(db, right, next, group)?;
-                let group = group.unwrap_or(self.starts.len());
-                for operand in left.iter().rev() {
-                    next = self.prepend(db, operand, next, Some(group))?;
-                }
-                Some(next)
-            }
-            BoolOp::Or => {
-                let alternatives = operands
-                    .iter()
-                    .filter_map(|operand| self.prepend(db, operand, next, group))
-                    .collect::<Vec<_>>();
-                match alternatives.as_slice() {
-                    [] => None,
-                    [only] => Some(*only),
-                    _ => Some(self.push(Step::Choose(alternatives))),
-                }
-            }
-        }
-    }
-
-    /// Only needed when repeating a result could change union normalization. Find the
-    /// first path in this product with exactly the same ordered, distinct operations.
-    /// Matching a path only needs the length of the prefix matched so far. An operation
-    /// either repeats one in the prefix, extends it by one, or rules this path out.
-    fn is_first(
-        &self,
-        start: usize,
-        path: &[usize],
-        operations: &FxOrderSet<NarrowingOperation<'db>>,
-    ) -> bool {
-        let root = &self.starts[start];
-        let target = *path.last().unwrap();
-        let mut visited = FxHashSet::default();
-        for (i, other) in self.starts[..=start].iter().enumerate() {
-            if other.group != root.group || other.ty != root.ty {
-                continue;
-            }
-            let mut pending = vec![(other.step, 1, (i == start).then_some(path))];
-            while let Some((index, matched, current)) = pending.pop() {
-                if index < target || !visited.insert((index, matched)) {
-                    continue;
-                }
-                let current = current.and_then(|path| path.strip_prefix(&[index]));
-                if index == target && matched == operations.len() {
-                    return current.is_some();
-                }
-                match &self.steps[index] {
-                    Step::Finish => {}
-                    Step::Apply { op, next } => {
-                        if let Some(position) = operations.get_index_of(op)
-                            && position <= matched
-                        {
-                            pending.push((
-                                *next,
-                                matched + usize::from(position == matched),
-                                current,
-                            ));
-                        }
-                    }
-                    Step::Choose(alternatives) => {
-                        pending.extend(
-                            alternatives
-                                .iter()
-                                .rev()
-                                .map(|&next| (next, matched, current)),
-                        );
-                    }
-                }
-            }
-        }
-        unreachable!("the current path matches its own operations")
     }
 }
 
@@ -441,11 +293,61 @@ impl<'db> Dependencies<'db> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Trace<'db> {
+    state: Option<PathState<'db>>,
+    operations: Vec<NarrowingOperation<'db>>,
+}
+
+impl<'db> Trace<'db> {
+    fn apply(
+        self: &Rc<Self>,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        op: NarrowingOperation<'db>,
+    ) -> Option<(Rc<Self>, usize)> {
+        let state = match self.state {
+            Some(state) if state.ty.is_never() => return None,
+            Some(_) if self.operations.contains(&op) => return Some((Rc::clone(self), 0)),
+            Some(mut state) => {
+                state.apply(db, env, op);
+                state
+            }
+            None => PathState::new(op.ty()),
+        };
+        if state.ty == Type::Never {
+            return None;
+        }
+        let mut operations = self.operations.clone();
+        operations.push(op);
+        let cost = operations.len();
+        Some((
+            Rc::new(Self {
+                state: Some(state),
+                operations,
+            }),
+            cost,
+        ))
+    }
+}
+
+enum Alternatives<'a, 'db> {
+    Steps(&'a [usize]),
+    Shared {
+        input: Rc<Trace<'db>>,
+        exits: Vec<Rc<Trace<'db>>>,
+    },
+    /// The cache filled. Walk the body directly, remembering the exits already visited.
+    Replay(Vec<Rc<Trace<'db>>>),
+}
+
 struct Fork<'a, 'db> {
     step: usize,
-    state: PathState<'db>,
-    remaining: std::slice::Iter<'a, usize>,
-    depth: usize,
+    state: Option<PathState<'db>>,
+    alternatives: Alternatives<'a, 'db>,
+    next: usize,
+    suffix: Vec<usize>,
+    product: Option<usize>,
     prefix: usize,
     generation: usize,
     dependencies: Dependencies<'db>,
@@ -471,13 +373,15 @@ impl<'db> Fork<'_, 'db> {
     }
 }
 
-/// Walk the paths in the order of the distributed conjunctions. Keep a single prefix
-/// and restore it when moving to the next alternative. The stack grows with the number
-/// of choices along a path, even when a flat condition contains thousands of clauses.
+/// Walk the paths in distribution order. A fork saves the caller's remaining
+/// steps, so different uses of a shared body can return to different callers.
 struct Evaluation<'a, 'db> {
     paths: &'a Paths<'db>,
     forks: Vec<Fork<'a, 'db>>,
-    path: Vec<usize>,
+    pending: Vec<usize>,
+    state: Option<PathState<'db>>,
+    /// Index of the first fork within the current product.
+    product: Option<usize>,
     operations: FxOrderSet<NarrowingOperation<'db>>,
 
     union: UnionBuilder<'db>,
@@ -486,10 +390,18 @@ struct Evaluation<'a, 'db> {
     generation: usize,
     check_prefixes: bool,
 
+    summaries: Outputs<Rc<Trace<'db>>>,
+    summary_limit: usize,
     /// Conditions under which a whole suffix leaves the current union unchanged.
-    cache: FxHashMap<(usize, PathState<'db>), Vec<Dependencies<'db>>>,
+    cache: FxHashMap<(usize, Option<PathState<'db>>), CachedSuffix<'db>>,
     /// Applications observed to leave the path type unchanged, independent of the union.
     unchanged: FxHashSet<(PathState<'db>, NarrowingOperation<'db>)>,
+}
+
+#[derive(Default)]
+struct CachedSuffix<'db> {
+    pending: Vec<usize>,
+    entries: Vec<Dependencies<'db>>,
 }
 
 impl<'a, 'db> Evaluation<'a, 'db> {
@@ -497,59 +409,100 @@ impl<'a, 'db> Evaluation<'a, 'db> {
         Self {
             paths,
             forks: Vec::new(),
-            path: Vec::new(),
+            pending: Vec::new(),
+            product: None,
             operations: FxOrderSet::default(),
             union,
             ignored_at: FxHashMap::default(),
             generation: 1,
             check_prefixes: false,
+            summaries: Outputs::default(),
+            // Allow several inputs and exits per step. This bounds optional reuse
+            // in proportion to the compiled program, even for a very wide product.
+            summary_limit: paths.steps.len().saturating_mul(16),
+            state: None,
             cache: FxHashMap::default(),
             unchanged: FxHashSet::default(),
         }
     }
 
-    fn evaluate(mut self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
-        for (start, root) in self.paths.starts.iter().enumerate() {
-            self.path.clear();
-            self.operations.clear();
-            self.operations
-                .insert(NarrowingOperation::Intersection(root.ty));
-            let mut state = PathState::new(root.ty);
-            let mut step = root.step;
-            loop {
-                self.path.push(step);
-                match &self.paths.steps[step] {
-                    // A TypeGuard can replace the subject with a divergent type materialized
-                    // at its lower bound. It satisfies `is_never()`, but the union still needs
-                    // the marker to resolve the cycle.
-                    Step::Finish => {
-                        if state.ty != Type::Never {
-                            self.add_result(start, state.ty);
-                        }
+    fn evaluate(
+        mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        root: usize,
+    ) -> Type<'db> {
+        self.pending.push(root);
+        loop {
+            match self.pending.pop() {
+                // A TypeGuard can replace the subject with a divergent type materialized
+                // at its lower bound. It satisfies `is_never()`, but the union still needs
+                // the marker to resolve the cycle.
+                None => {
+                    if let Some(result) = self.state
+                        && result.ty != Type::Never
+                    {
+                        self.add_result(result.ty);
                     }
-                    _ if state.ty.is_never() => {}
-                    Step::Apply { op, next } => {
-                        self.apply(db, env, &mut state, *op);
-                        step = *next;
+                }
+                Some(_) if self.state.is_some_and(|state| state.ty.is_never()) => {}
+                Some(step) if self.product.is_some() && self.paths.shared.contains(&step) => {
+                    // Only collapse identical exits inside a product. Separate
+                    // replacement groups may contribute the same type more than once.
+                    self.choose(
+                        step,
+                        Alternatives::Shared {
+                            input: Rc::new(Trace {
+                                state: self.state,
+                                operations: self.operations.iter().copied().collect(),
+                            }),
+                            exits: Vec::new(),
+                        },
+                    );
+                }
+                Some(step) => {
+                    if self.visit(db, env, step) {
                         continue;
                     }
-                    Step::Choose(alternatives) => self.choose(start, step, state, alternatives),
                 }
-
-                let Some(next) = self.advance() else { break };
-                (step, state) = next;
+            }
+            if !self.advance(db, env) {
+                break;
             }
         }
         self.union.build()
+    }
+
+    /// Execute a step directly. Return whether to continue along this path.
+    /// A choice needs to advance to its first alternative (or backtrack on a cache hit).
+    fn visit(&mut self, db: &'db dyn Db, env: &ProgramEnvironment<'db>, step: usize) -> bool {
+        match &self.paths.steps[step] {
+            Step::Apply(op) => self.apply(db, env, *op),
+            Step::Then(first, next) => self.pending.extend([*next, *first]),
+            Step::Product(child) => {
+                self.product.get_or_insert(self.forks.len());
+                self.pending.push(*child);
+            }
+            Step::Choose(alternatives) => {
+                self.choose(step, Alternatives::Steps(alternatives));
+                return false;
+            }
+        }
+        true
     }
 
     fn apply(
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        state: &mut PathState<'db>,
         op: NarrowingOperation<'db>,
     ) {
+        // The first operation supplies the subject or a replacement directly.
+        let Some(state) = self.state.as_mut() else {
+            self.operations.insert(op);
+            self.state = Some(PathState::new(op.ty()));
+            return;
+        };
         let before = *state;
         let (position, fresh) = self.operations.insert_full(op);
         if fresh {
@@ -559,7 +512,7 @@ impl<'a, 'db> Evaluation<'a, 'db> {
         // If applying the operation leaves the state unchanged, both histories agree
         // from here on. Learn this from actual applications so skipping a repeat never
         // triggers extra type queries.
-        if self.paths.occurrences[&op] > 1
+        if self.paths.repeated.contains(&op)
             && let Some(fork) = self.forks.last_mut()
         {
             if fresh && before == *state {
@@ -570,37 +523,35 @@ impl<'a, 'db> Evaluation<'a, 'db> {
         }
     }
 
-    fn choose(
-        &mut self,
-        start: usize,
-        step: usize,
-        state: PathState<'db>,
-        alternatives: &'a [usize],
-    ) {
-        if let Some(hit) = self.cache.get(&(step, state)).and_then(|entries| {
-            entries
-                .iter()
-                .rev()
-                .find(|dependencies| dependencies.matches(&self.operations))
-        }) {
+    fn choose(&mut self, step: usize, alternatives: Alternatives<'a, 'db>) {
+        if let Some(hit) = self
+            .cache
+            .get(&(step, self.state))
+            .filter(|entry| entry.pending == self.pending)
+            .and_then(|entry| {
+                entry
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|deps| deps.matches(&self.operations))
+            })
+        {
             if let Some(parent) = self.forks.last_mut() {
                 parent.inherit(hit, &self.operations);
             }
             return;
         }
-
-        // If duplicate results matter, waiting until the leaves to suppress duplicate
-        // conjunctions could enumerate exponentially many copies of the same prefix.
-        if self.check_prefixes && !self.paths.is_first(start, &self.path, &self.operations) {
+        if self.check_prefixes && !self.is_first(Some(step)) {
             self.invalidate();
             return;
         }
-
         self.forks.push(Fork {
             step,
-            state,
-            remaining: alternatives.iter(),
-            depth: self.path.len(),
+            state: self.state,
+            alternatives,
+            next: 0,
+            suffix: self.pending.clone(),
+            product: self.product,
             prefix: self.operations.len(),
             generation: self.generation,
             dependencies: Dependencies::default(),
@@ -609,31 +560,154 @@ impl<'a, 'db> Evaluation<'a, 'db> {
 
     /// Backtrack to the next alternative. A completed fork can be reused if none of its
     /// leaves could affect the current union.
-    fn advance(&mut self) -> Option<(usize, PathState<'db>)> {
-        loop {
-            let fork = self.forks.last_mut()?;
-            self.path.truncate(fork.depth);
+    fn advance(&mut self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
+        while let Some(fork) = self.forks.last_mut() {
             self.operations.truncate(fork.prefix);
-            if let Some(&next) = fork.remaining.next() {
-                return Some((next, fork.state));
+            self.product = fork.product;
+            self.state = fork.state;
+            self.pending.clone_from(&fork.suffix);
+            match &mut fork.alternatives {
+                Alternatives::Steps(steps) => {
+                    if let Some(&step) = steps.get(fork.next) {
+                        fork.next += 1;
+                        self.pending.push(step);
+                        return true;
+                    }
+                }
+                Alternatives::Shared { input, exits } => {
+                    match self.summaries.get(
+                        self.paths,
+                        fork.step,
+                        Rc::clone(input),
+                        exits.len(),
+                        self.summary_limit,
+                        |input, op| input.apply(db, env, op),
+                    ) {
+                        Ok(Some(exit)) => {
+                            self.operations
+                                .extend(exit.operations.iter().skip(fork.prefix).copied());
+                            self.state = exit.state;
+                            exits.push(exit);
+                            return true;
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            let step = fork.step;
+                            fork.alternatives = Alternatives::Replay(std::mem::take(exits));
+                            if self.visit(db, env, step) {
+                                return true;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Alternatives::Replay(_) => {}
             }
-            let fork = self.forks.pop().unwrap();
+            let mut fork = self.forks.pop().unwrap();
             if fork.generation == self.generation {
+                if !matches!(fork.alternatives, Alternatives::Steps(_)) {
+                    self.paths.record_dependencies(
+                        fork.step,
+                        &self.operations,
+                        &mut fork.dependencies,
+                    );
+                }
                 if let Some(parent) = self.forks.last_mut() {
                     parent.inherit(&fork.dependencies, &self.operations);
                 }
-                self.cache
-                    .entry((fork.step, fork.state))
-                    .or_default()
-                    .push(fork.dependencies);
+                // Retain only the last continuation for each entry state. Storing
+                // every caller here could reproduce the entire expanded tree.
+                let entry = self.cache.entry((fork.step, fork.state)).or_default();
+                if entry.pending != fork.suffix || entry.entries.len() >= self.paths.steps.len() {
+                    entry.pending = fork.suffix;
+                    entry.entries.clear();
+                }
+                entry.entries.push(fork.dependencies);
             }
         }
+        false
+    }
+
+    /// Every earlier path in this product first diverged at an active fork.
+    /// At a join we can suppress a whole repeated prefix. At the end of a path
+    /// we must also check alternatives that reached it through different suffixes.
+    fn is_first(&self, step: Option<usize>) -> bool {
+        let Some(product) = self.product else {
+            return true;
+        };
+        let mut target = self.pending.clone();
+        target.extend(step);
+        // For each earlier alternative, track how much of the current ordered
+        // conjunction it can match. A check that already occurred in that prefix
+        // leaves its length unchanged. A new check must be exactly the next one.
+        let mut matches: Outputs<usize> = Outputs::default();
+        let mut extend = |step, matched, positions: &mut FxOrderSet<usize>| {
+            let mut index = 0;
+            // Each step can only match prefixes of this one conjunction, so the
+            // number of distinct matches is already bounded by its length.
+            while let Some(end) = matches
+                .get(
+                    self.paths,
+                    step,
+                    matched,
+                    index,
+                    usize::MAX,
+                    |&matched, op| {
+                        let position = self.operations.get_index_of(&op)?;
+                        (position <= matched)
+                            .then_some((matched + usize::from(position == matched), 0))
+                    },
+                )
+                .expect("prefix matching has no cache limit")
+            {
+                positions.insert(end);
+                index += 1;
+            }
+        };
+        for fork in self.forks[product..].iter().rev() {
+            let Some(before) = self.paths.steps_until(&fork.suffix, &target) else {
+                continue;
+            };
+            let mut positions = FxOrderSet::default();
+            let earlier_exits = match &fork.alternatives {
+                Alternatives::Steps(steps) => {
+                    for &earlier in &steps[..fork.next - 1] {
+                        extend(earlier, fork.prefix, &mut positions);
+                    }
+                    &[][..]
+                }
+                Alternatives::Shared { exits, .. } => &exits[..exits.len() - 1],
+                Alternatives::Replay(exits) => exits.as_slice(),
+            };
+            for exit in earlier_exits {
+                if self
+                    .operations
+                    .iter()
+                    .take(exit.operations.len())
+                    .eq(exit.operations.iter())
+                {
+                    positions.insert(exit.operations.len());
+                }
+            }
+            for next in before {
+                if positions.is_empty() {
+                    break;
+                }
+                for matched in std::mem::take(&mut positions) {
+                    extend(next, matched, &mut positions);
+                }
+            }
+            if positions.contains(&self.operations.len()) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Union normalization is sensitive to the order and multiplicity of its inputs.
     /// For example, repeating a literal in a full group can widen it. In that case we
     /// must distinguish a repeated conjunction from a distinct path with the same type.
-    fn add_result(&mut self, start: usize, ty: Type<'db>) {
+    fn add_result(&mut self, ty: Type<'db>) {
         if let Some(last_ignored) = self.ignored_at.get_mut(&ty) {
             if *last_ignored == self.generation {
                 return;
@@ -642,7 +716,7 @@ impl<'a, 'db> Evaluation<'a, 'db> {
                 *last_ignored = self.generation;
                 return;
             }
-            if !self.paths.is_first(start, &self.path, &self.operations) {
+            if !self.is_first(None) {
                 // Even a suppressed duplicate invalidates sharing. Another prefix can
                 // produce the same type with a distinct conjunction that must be added.
                 self.check_prefixes = true;
@@ -664,9 +738,77 @@ impl<'a, 'db> Evaluation<'a, 'db> {
 
 #[cfg(test)]
 mod tests {
-    use super::NarrowingConstraint;
+    use super::{Evaluation, NarrowingConstraint, NarrowingOperation, Paths, Step};
     use crate::db::tests::setup_db;
-    use crate::types::{Type, UnionType};
+    use crate::types::set_theoretic::RecursivelyDefined;
+    use crate::types::{Type, UnionBuilder, UnionType};
+
+    #[test]
+    fn shared_aliases_compile_once_across_different_callers() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let none = Type::none(db, &env);
+        let one = Type::int_literal(1);
+        let mut a = NarrowingConstraint::intersection(one);
+        let mut b = NarrowingConstraint::intersection(none.negate(db, &env));
+
+        // Both aliases use the same pair from the previous level. Only 1
+        // satisfies both sides, regardless of which literal the new b adds.
+        for level in 2..=12 {
+            let both = a.merge_constraint_and(b);
+            a = both.clone();
+            a.merge_constraint_or(NarrowingConstraint::intersection(none));
+            a.share_for_alias(db);
+            b = both;
+            b.merge_constraint_or(NarrowingConstraint::intersection(Type::int_literal(level)));
+            b.share_for_alias(db);
+        }
+        let both = a.merge_constraint_and(b);
+        let mut paths = Paths::default();
+        paths.build(db, &both, Type::object()).unwrap();
+        // Every use of the first pair of aliases reaches the same literal check.
+        let two = NarrowingOperation::Intersection(Type::int_literal(2));
+        assert_eq!(
+            paths
+                .steps
+                .iter()
+                .filter(|step| matches!(step, Step::Apply(op) if *op == two))
+                .count(),
+            1
+        );
+        assert_eq!(both.apply_to(db, &env, Type::object()), one);
+    }
+
+    #[test]
+    fn shared_exits_preserve_order_when_the_cache_fills() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        // Fill a recursive union's literal group. Replaying even one duplicate
+        // conjunction after the last exit would widen the result to int.
+        let literals = [3, 1, 2, 5, 4].map(Type::int_literal);
+        let mut shared = NarrowingConstraint::intersection(literals[0]);
+        for ty in &literals[1..] {
+            shared.merge_constraint_or(NarrowingConstraint::intersection(*ty));
+        }
+        shared.share_for_alias(db);
+        let mut either = shared.clone();
+        either.merge_constraint_or(shared);
+        let mut paths = Paths::default();
+        let root = paths.build(db, &either, Type::object()).unwrap();
+        let union = UnionBuilder::new(db, &env)
+            .cycle_recovery(true)
+            .or_recursively_defined(RecursivelyDefined::Yes);
+        let full = literals.into_iter().fold(union.clone(), UnionBuilder::add);
+        let expected = full.clone().build();
+        assert_ne!(full.add(literals[0]).build(), expected);
+        // Exercise falling back before the first exit, between exits and after
+        // all exits have been delivered.
+        for limit in 0..=32 {
+            let mut evaluation = Evaluation::new(&paths, union.clone());
+            evaluation.summary_limit = limit;
+            assert_eq!(evaluation.evaluate(db, &env, root), expected);
+        }
+    }
 
     #[test]
     fn completed_replacements_preserve_recursive_markers() {
