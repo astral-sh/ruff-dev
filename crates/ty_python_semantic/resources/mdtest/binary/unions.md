@@ -68,14 +68,11 @@ def f6(m: Literal[1, 2], n: Literal[0, 1]):
     m / n  # error: [division-by-zero]
 ```
 
-## Concatenating literal unions
-
-There are 10,000 four-digit codes, so ty widens the result to `str`. An unsupported operand still
-produces an error, even if the string alternatives alone would widen the result.
+Concatenating two unions of two-digit strings produces 10,000 four-digit codes, so ty widens the
+result to `str`. An unsupported operand still produces an error, even if the string alternatives
+alone would widen the result.
 
 ```py
-from typing import Literal
-
 Digit = Literal["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
 
 def code(a: Digit, b: Digit, c: Digit, d: Digit, flag: bool):
