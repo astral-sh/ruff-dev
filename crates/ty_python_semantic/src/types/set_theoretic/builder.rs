@@ -1941,6 +1941,20 @@ impl<'db> IntersectionBuilder<'db> {
     }
 
     pub(crate) fn add_positive_in_place(&mut self, ty: Type<'db>) {
+        // Keep this outside union distribution. Different arms can share many pairs,
+        // and a separate query per arm would record those dependencies repeatedly.
+        if let Type::Intersection(other) = ty
+            && other.positive(self.db).len() >= 16
+            && other.negative(self.db).is_empty()
+            && let [inner] = &mut self.intersections[..]
+            && inner.positive.is_empty()
+            && inner.negative.is_empty()
+            && can_reuse_positive_intersection(self.db, self.env.program(self.db), other)
+        {
+            inner.positive.clone_from(other.positive(self.db));
+            return;
+        }
+
         let ControlFlow::Continue(()) =
             self.add_positive_impl::<UnboundedIntersection>(ty, &mut vec![]);
     }
@@ -2165,6 +2179,49 @@ impl<'db> IntersectionBuilder<'db> {
                 .map(|inner| inner.build(db, &self.env)),
         )
     }
+}
+
+/// Would adding these instances to an empty intersection keep every element in order?
+///
+/// Successive `isinstance` and `hasattr` checks often extend the same intersection one
+/// element at a time. Reuse the checks for a prefix so each extension doesn't record
+/// dependencies on every earlier pair again. The original intersection alone isn't
+/// proof that all its elements survive simplification. Substitution can introduce
+/// redundant elements, and editing a base class can change which pairs simplify.
+#[salsa::tracked(returns(copy), cycle_result=|_, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
+fn can_reuse_positive_intersection<'db>(
+    db: &'db dyn Db,
+    program: crate::Program<'db>,
+    intersection: IntersectionType<'db>,
+) -> bool {
+    let positives = intersection.positive(db);
+    // These types use the inner builder directly, without alias expansion or distribution.
+    if !positives
+        .iter()
+        .all(|ty| matches!(ty, Type::NominalInstance(_) | Type::ProtocolInstance(_)))
+    {
+        return false;
+    }
+
+    // Clearing the lowest set bit bounds the recursion depth on a cold cache.
+    // For example, checking 39 elements can reuse the checks for 38, 36, and 32.
+    let len = positives.len();
+    let prefix_len = len & (len - 1);
+    let mut builder = InnerIntersectionBuilder::default();
+    if prefix_len != 0 {
+        let prefix: FxOrderSet<_> = positives.iter().take(prefix_len).copied().collect();
+        let prefix = IntersectionType::new(db, prefix, NegativeIntersectionElements::default());
+        if !can_reuse_positive_intersection(db, program, prefix) {
+            return false;
+        }
+        builder.positive.clone_from(prefix.positive(db));
+    }
+
+    let env = ProgramEnvironment::from_program(program);
+    for &ty in positives.iter().skip(prefix_len) {
+        builder.add_positive(db, &env, ty);
+    }
+    builder.positive == *positives && builder.negative.is_empty()
 }
 
 /// How to compare an incoming exclusion with the existing exclusions.
@@ -3034,6 +3091,7 @@ impl<'db> InnerIntersectionBuilder<'db> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
     use std::sync::Arc;
 
     use super::NegativeIntersectionElements::{Multiple, Shared};
@@ -3478,6 +3536,46 @@ mod tests {
 
         let intersection = IntersectionBuilder::new(db, &env).build();
         assert_eq!(intersection, Type::object());
+    }
+
+    #[test]
+    fn recheck_positive_intersection_when_a_base_changes() {
+        let mut db = setup_db();
+        let mut source =
+            String::from("from base import Parent\nclass Child(Parent): ...\nx: Child\n");
+        for i in 0..15 {
+            writeln!(source, "class C{i}: ...\nx{i}: C{i}").unwrap();
+        }
+        db.write_dedented("/src/a.py", &source).unwrap();
+
+        for parent in ["object", "str", "object"] {
+            db.write_dedented("/src/base.py", &format!("Parent = {parent}"))
+                .unwrap();
+            let env = db.program_environment();
+            let file = ruff_db::files::system_path_to_file(&db, "/src/a.py").unwrap();
+            let module = ProgramFile::new(&db, file, env.program(&db));
+            let symbol = |name: &str| global_symbol(&db, module, name).place.expect_type();
+            let string = KnownClass::Str.to_instance(&db, &env);
+
+            // The first 16 elements form a reusable prefix. If Child derives from str,
+            // replaying the prefix removes str and the full intersection must simplify too.
+            let positives: FxOrderSet<_> = [string, symbol("x")]
+                .into_iter()
+                .chain((0..15).map(|i| symbol(&format!("x{i}"))))
+                .collect();
+            let raw =
+                IntersectionType::new(&db, positives, super::NegativeIntersectionElements::Empty);
+            assert_eq!(
+                super::can_reuse_positive_intersection(&db, env.program(&db), raw),
+                parent == "object"
+            );
+            let result = IntersectionBuilder::new(&db, &env)
+                .add_positive(Type::Intersection(raw))
+                .build()
+                .as_intersection()
+                .unwrap();
+            assert_eq!(result.positive(&db).contains(&string), parent == "object");
+        }
     }
 
     #[test]
