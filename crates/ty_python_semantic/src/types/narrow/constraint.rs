@@ -252,7 +252,9 @@ impl<'db> NarrowingConstraint<'db> {
     ) -> Type<'db> {
         if let NarrowingConstraintKind::Intersection(op) = self.0 {
             let mut state = PathState::new(subject);
-            if op != NarrowingOperation::Intersection(subject) {
+            // Intersecting a recursive marker at its lower bound yields plain Never,
+            // even when the subject and the constraint are the same marker.
+            if op != NarrowingOperation::Intersection(subject) || subject.is_never() {
                 state.apply(db, env, op);
             }
             return UnionType::normalize_place_types(db, env, &[state.ty]);
@@ -877,6 +879,9 @@ mod tests {
         let both =
             replacement.merge_constraint_and(NarrowingConstraint::intersection(Type::object()));
         assert_eq!(both.apply_to(db, &env, Type::object()), Type::Never);
+
+        let same = NarrowingConstraint::intersection(marker);
+        assert_eq!(same.apply_to(db, &env, marker), Type::Never);
     }
 
     #[test]
