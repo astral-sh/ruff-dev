@@ -6,8 +6,7 @@ use lsp_types::Uri;
 use ruff_db::files::{File, FileRange, system_path_to_file, vendored_path_to_file};
 use ruff_db::source::{SourceText, line_index, source_text};
 use ruff_db::system::SystemPathBuf;
-use ruff_source_file::LineIndex;
-use ruff_source_file::{OneIndexed, SourceLocation};
+use ruff_source_file::{LineIndex, OneIndexed, SourceLocation, SourceLocations};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_project::ProjectDatabase;
 
@@ -296,14 +295,11 @@ pub(crate) fn lsp_range_to_text_range(
     )
 }
 
-/// Converts byte ranges in one file to LSP line and character ranges, reusing the
-/// file's source text and line index across conversions.
+/// Converts byte ranges in one file to LSP line and character ranges.
 pub(crate) struct RangeConverter<'db> {
     db: &'db dyn Db,
     file: File,
-    encoding: PositionEncoding,
-    source: SourceText,
-    index: LineIndex,
+    locations: SourceLocations<SourceText>,
     notebook_document: Option<&'db NotebookDocument>,
 }
 
@@ -316,9 +312,7 @@ impl<'db> RangeConverter<'db> {
         Self {
             db,
             file,
-            encoding,
-            source,
-            index: line_index(db, file),
+            locations: SourceLocations::new(source, line_index(db, file), encoding.into()),
             notebook_document,
         }
     }
@@ -326,19 +320,12 @@ impl<'db> RangeConverter<'db> {
     /// Returns positions relative to the containing document or notebook cell.
     /// Use [`ToRangeExt::to_lsp_range`] if you also need the document's URI.
     pub(crate) fn to_local_range(&self, range: TextRange) -> Option<lsp_types::Range> {
-        self.convert(range, self.locations())
-            .map(|(range, _)| range)
-    }
-
-    /// Reuse the previous source location across a sequence of ranges.
-    pub(crate) fn local_ranges(&self) -> impl FnMut(TextRange) -> Option<lsp_types::Range> + '_ {
-        let mut locate = self.locations();
-        move |range| self.convert(range, &mut locate).map(|(range, _)| range)
+        self.convert(range).map(|(range, _)| range)
     }
 
     /// Converts a range and resolves the URI of its document or notebook cell.
     fn to_lsp_range(&self, range: TextRange) -> Option<LspRange> {
-        let (range, cell) = self.convert(range, self.locations())?;
+        let (range, cell) = self.convert(range)?;
         let uri = if let Some(cell) = cell {
             Some(self.notebook_document?.cell_uri_by_index(cell)?.clone())
         } else {
@@ -347,24 +334,15 @@ impl<'db> RangeConverter<'db> {
         Some(LspRange { range, uri })
     }
 
-    fn locations(&self) -> impl FnMut(TextSize) -> SourceLocation + '_ {
-        self.index
-            .source_location_mapper(&self.source, self.encoding.into())
-    }
-
     /// Returns document-relative positions and, for a notebook, the cell containing the start.
-    fn convert(
-        &self,
-        range: TextRange,
-        mut locate: impl FnMut(TextSize) -> SourceLocation,
-    ) -> Option<(lsp_types::Range, Option<OneIndexed>)> {
+    fn convert(&self, range: TextRange) -> Option<(lsp_types::Range, Option<OneIndexed>)> {
         // Reusing the source and index skips the Salsa queries that let edits interrupt conversion.
         self.db.unwind_if_revision_cancelled();
 
-        let start = locate(range.start());
-        let end = locate(range.end());
+        let start = self.locations.at(range.start());
+        let end = self.locations.at(range.end());
 
-        let (start, end, cell) = if let Some(notebook) = self.source.as_notebook() {
+        let (start, end, cell) = if let Some(notebook) = self.locations.source().as_notebook() {
             // A cell is an LSP document only while its notebook is open.
             self.notebook_document?;
             let index = notebook.index();
@@ -387,8 +365,7 @@ impl<'db> RangeConverter<'db> {
 
     /// Length of a line in the underlying file, in the client's position encoding.
     pub(crate) fn file_line_len(&self, line: OneIndexed) -> usize {
-        self.index
-            .line_len(line, &self.source, self.encoding.into())
+        self.locations.line_len(line)
     }
 }
 

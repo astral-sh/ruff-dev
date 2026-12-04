@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::num::{NonZeroUsize, ParseIntError};
@@ -188,38 +189,6 @@ impl LineIndex {
         }
     }
 
-    /// Returns a function that maps byte offsets to locations in the given text.
-    ///
-    /// For successive offsets on the same line, counting UTF-16 or UTF-32 units
-    /// from the start of the line each time can take quadratic time. Reuse the
-    /// previous column when moving forward. Offsets can still arrive in any order.
-    pub fn source_location_mapper<'a>(
-        &'a self,
-        text: &'a str,
-        encoding: PositionEncoding,
-    ) -> impl FnMut(TextSize) -> SourceLocation + 'a {
-        let mut previous: Option<(TextSize, SourceLocation)> = None;
-        move |offset| {
-            let location = if let Some((last, location)) = previous
-                && last <= offset
-                && self
-                    .line_starts()
-                    .get(location.line.to_zero_indexed() + 1)
-                    .is_none_or(|&next_line| offset < next_line)
-            {
-                let width = self.characters_between(TextRange::new(last, offset), text, encoding);
-                SourceLocation {
-                    line: location.line,
-                    character_offset: location.character_offset.saturating_add(width),
-                }
-            } else {
-                self.source_location(offset, text, encoding)
-            };
-            previous = Some((offset, location));
-            location
-        }
-    }
-
     fn characters_between(
         &self,
         range: TextRange,
@@ -302,40 +271,29 @@ impl LineIndex {
         }
     }
 
+    fn next_line_start(&self, line: OneIndexed) -> Option<TextSize> {
+        self.line_starts().get(line.to_zero_indexed() + 1).copied()
+    }
+
     /// Returns the [byte offset](TextSize) of the `line`'s end.
     /// The offset is the end of the line, up to and including the newline character ending the line (if any).
     pub fn line_end(&self, line: OneIndexed, contents: &str) -> TextSize {
-        let row_index = line.to_zero_indexed();
-        let starts = self.line_starts();
-
-        // If start-of-line position after last line
-        if row_index.saturating_add(1) >= starts.len() {
-            contents.text_len()
-        } else {
-            starts[row_index + 1]
-        }
+        self.next_line_start(line)
+            .unwrap_or_else(|| contents.text_len())
     }
 
     /// Returns the [byte offset](TextSize) of the `line`'s end.
     /// The offset is the end of the line, excluding the newline character ending the line (if any).
     pub(crate) fn line_end_exclusive(&self, line: OneIndexed, contents: &str) -> TextSize {
-        let row_index = line.to_zero_indexed();
-        let starts = self.line_starts();
-
-        // If start-of-line position after last line
-        if row_index.saturating_add(1) >= starts.len() {
-            contents.text_len()
+        let Some(next_line) = self.next_line_start(line) else {
+            return contents.text_len();
+        };
+        let line_ending_len = if contents.as_bytes()[..next_line.to_usize()].ends_with(b"\r\n") {
+            2
         } else {
-            let next_line_start = starts[row_index + 1].to_usize();
-            let bytes = contents.as_bytes();
-
-            let line_ending_len = if bytes[..next_line_start].ends_with(b"\r\n") {
-                2
-            } else {
-                1
-            };
-            starts[row_index + 1] - TextSize::new(line_ending_len)
-        }
+            1
+        };
+        next_line - TextSize::new(line_ending_len)
     }
 
     /// Returns the [`TextRange`] of the `line` with the given index.
@@ -581,6 +539,65 @@ impl Debug for LineIndex {
     }
 }
 
+/// Maps byte offsets in one source to locations in a fixed encoding.
+///
+/// Offsets can arrive in any order. For increasing offsets on the same line,
+/// remembering the last column lets us count each UTF-16 or UTF-32 unit only once.
+#[derive(Debug)]
+pub struct SourceLocations<T> {
+    source: T,
+    index: LineIndex,
+    encoding: PositionEncoding,
+    previous: Cell<(TextSize, SourceLocation)>,
+}
+
+impl<T: Deref<Target = str>> SourceLocations<T> {
+    /// The index must have been built from `source`, and the text must stay unchanged.
+    pub fn new(source: T, index: LineIndex, encoding: PositionEncoding) -> Self {
+        Self {
+            source,
+            index,
+            encoding,
+            previous: Cell::new((TextSize::ZERO, SourceLocation::default())),
+        }
+    }
+
+    pub fn source(&self) -> &T {
+        &self.source
+    }
+
+    /// The length of the line, including its line ending, in the selected encoding.
+    pub fn line_len(&self, line: OneIndexed) -> usize {
+        self.index.line_len(line, &self.source, self.encoding)
+    }
+
+    /// Returns the same location as [`LineIndex::source_location`].
+    pub fn at(&self, offset: TextSize) -> SourceLocation {
+        let (previous_offset, previous) = self.previous.get();
+        let location = if previous_offset <= offset
+            && self
+                .index
+                .next_line_start(previous.line)
+                .is_none_or(|start| offset < start)
+        {
+            let width = self.index.characters_between(
+                TextRange::new(previous_offset, offset),
+                &self.source,
+                self.encoding,
+            );
+            SourceLocation {
+                line: previous.line,
+                character_offset: previous.character_offset.saturating_add(width),
+            }
+        } else {
+            self.index
+                .source_location(offset, &self.source, self.encoding)
+        };
+        self.previous.set((offset, location));
+        location
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[cfg_attr(feature = "get-size", derive(get_size2::GetSize))]
 enum IndexKind {
@@ -734,7 +751,7 @@ mod tests {
     use ruff_text_size::TextSize;
 
     use crate::line_index::LineIndex;
-    use crate::{LineColumn, OneIndexed, PositionEncoding};
+    use crate::{LineColumn, OneIndexed, PositionEncoding, SourceLocations};
 
     #[test]
     fn ascii_index() {
@@ -771,17 +788,24 @@ mod tests {
             // Exercise EOF both at the start of a new line and after its last character.
             for text in [text, text.trim_end()] {
                 let index = LineIndex::from_source_text(text);
-                let mut locate = index.source_location_mapper(text, encoding);
+                let locations = SourceLocations::new(text, index.clone(), encoding);
                 let offsets = text
                     .char_indices()
                     .map(|(i, _)| i)
                     .chain([text.len()])
                     .map(|i| TextSize::try_from(i).unwrap());
+                let check = |offset| {
+                    assert_eq!(
+                        locations.at(offset),
+                        index.source_location(offset, text, encoding)
+                    );
+                };
+
                 // Compare every pair of endpoints, including repeats and backwards moves.
                 for start in offsets.clone() {
                     for end in offsets.clone() {
-                        locate(start);
-                        assert_eq!(locate(end), index.source_location(end, text, encoding));
+                        check(start);
+                        check(end);
                     }
                 }
             }
