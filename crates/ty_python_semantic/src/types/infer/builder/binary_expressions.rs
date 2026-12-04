@@ -71,6 +71,44 @@ pub(super) fn has_in_place_operator<'db>(
         .is_none_or(|member| !member.is_undefined())
 }
 
+/// For two unions of string literals (or two unions of bytes literals), every pair adds
+/// successfully. Once the result covers all remaining sums, we can stop without missing
+/// diagnostics or calls to user-defined operators.
+#[derive(Clone, Copy)]
+pub(super) struct LiteralConcatenation {
+    pub(super) class: KnownClass,
+    inner_len: usize,
+}
+
+impl LiteralConcatenation {
+    pub(super) fn new<'db>(
+        db: &'db dyn Db,
+        op: ast::Operator,
+        outer: UnionType<'db>,
+        other: Type<'db>,
+    ) -> Option<Self> {
+        if op != ast::Operator::Add || !matches!(other, Type::Union(_) | Type::TypeAlias(_)) {
+            return None;
+        }
+
+        let class = |ty: &Type<'db>| match ty.as_literal_value_kind()? {
+            LiteralValueTypeKind::String(_) => Some(KnownClass::Str),
+            LiteralValueTypeKind::Bytes(_) => Some(KnownClass::Bytes),
+            _ => None,
+        };
+        let mut elements = outer.elements(db).iter();
+        let first = class(elements.next()?)?;
+        let inner = other.resolve_type_alias(db).as_union()?.elements(db);
+        elements
+            .chain(inner)
+            .all(|ty| class(ty) == Some(first))
+            .then_some(Self {
+                class: first,
+                inner_len: inner.len(),
+            })
+    }
+}
+
 /// Repeated conditional concatenation can double the number of tuple alternatives at each step.
 const MAX_TUPLE_ADDITION_ALTERNATIVES: usize = 32;
 /// Repeated doubling (`x = x + x`) can grow a single tuple without introducing any union.
@@ -105,6 +143,7 @@ impl<'db> BinaryInferenceState<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         union: UnionType<'db>,
+        concatenation: Option<LiteralConcatenation>,
         mut transform: impl FnMut(Type<'db>, &mut Self) -> Result<Type<'db>, E>,
     ) -> Result<Type<'db>, E> {
         let mut result = UnionBuilder::new(db, env);
@@ -113,6 +152,13 @@ impl<'db> BinaryInferenceState<'db> {
             let mapped = transform(*element, self)?;
             tuple_alternatives += Self::tuple_alternative_count(db, mapped);
             result.add_in_place(mapped);
+            // Let the builder decide when to widen. Different pairs can concatenate to
+            // the same literal, so the number of pairs alone cannot tell us when to stop.
+            if let Some(concat) = concatenation
+                && result.covers_literal_group(concat.class, concat.inner_len)
+            {
+                break;
+            }
             // This count can include redundant alternatives. Rebuild only when widening
             // might be needed, so unrelated custom-operator results accumulate normally.
             if self.used_tuple_addition && tuple_alternatives >= MAX_TUPLE_ADDITION_ALTERNATIVES {
@@ -521,30 +567,42 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 unreachable!("semantic operation on an unbound recursive variable")
             }
             (Type::Union(lhs_union), rhs, _) => state
-                .try_map_union(db, env, lhs_union, |lhs_element, state| {
-                    self.infer_binary_expression_type_impl(
-                        node,
-                        lhs_element,
-                        rhs,
-                        op,
-                        visitor,
-                        state,
-                    )
-                    .ok_or(())
-                })
+                .try_map_union(
+                    db,
+                    env,
+                    lhs_union,
+                    LiteralConcatenation::new(db, op, lhs_union, rhs),
+                    |lhs_element, state| {
+                        self.infer_binary_expression_type_impl(
+                            node,
+                            lhs_element,
+                            rhs,
+                            op,
+                            visitor,
+                            state,
+                        )
+                        .ok_or(())
+                    },
+                )
                 .ok(),
             (lhs, Type::Union(rhs_union), _) => state
-                .try_map_union(db, env, rhs_union, |rhs_element, state| {
-                    self.infer_binary_expression_type_impl(
-                        node,
-                        lhs,
-                        rhs_element,
-                        op,
-                        visitor,
-                        state,
-                    )
-                    .ok_or(())
-                })
+                .try_map_union(
+                    db,
+                    env,
+                    rhs_union,
+                    LiteralConcatenation::new(db, op, rhs_union, lhs),
+                    |rhs_element, state| {
+                        self.infer_binary_expression_type_impl(
+                            node,
+                            lhs,
+                            rhs_element,
+                            op,
+                            visitor,
+                            state,
+                        )
+                        .ok_or(())
+                    },
+                )
                 .ok(),
 
             (Type::Recursive(recursive), rhs, _) => {

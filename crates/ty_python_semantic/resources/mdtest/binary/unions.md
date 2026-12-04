@@ -67,3 +67,34 @@ def f6(m: Literal[1, 2], n: Literal[0, 1]):
     m / n  # error: [division-by-zero]
     m / n  # error: [division-by-zero]
 ```
+
+## Concatenating literal unions
+
+There are 10,000 four-digit codes, so ty widens the result to `str`. An unsupported operand still
+produces an error, even if the string alternatives alone would widen the result.
+
+```py
+from typing import Literal
+
+Digit = Literal["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+def code(a: Digit, b: Digit, c: Digit, d: Digit, flag: bool):
+    left = a + b
+    right = c + d
+    reveal_type(left + right)  # revealed: str
+    (left if flag else None) + right  # error: [unsupported-operator]
+    left += right
+    reveal_type(left)  # revealed: str
+```
+
+The same number of pairs can yield far fewer distinct strings. Here only the total length of the
+padding matters, so ty retains the literals and accepts the `LiteralString` return annotation.
+
+```py
+from typing_extensions import LiteralString
+
+Padding = Literal["", "x", "xx", "xxx", "xxxx", "xxxxx", "xxxxxx", "xxxxxxx", "xxxxxxxx", "xxxxxxxxx"]
+
+def padded(a: Digit, b: Digit, x: Padding, y: Padding) -> LiteralString:
+    return (a + x) + (y + b)
+```

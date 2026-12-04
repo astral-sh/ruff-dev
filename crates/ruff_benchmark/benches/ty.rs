@@ -884,6 +884,26 @@ fn benchmark_mixed_str_enum_comparison(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[mixed_str_enum_comparison]", &code);
 }
 
+/// Each half has 1,296 possible spellings. The final addition widens to `str` long before
+/// it would need to construct all 1,679,616 four-character codes.
+fn benchmark_string_literal_concatenation(criterion: &mut Criterion) {
+    let symbols = ('0'..='9')
+        .chain('A'..='Z')
+        .map(|symbol| format!("'{symbol}'"))
+        .join(", ");
+    let code = format!(
+        "
+        from typing import Literal
+
+        Symbol = Literal[{symbols}]
+
+        def code(a: Symbol, b: Symbol, c: Symbol, d: Symbol) -> str:
+            return (a + b) + (c + d)
+        "
+    );
+    benchmark_micro_case(criterion, "ty_micro[string_literal_concatenation]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4924>.
 fn benchmark_string_literal_union_comparison(criterion: &mut Criterion) {
     for num_members in [100, 200, 400] {
@@ -3375,6 +3395,7 @@ criterion_group!(
     benchmark_repeated_str_enum_comparisons,
     benchmark_cross_str_enum_comparison,
     benchmark_mixed_str_enum_comparison,
+    benchmark_string_literal_concatenation,
     benchmark_string_literal_union_comparison,
     benchmark_many_enum_members_2,
     benchmark_many_protocol_members_mismatch,
