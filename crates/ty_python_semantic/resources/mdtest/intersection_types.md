@@ -261,6 +261,16 @@ def distinct(
     reveal_type(gradual)  # revealed: (P & list[Any]) | (P & ~list[Any])
 ```
 
+Even a shared term can materialize independently on each side. Here one occurrence of
+`list[Any]` can materialize as `list[int]` and the other as `list[str]`.
+
+```py
+def takes_lists(value: (list[int] & Q) | (list[str] & ~Q)): ...
+
+def shared(value: (list[Any] & Q) | (list[Any] & ~Q)):
+    takes_lists(value)  # ok
+```
+
 ### Union of intersections with disjoint exclusions
 
 When two intersections have the same positive elements and disjoint sets of differing exclusions,

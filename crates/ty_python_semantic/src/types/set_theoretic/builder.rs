@@ -174,9 +174,13 @@ fn merge_complementary_intersections<'db>(
         return None;
     }
 
-    // Repeated gradual types can materialize differently on the two sides.
-    if !exclusion_is_covered(db, TypePair::new(db, env.program(db), term, term)) {
-        return None;
+    // Require reflexive subtyping for every term, including the shared ones. For
+    // example, the two occurrences of `list[Any]` in `(list[Any] & A) | (list[Any] & ~A)`
+    // can materialize independently as `list[int]` and `list[str]`.
+    for &ty in included.iter().chain(common_negative.iter()) {
+        if !exclusion_is_covered(db, TypePair::new(db, env.program(db), ty, ty)) {
+            return None;
+        }
     }
 
     remove_covered_exclusions(db, env, Type::Intersection(excluding), |ty| ty == term)
