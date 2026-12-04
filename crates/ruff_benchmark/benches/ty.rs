@@ -911,8 +911,15 @@ fn benchmark_string_literal_union_comparison(criterion: &mut Criterion) {
             return item.kind in {{{other_members}}}
             "
         );
+        let mixed_membership = format!(
+            "
+        def contains(item: Item, extra: str) -> bool:
+            return item.kind in {{{other_members}, extra}}
+            "
+        );
         for (name, body) in [
             ("membership", membership.as_str()),
+            ("mixed_membership", mixed_membership.as_str()),
             (
                 "equality",
                 "
