@@ -809,9 +809,7 @@ fn fixed_membership_truthiness<'db>(
 ) -> Truthiness {
     let db = context.db();
     let env = context.program_environment();
-    if let Some(truthiness) =
-        WideLiteralComparison::membership_truthiness(db, env, needle, elements)
-    {
+    if let Some(truthiness) = WideLiteralComparison::membership_truthiness(db, needle, elements) {
         return truthiness;
     }
 

@@ -514,17 +514,19 @@ impl<'a, 'db> WideLiteralComparison<'a, 'db> {
     /// Test all fixed container elements against the same union in one pass.
     pub(super) fn membership_truthiness(
         db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
         needle: Type<'db>,
         elements: &'a [Type<'db>],
     ) -> Option<Truthiness> {
         if elements.len() < 2 || !matches!(needle, Type::Union(_) | Type::TypeAlias(_)) {
             return None;
         }
-        let needle = needle
-            .expand_top_level_aliases(db, env)
-            .as_union()?
-            .elements(db);
+        // Keep aliases within a union on the element-wise path. Expanding those
+        // aliases can change which comparisons the evaluator proves disjoint.
+        let union = needle.resolve_type_alias(db).as_union()?;
+        if union.has_aliases(db) {
+            return None;
+        }
+        let needle = union.elements(db);
         // A single element can equal every alternative in `Literal[0, False]` or
         // `Literal[1, True]`. With more than two distinct builtin literals, no single
         // element can prove membership. Just as in the element-wise test, any overlap
