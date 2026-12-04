@@ -24,8 +24,9 @@ pub(crate) fn generate_semantic_tokens(
         prev_start: 0,
     };
 
+    let mut to_local_range = ranges.local_ranges();
     for token in &*semantic_token_data {
-        let Some(lsp_range) = ranges.to_local_range(token.range()) else {
+        let Some(lsp_range) = to_local_range(token.range()) else {
             continue;
         };
 

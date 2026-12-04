@@ -176,15 +176,35 @@ impl LineIndex {
         text: &str,
         encoding: PositionEncoding,
     ) -> SourceLocation {
-        let line = self.line_index(offset);
-        let line_start = self.line_start(line, text);
+        self.source_location_mapper(text, encoding)(offset)
+    }
 
-        let character_offset =
-            self.characters_between(TextRange::new(line_start, offset), text, encoding);
-
-        SourceLocation {
-            line,
-            character_offset: OneIndexed::from_zero_indexed(character_offset),
+    /// Returns a function that maps byte offsets to locations in the given text.
+    ///
+    /// For successive offsets on the same line, counting UTF-16 or UTF-32 units
+    /// from the start of the line each time can take quadratic time. Reuse the
+    /// previous column when moving forward. Offsets can still arrive in any order.
+    pub fn source_location_mapper<'a>(
+        &'a self,
+        text: &'a str,
+        encoding: PositionEncoding,
+    ) -> impl FnMut(TextSize) -> SourceLocation + 'a {
+        let mut previous: Option<(TextSize, SourceLocation)> = None;
+        move |offset| {
+            let line = self.line_index(offset);
+            let (start, column) = match previous {
+                Some((last, location)) if location.line == line && last <= offset => {
+                    (last, location.character_offset.to_zero_indexed())
+                }
+                _ => (self.line_start(line, text), 0),
+            };
+            let width = self.characters_between(TextRange::new(start, offset), text, encoding);
+            let location = SourceLocation {
+                line,
+                character_offset: OneIndexed::from_zero_indexed(column + width),
+            };
+            previous = Some((offset, location));
+            location
         }
     }
 
@@ -702,7 +722,7 @@ mod tests {
     use ruff_text_size::TextSize;
 
     use crate::line_index::LineIndex;
-    use crate::{LineColumn, OneIndexed};
+    use crate::{LineColumn, OneIndexed, PositionEncoding};
 
     #[test]
     fn ascii_index() {
@@ -725,6 +745,28 @@ mod tests {
                 TextSize::from(22)
             ]
         );
+    }
+
+    #[test]
+    fn successive_source_locations() {
+        let text = "\u{feff}a🦀é\r\nβ\n";
+        let index = LineIndex::from_source_text(text);
+
+        for encoding in [
+            PositionEncoding::Utf8,
+            PositionEncoding::Utf16,
+            PositionEncoding::Utf32,
+        ] {
+            let mut locate = index.source_location_mapper(text, encoding);
+            // Start mid-line, repeat an endpoint, move backwards and cross line endings.
+            for offset in [3, 4, 8, 8, 10, 4, 11, 12, 14, 15, 0, 10] {
+                let offset = TextSize::from(offset);
+                assert_eq!(
+                    locate(offset),
+                    index.source_location(offset, text, encoding)
+                );
+            }
+        }
     }
 
     #[test]

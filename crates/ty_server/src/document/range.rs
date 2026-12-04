@@ -326,12 +326,19 @@ impl<'db> RangeConverter<'db> {
     /// Returns positions relative to the containing document or notebook cell.
     /// Use [`ToRangeExt::to_lsp_range`] if you also need the document's URI.
     pub(crate) fn to_local_range(&self, range: TextRange) -> Option<lsp_types::Range> {
-        self.convert(range).map(|(range, _)| range)
+        self.convert(range, self.locations())
+            .map(|(range, _)| range)
+    }
+
+    /// Reuse the previous source location across a sequence of ranges.
+    pub(crate) fn local_ranges(&self) -> impl FnMut(TextRange) -> Option<lsp_types::Range> + '_ {
+        let mut locate = self.locations();
+        move |range| self.convert(range, &mut locate).map(|(range, _)| range)
     }
 
     /// Converts a range and resolves the URI of its document or notebook cell.
     fn to_lsp_range(&self, range: TextRange) -> Option<LspRange> {
-        let (range, cell) = self.convert(range)?;
+        let (range, cell) = self.convert(range, self.locations())?;
         let uri = if let Some(cell) = cell {
             Some(self.notebook_document?.cell_uri_by_index(cell)?.clone())
         } else {
@@ -340,17 +347,22 @@ impl<'db> RangeConverter<'db> {
         Some(LspRange { range, uri })
     }
 
+    fn locations(&self) -> impl FnMut(TextSize) -> SourceLocation + '_ {
+        self.index
+            .source_location_mapper(&self.source, self.encoding.into())
+    }
+
     /// Returns document-relative positions and, for a notebook, the cell containing the start.
-    fn convert(&self, range: TextRange) -> Option<(lsp_types::Range, Option<OneIndexed>)> {
+    fn convert(
+        &self,
+        range: TextRange,
+        mut locate: impl FnMut(TextSize) -> SourceLocation,
+    ) -> Option<(lsp_types::Range, Option<OneIndexed>)> {
         // Reusing the source and index skips the Salsa queries that let edits interrupt conversion.
         self.db.unwind_if_revision_cancelled();
 
-        let start = self
-            .index
-            .source_location(range.start(), &self.source, self.encoding.into());
-        let end = self
-            .index
-            .source_location(range.end(), &self.source, self.encoding.into());
+        let start = locate(range.start());
+        let end = locate(range.end());
 
         let (start, end, cell) = if let Some(notebook) = self.source.as_notebook() {
             // A cell is an LSP document only while its notebook is open.
