@@ -2284,6 +2284,12 @@ fn simplify_intersection_pair<'db>(
     second: Type<'db>,
     polarity: IntersectionPolarity,
 ) -> IntersectionSimplification {
+    if let (Type::TypedDict(TypedDictType::Class(first)), Type::TypedDict(second)) = (first, second)
+        && let Some(result) = simplify_tagged_intersection(db, first, second, polarity)
+    {
+        return result;
+    }
+
     // Built-in literal values have no inference dependencies, so these simplifications cannot
     // participate in a cycle and do not need an interned pair or a tracked relation query.
     if let (Type::LiteralValue(first), Type::LiteralValue(second)) = (first, second)
@@ -2310,12 +2316,6 @@ fn simplify_intersection_pair<'db>(
             }
             (IntersectionPolarity::Negative, false) => IntersectionSimplification::Unchanged,
         };
-    }
-
-    if let (Type::TypedDict(TypedDictType::Class(first)), Type::TypedDict(second)) = (first, second)
-        && let Some(result) = simplify_tagged_intersection(db, first, second, polarity)
-    {
-        return result;
     }
 
     simplify_intersection_pair_impl(
@@ -3633,6 +3633,64 @@ mod tests {
     }
 
     #[test]
+    fn literal_intersection_simplification_matches_relations() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+
+        let literals: Vec<_> = [
+            LiteralValueTypeKind::from(0),
+            LiteralValueTypeKind::from(1),
+            LiteralValueTypeKind::Bool(false),
+            LiteralValueTypeKind::Bool(true),
+            LiteralValueTypeKind::String(StringLiteralType::new(db, "a")),
+            LiteralValueTypeKind::String(StringLiteralType::new(db, "b")),
+            LiteralValueTypeKind::Bytes(BytesLiteralType::new(db, b"a".as_slice())),
+            LiteralValueTypeKind::Bytes(BytesLiteralType::new(db, b"b".as_slice())),
+        ]
+        .into_iter()
+        .flat_map(|kind| {
+            [false, true].into_iter().flat_map(move |promotable| {
+                [RecursivelyDefined::No, RecursivelyDefined::Yes]
+                    .into_iter()
+                    .map(move |recursive| {
+                        Type::LiteralValue(
+                            LiteralValueType::new(kind, promotable)
+                                .with_recursively_defined(recursive),
+                        )
+                    })
+            })
+        })
+        .collect();
+
+        for &first in &literals {
+            for &second in &literals {
+                assert_eq!(
+                    IntersectionType::from_two_elements(db, &env, first, second),
+                    IntersectionBuilder::new(db, &env)
+                        .positive_elements([first, second])
+                        .build(),
+                );
+                for polarity in [
+                    IntersectionPolarity::Positive,
+                    IntersectionPolarity::Negative,
+                    IntersectionPolarity::Mixed,
+                ] {
+                    assert_eq!(
+                        simplify_intersection_pair(db, &env, first, second, polarity),
+                        simplify_intersection_pair_impl(
+                            db,
+                            TypePair::new(db, env.program(db), first, second),
+                            polarity,
+                        ),
+                        "{first:?}, {second:?}, {polarity:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tagged_intersection_simplification_matches_relations() {
         let mut db = setup_db();
         db.write_dedented(
@@ -3692,64 +3750,6 @@ mod tests {
                         simplify_intersection_pair_impl(
                             &db,
                             TypePair::new(&db, env.program(&db), first, second),
-                            polarity,
-                        ),
-                        "{first:?}, {second:?}, {polarity:?}",
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn literal_intersection_simplification_matches_relations() {
-        let db = setup_db();
-        let db = &db;
-        let env = db.program_environment();
-
-        let literals: Vec<_> = [
-            LiteralValueTypeKind::from(0),
-            LiteralValueTypeKind::from(1),
-            LiteralValueTypeKind::Bool(false),
-            LiteralValueTypeKind::Bool(true),
-            LiteralValueTypeKind::String(StringLiteralType::new(db, "a")),
-            LiteralValueTypeKind::String(StringLiteralType::new(db, "b")),
-            LiteralValueTypeKind::Bytes(BytesLiteralType::new(db, b"a".as_slice())),
-            LiteralValueTypeKind::Bytes(BytesLiteralType::new(db, b"b".as_slice())),
-        ]
-        .into_iter()
-        .flat_map(|kind| {
-            [false, true].into_iter().flat_map(move |promotable| {
-                [RecursivelyDefined::No, RecursivelyDefined::Yes]
-                    .into_iter()
-                    .map(move |recursive| {
-                        Type::LiteralValue(
-                            LiteralValueType::new(kind, promotable)
-                                .with_recursively_defined(recursive),
-                        )
-                    })
-            })
-        })
-        .collect();
-
-        for &first in &literals {
-            for &second in &literals {
-                assert_eq!(
-                    IntersectionType::from_two_elements(db, &env, first, second),
-                    IntersectionBuilder::new(db, &env)
-                        .positive_elements([first, second])
-                        .build(),
-                );
-                for polarity in [
-                    IntersectionPolarity::Positive,
-                    IntersectionPolarity::Negative,
-                    IntersectionPolarity::Mixed,
-                ] {
-                    assert_eq!(
-                        simplify_intersection_pair(db, &env, first, second, polarity),
-                        simplify_intersection_pair_impl(
-                            db,
-                            TypePair::new(db, env.program(db), first, second),
                             polarity,
                         ),
                         "{first:?}, {second:?}, {polarity:?}",
