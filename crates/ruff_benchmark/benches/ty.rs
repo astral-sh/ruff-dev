@@ -2696,7 +2696,8 @@ fn benchmark_impossible_boolean_guard(criterion: &mut Criterion) {
 /// Both aliases at each level depend on the same two earlier aliases. Expanding each
 /// reference independently doubles the size of the narrowing constraints at every level.
 fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
-    fn append_pairs(code: &mut String, depth: usize, literal: impl Fn(usize) -> String) {
+    fn pairs(start: &str, depth: usize, literal: impl Fn(usize) -> String) -> String {
+        let mut code = start.to_owned();
         for level in 1..=depth {
             let previous = level - 1;
             let condition = format!("a{previous} and b{previous}");
@@ -2705,20 +2706,28 @@ fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
             writeln!(code, "    b{level} = ({condition}) or x == \"{value}\"").unwrap();
         }
         writeln!(code, "    if a{depth} and b{depth}:\n        return x").unwrap();
+        code
     }
 
-    let mut code = String::from("def check(x: str | None):\n");
-    code.push_str("    a0 = x == \"start\"\n    b0 = x is not None\n");
-    append_pairs(&mut code, 10, |_| String::new());
+    let start = "def check(x: str | None):\n    a0 = x == \"start\"\n    b0 = x is not None\n";
+    let code = pairs(start, 10, |_| String::new());
     benchmark_micro_case(criterion, "ty_micro[shared_boolean_aliases]", &code);
 
-    // Each use of the TypeGuard starts a new path. Vary the literal so the checks
-    // after the replacement differ depending on which aliases led to it.
-    let mut code = String::from("from typing import TypeGuard\n\n");
-    code.push_str("def is_text(x: object) -> TypeGuard[str]:\n    return isinstance(x, str)\n\n");
-    code.push_str("def check(x: str | None):\n");
-    code.push_str("    a0 = is_text(x)\n    b0 = x is not None\n");
-    append_pairs(&mut code, 12, |level| level.to_string());
+    // Each new literal introduces more distinct intersections on the false branch.
+    let code = pairs(start, 12, |level| level.to_string());
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[shared_boolean_aliases_distinct_literals]",
+        &code,
+    );
+
+    // Alternate two literals so callers have different checks after the TypeGuard
+    // while keeping the number of distinct exclusions on the false branch small.
+    let mut start = String::from("from typing import TypeGuard\n\n");
+    start.push_str("def is_text(x: object) -> TypeGuard[str]:\n    return isinstance(x, str)\n\n");
+    start.push_str("def check(x: str | None):\n");
+    start.push_str("    a0 = is_text(x)\n    b0 = x is not None\n");
+    let code = pairs(&start, 12, |level| (level % 2).to_string());
     benchmark_micro_case(
         criterion,
         "ty_micro[shared_boolean_aliases_type_guard]",
