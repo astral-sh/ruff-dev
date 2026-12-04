@@ -2145,6 +2145,55 @@ fn collection_type_follows_edits_to_subscript_assignments() -> anyhow::Result<()
 }
 
 #[test]
+fn collection_write_groups_follow_receiver_and_dependency_edits() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    let tables = |receiver: &str| {
+        format!(
+            "\
+from values import value
+
+names = {{}}
+other = {{}}
+names[0] = 'zero'
+names.update({{1: 'one'}})
+{receiver}[2] = value
+"
+        )
+    };
+    db.write_file(
+        "/src/main.py",
+        "from typing_extensions import reveal_type\nfrom tables import names\nreveal_type(names)",
+    )?;
+    db.write_file("/src/values.pyi", "value: int")?;
+    db.write_file("/src/tables.py", tables("other"))?;
+    let file = system_path_to_file(&db, "/src/tables.py")?;
+    let group_size = |db: &TestDb| {
+        semantic_index(db, program_file(db, file))
+            .grouped_collection_writes(first_public_binding(db, file, "names"))
+            .len()
+    };
+
+    // The method call constrains the initializer but doesn't form a write group.
+    assert_eq!(group_size(&db), 0);
+    assert_revealed_type(&db, "/src/main.py", "dict[int, str]");
+
+    db.write_file("/src/tables.py", tables("names"))?;
+    assert_eq!(group_size(&db), 2);
+    assert_revealed_type(&db, "/src/main.py", "dict[int, str | int]");
+
+    // The group stays the same when only an input to its second write changes.
+    db.write_file("/src/values.pyi", "value: str")?;
+    assert_revealed_type(&db, "/src/main.py", "dict[int, str]");
+    db.write_file("/src/values.pyi", "value: int")?;
+    assert_revealed_type(&db, "/src/main.py", "dict[int, str | int]");
+
+    db.write_file("/src/tables.py", tables("other"))?;
+    assert_eq!(group_size(&db), 0);
+    assert_revealed_type(&db, "/src/main.py", "dict[int, str]");
+    Ok(())
+}
+
+#[test]
 fn iteration_follows_changes_to_the_iterator() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_file(

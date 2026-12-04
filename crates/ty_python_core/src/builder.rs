@@ -304,6 +304,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     collections_by_use: FxHashMap<ExpressionNodeKey, Definition<'db>>,
     // A map from a collection initializer definition to statements containing a constraining use.
     uses_by_collection: FxHashMap<Definition<'db>, Vec<(Statement<'db>, ExpressionNodeKey)>>,
+    collection_writes: FxHashMap<Definition<'db>, SmallVec<[StatementInner<'db>; 1]>>,
     /// Hashset of all [`FileScopeId`]s that correspond to [generator functions].
     ///
     /// [generator functions]: https://docs.python.org/3/glossary.html#term-generator
@@ -365,6 +366,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             enclosing_lambda_statements: FxHashMap::default(),
             collections_by_use: FxHashMap::default(),
             uses_by_collection: FxHashMap::default(),
+            collection_writes: FxHashMap::default(),
 
             seen_submodule_imports: FxHashSet::default(),
             imported_modules: FxHashSet::default(),
@@ -3420,6 +3422,22 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 .collect(),
         );
 
+        let collection_write_groups = FrozenMap::from_entries(
+            self.collection_writes
+                .into_iter()
+                .filter(|(_, writes)| writes.len() > 1)
+                .map(|(collection, writes)| (collection, writes.into_boxed_slice()))
+                .collect(),
+        );
+        let mut positions = Vec::new();
+        for (collection, writes) in &collection_write_groups {
+            for (position, &statement) in writes.iter().enumerate() {
+                let position =
+                    u32::try_from(position).expect("statement positions fit in a node index");
+                positions.push((statement, (*collection, position)));
+            }
+        }
+
         let mut interned_place_tables: FxHashMap<u64, SmallVec<[Arc<PlaceTable>; 1]>> =
             FxHashMap::default();
         let place_tables = self
@@ -3464,6 +3482,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             enclosing_lambda_statements: FrozenMap::from(self.enclosing_lambda_statements),
             collections_by_use: FrozenMap::from(self.collections_by_use),
             uses_by_collection,
+            collection_write_groups,
+            collection_write_positions: FrozenMap::from_entries(positions),
             imported_modules: FrozenSet::from(self.imported_modules),
             has_future_annotations: self.has_future_annotations,
             enclosing_snapshots,
@@ -5634,6 +5654,18 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
             // tracked at the statement level.
             if !collection_defs.insert(collection_def) {
                 continue;
+            }
+
+            // A plain assignment can only constrain its single subscript target (see
+            // `CurrentStatement::constrains_collection`), so it belongs to at most one
+            // group. Returns and annotated assignments can constrain several collections.
+            if stmt.is_assign_stmt()
+                && let Statement::Other(write) = standalone_statement
+            {
+                self.collection_writes
+                    .entry(collection_def)
+                    .or_default()
+                    .push(write);
             }
 
             self.uses_by_collection

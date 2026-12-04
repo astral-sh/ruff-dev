@@ -45,7 +45,7 @@
 
 use crate::ProgramEnvironment;
 use itertools::Either;
-use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
@@ -744,7 +744,6 @@ fn infer_expression_type_impl<'db>(db: &'db dyn Db, input: InferExpression<'db>)
 fn infer_statement_types<'db>(
     db: &'db dyn Db,
     index: &SemanticIndex<'db>,
-    module: &ParsedModuleRef,
     statement: Statement<'db>,
 ) -> StatementInference<'db> {
     match statement {
@@ -755,16 +754,8 @@ fn infer_statement_types<'db>(
             StatementInference::Definition(definition, infer_definition_types(db, definition))
         }
         Statement::Other(statement) => {
-            if let ast::Stmt::Assign(assign) = statement.node_ref(db).node(module)
-                && let [ast::Expr::Subscript(target)] = assign.targets.as_slice()
-                && let Some(collection) = index.unannotated_collection_initializer(&target.value)
-                && index
-                    .constraining_collection_uses(collection)
-                    .nth(1)
-                    .is_some()
-            {
-                let writes = infer_collection_writes(db, collection);
-                StatementInference::Other(&writes[&ExpressionNodeKey::from(target.value.as_ref())])
+            if let Some((collection, position)) = index.collection_write_position(statement) {
+                StatementInference::Other(&infer_collection_writes(db, collection)[position])
             } else {
                 StatementInference::Other(infer_statement_types_impl(db, statement))
             }
@@ -772,7 +763,7 @@ fn infer_statement_types<'db>(
     }
 }
 
-type CollectionWrites<'db> = FrozenMap<ExpressionNodeKey, StatementInferenceInner<'db>>;
+type CollectionWrites<'db> = Box<[StatementInferenceInner<'db>]>;
 
 /// Each write to an unannotated collection reads the collection's type, and the
 /// initializer reads the constraints from every write. Salsa flattens the
@@ -789,14 +780,13 @@ type CollectionWrites<'db> = FrozenMap<ExpressionNodeKey, StatementInferenceInne
     },
     cycle_fn=|db: &'db dyn Db, cycle, previous: &CollectionWrites<'db>, writes: CollectionWrites<'db>, collection: Definition<'db>| {
         let env = ProgramEnvironment::from_file(collection.program_file(db));
-        let normalized = writes
+        // The semantic index fixes group membership and order for the duration of the cycle.
+        debug_assert_eq!(writes.len(), previous.len());
+        writes
             .into_iter()
-            .map(|(key, inference)| {
-                let inference = inference.cycle_normalized(db, &env, &previous[&key], cycle);
-                (key, inference)
-            })
-            .collect();
-        FrozenMap::from_sorted(normalized)
+            .zip(previous.iter())
+            .map(|(inference, previous)| inference.cycle_normalized(db, &env, previous, cycle))
+            .collect()
     },
     heap_size=ruff_memory_usage::heap_size
 )]
@@ -817,18 +807,11 @@ fn collection_write_types<'db>(
     let index = semantic_index(db, program_file);
     let env = ProgramEnvironment::from_file(program_file);
 
-    // Only a single subscript target can constrain a collection in a plain assignment.
-    // Other uses, such as returns, can constrain several collections in one statement.
     index
-        .constraining_collection_uses(collection)
-        .filter_map(|(statement, key)| {
-            let Statement::Other(statement) = statement else {
-                return None;
-            };
-            if !matches!(statement.node_ref(db).node(&module), ast::Stmt::Assign(_)) {
-                return None;
-            }
-            let inference = if let Some(divergent) = cycle_initial {
+        .grouped_collection_writes(collection)
+        .iter()
+        .map(|&statement| {
+            if let Some(divergent) = cycle_initial {
                 StatementInferenceInner::cycle_initial(statement.scope(db), divergent)
             } else {
                 TypeInferenceBuilder::new(
@@ -841,8 +824,7 @@ fn collection_write_types<'db>(
                     &module,
                 )
                 .finish_statement()
-            };
-            Some((key, inference))
+            }
         })
         .collect()
 }

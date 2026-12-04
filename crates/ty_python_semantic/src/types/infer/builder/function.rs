@@ -1484,7 +1484,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let enclosing_stmt = infer_statement_types(
             self.db(),
             self.index,
-            self.module(),
             self.index.enclosing_lambda_statement(lambda.into())?,
         );
         let callable = enclosing_stmt.expression_type(lambda).as_callable()?;

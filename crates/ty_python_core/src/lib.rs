@@ -20,6 +20,7 @@ use ty_module_resolver::ModuleName;
 
 use crate::frozen::{FrozenMap, FrozenSet};
 use crate::place::ScopedPlaceId;
+use crate::statement::StatementInner;
 pub use crate::statement::{Statement, StatementNodeKey};
 use ast_ids::AstIds;
 pub use ast_ids::ExpressionNodeKey;
@@ -313,6 +314,12 @@ pub struct SemanticIndex<'db> {
 
     // Map from a collection initializer definition to statements containing a constraining use.
     uses_by_collection: FrozenMap<Definition<'db>, Box<[(Statement<'db>, ExpressionNodeKey)]>>,
+
+    // Subscript assignments that can share one inference query, in statement visitation order.
+    collection_write_groups: FrozenMap<Definition<'db>, Box<[StatementInner<'db>]>>,
+
+    // Look up a statement's position without scanning the group for each use.
+    collection_write_positions: FrozenMap<StatementInner<'db>, (Definition<'db>, u32)>,
 
     /// Map from the file-local [`FileScopeId`] to the salsa-ingredient [`ScopeId`].
     scope_ids_by_scope: FrozenIndexVec<FileScopeId, ScopeId<'db>>,
@@ -615,6 +622,25 @@ impl<'db> SemanticIndex<'db> {
             .get(&collection_def)
             .into_iter()
             .flat_map(|uses| uses.iter().copied())
+    }
+
+    /// The initializer and position of a statement in its [group](Self::grouped_collection_writes),
+    /// if it is inferred together with other writes.
+    pub fn collection_write_position(
+        &self,
+        statement: StatementInner<'db>,
+    ) -> Option<(Definition<'db>, usize)> {
+        self.collection_write_positions
+            .get(&statement)
+            .map(|&(collection, position)| (collection, position as usize))
+    }
+
+    /// The subscript assignments inferred together for this initializer.
+    /// A single write uses ordinary statement inference and has no group.
+    pub fn grouped_collection_writes(&self, collection: Definition<'db>) -> &[StatementInner<'db>] {
+        self.collection_write_groups
+            .get(&collection)
+            .map_or(&[], Box::as_ref)
     }
 
     pub fn is_in_type_checking_block(&self, scope_id: FileScopeId, range: TextRange) -> bool {
