@@ -1352,6 +1352,7 @@ struct NarrowingConstraintsBuilder<'db, 'ast> {
     predicate: PredicateNode<'db>,
     is_positive: bool,
     is_provisional: bool,
+    alias_constraints: FxHashMap<(Expression<'db>, bool), Option<NarrowingConstraints<'db>>>,
 }
 
 impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
@@ -1369,6 +1370,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             predicate,
             is_positive,
             is_provisional: false,
+            alias_constraints: FxHashMap::default(),
         }
     }
 
@@ -1404,6 +1406,33 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         self.evaluate_expression_node_predicate(expression_node, expression, is_positive)
     }
 
+    /// Check `is_valid_alias` at each use, but evaluate the defining expression only
+    /// once per outcome. Keeping this cache local lets aliases share the enclosing
+    /// predicate's provisional inference state.
+    fn evaluate_alias_predicate(
+        &mut self,
+        expression: Expression<'db>,
+        is_positive: bool,
+    ) -> Option<NarrowingConstraints<'db>> {
+        let key = (expression, is_positive);
+        if let Some(constraints) = self.alias_constraints.get(&key) {
+            return constraints.clone();
+        }
+
+        let mut constraints = self.evaluate_expression_predicate(expression, is_positive);
+        if let Some(constraints) = &mut constraints {
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "constraints for distinct places are interned independently"
+            )]
+            for constraint in constraints.values_mut() {
+                constraint.share_for_alias(self.db);
+            }
+        }
+        self.alias_constraints.insert(key, constraints.clone());
+        constraints
+    }
+
     fn evaluate_expression_node_predicate(
         &mut self,
         expression_node: &ruff_python_ast::Expr,
@@ -1419,7 +1448,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                     && self.is_valid_alias(name, expression, alias_predicate, is_positive)
                 {
                     let aliased_constraints =
-                        self.evaluate_expression_predicate(alias_predicate.expression, is_positive);
+                        self.evaluate_alias_predicate(alias_predicate.expression, is_positive);
                     // For example, suppose we have an alias `is_none = x is None`.
                     // When this alias is used for narrowing, that is, within a block like `if is_none: ...`,
                     // both the constraint `is_none: Literal[True]` and the constraint `x: None` should be imposed.

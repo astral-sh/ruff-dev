@@ -55,7 +55,21 @@ enum NarrowingConstraintKind<'db> {
     Intersection(NarrowingOperation<'db>),
     Replacement(Type<'db>),
     Combined(Box<CombinedNarrowingConstraint<'db>>),
+    Alias(AliasedConstraint<'db>),
 }
+
+/// If two aliases both refer to the previous pair of aliases, inlining their constraints
+/// doubles the tree at each level. Intern the operands so enclosing constraints can
+/// clone and hash the alias without walking its subtree.
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+struct AliasedConstraint<'db> {
+    #[returns(copy)]
+    op: BoolOp,
+    #[returns(deref)]
+    operands: Box<[NarrowingConstraint<'db>]>,
+}
+
+impl get_size2::GetSize for AliasedConstraint<'_> {}
 
 #[derive(Hash, PartialEq, Debug, Eq, Clone, get_size2::GetSize, salsa::SalsaValue)]
 struct CombinedNarrowingConstraint<'db> {
@@ -84,6 +98,16 @@ impl<'db> NarrowingConstraint<'db> {
 
     pub(super) fn replacement(ty: Type<'db>) -> Self {
         Self(NarrowingConstraintKind::Replacement(ty))
+    }
+
+    pub(super) fn share_for_alias(&mut self, db: &'db dyn Db) {
+        if let NarrowingConstraintKind::Combined(combined) = &mut self.0 {
+            self.0 = NarrowingConstraintKind::Alias(AliasedConstraint::new(
+                db,
+                combined.op,
+                std::mem::take(&mut combined.operands).into_boxed_slice(),
+            ));
+        }
     }
 
     pub(crate) fn merge_constraint_and(mut self, other: Self) -> Self {
@@ -179,7 +203,7 @@ impl<'db> NarrowingConstraint<'db> {
 
         let mut paths = Paths::default();
         let finish = paths.push(Step::Finish);
-        if let Some(step) = paths.prepend(self, finish, None) {
+        if let Some(step) = paths.prepend(db, self, finish, None) {
             paths.add_start(subject, step, None);
         }
         Evaluation::new(&paths, UnionBuilder::new(db, env)).evaluate(db, env)
@@ -274,45 +298,49 @@ impl<'db> Paths<'db> {
     /// replacements from A with the intersections from B. Keep these groups separate.
     fn prepend(
         &mut self,
+        db: &'db dyn Db,
         constraint: &NarrowingConstraint<'db>,
         next: usize,
         group: Option<usize>,
     ) -> Option<usize> {
-        match &constraint.0 {
+        let (op, operands) = match &constraint.0 {
             // Intersecting with Never rules out every combination of earlier alternatives.
             // Replacements to the right already have their own starts.
-            NarrowingConstraintKind::Intersection(op) if op.ty().is_never() => None,
+            NarrowingConstraintKind::Intersection(op) if op.ty().is_never() => return None,
             NarrowingConstraintKind::Intersection(op) => {
                 *self.occurrences.entry(*op).or_default() += 1;
-                Some(self.push(Step::Apply { op: *op, next }))
+                return Some(self.push(Step::Apply { op: *op, next }));
             }
             NarrowingConstraintKind::Replacement(ty) => {
                 self.add_start(*ty, next, group);
-                None
+                return None;
             }
-            NarrowingConstraintKind::Combined(combined) => match combined.op {
-                BoolOp::And => {
-                    let (right, left) = combined.operands.split_last().unwrap();
-                    let mut next = self.prepend(right, next, group)?;
-                    let group = group.unwrap_or(self.starts.len());
-                    for operand in left.iter().rev() {
-                        next = self.prepend(operand, next, Some(group))?;
-                    }
-                    Some(next)
+            NarrowingConstraintKind::Combined(combined) => {
+                (combined.op, combined.operands.as_slice())
+            }
+            NarrowingConstraintKind::Alias(alias) => (alias.op(db), alias.operands(db)),
+        };
+        match op {
+            BoolOp::And => {
+                let (right, left) = operands.split_last().unwrap();
+                let mut next = self.prepend(db, right, next, group)?;
+                let group = group.unwrap_or(self.starts.len());
+                for operand in left.iter().rev() {
+                    next = self.prepend(db, operand, next, Some(group))?;
                 }
-                BoolOp::Or => {
-                    let alternatives = combined
-                        .operands
-                        .iter()
-                        .filter_map(|operand| self.prepend(operand, next, group))
-                        .collect::<Vec<_>>();
-                    match alternatives.as_slice() {
-                        [] => None,
-                        [only] => Some(*only),
-                        _ => Some(self.push(Step::Choose(alternatives))),
-                    }
+                Some(next)
+            }
+            BoolOp::Or => {
+                let alternatives = operands
+                    .iter()
+                    .filter_map(|operand| self.prepend(db, operand, next, group))
+                    .collect::<Vec<_>>();
+                match alternatives.as_slice() {
+                    [] => None,
+                    [only] => Some(*only),
+                    _ => Some(self.push(Step::Choose(alternatives))),
                 }
-            },
+            }
         }
     }
 

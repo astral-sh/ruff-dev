@@ -2693,6 +2693,24 @@ fn benchmark_impossible_boolean_guard(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[impossible_boolean_guard]", &code);
 }
 
+/// Both aliases at each level depend on the same two earlier aliases. Expanding each
+/// reference independently doubles the size of the narrowing constraints at every level.
+fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
+    const DEPTH: usize = 10;
+
+    let mut code = String::from("def check(x: str | None):\n");
+    code.push_str("    a0 = x == \"start\"\n    b0 = x is not None\n");
+    for level in 1..=DEPTH {
+        let previous = level - 1;
+        let condition = format!("a{previous} and b{previous}");
+        writeln!(code, "    a{level} = ({condition}) or x is None").unwrap();
+        writeln!(code, "    b{level} = ({condition}) or x == \"\"").unwrap();
+    }
+    writeln!(code, "    if a{DEPTH} and b{DEPTH}:\n        return x").unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[shared_boolean_aliases]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
 ///
 /// Excluding rejected gradual string literals must not expand the complement of each intersection
@@ -3460,6 +3478,7 @@ criterion_group!(
     benchmark_disjoint_membership_exclusions,
     benchmark_repeated_boolean_guard,
     benchmark_impossible_boolean_guard,
+    benchmark_shared_boolean_aliases,
     benchmark_gradual_literal_union_equality,
     benchmark_gradual_intersection_union_equality,
     benchmark_gradual_intersection_negation,
