@@ -105,7 +105,7 @@ use crate::types::generics::{
     GenericContext, Specialization, SpecializationBuilder, bind_typevar, typing_self,
 };
 use crate::types::infer::builder::binary_expressions::{
-    BinaryInferenceState, LiteralConcatenation, has_in_place_operator,
+    BinaryInferenceState, LiteralResultBound, has_in_place_operator,
 };
 use crate::types::infer::builder::expression_map::ExpressionMap;
 use crate::types::infer::builder::named_tuple::NamedTupleKind;
@@ -5370,10 +5370,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let value_ty = infer_value_ty.infer_loud(self, TypeContext::default());
 
                 let mut operation_failed = false;
-                let concat = LiteralConcatenation::new(db, op, union, value_ty)
-                    .filter(|concat| !has_in_place_operator(db, env.program(db), concat.class, op));
+                let bound = LiteralResultBound::new(db, op, union, value_ty)
+                    .filter(|bound| !has_in_place_operator(db, env.program(db), bound.class, op));
                 let Ok(result_ty) =
-                    state.try_map_union(db, env, union, concat, |elem_type, state| {
+                    state.try_map_union(db, env, union, bound, |elem_type, state| {
                         let result_ty = match self.infer_augmented_op(
                             assignment,
                             elem_type,

@@ -95,3 +95,26 @@ Padding = Literal["", "x", "xx", "xxx", "xxxx", "xxxxx", "xxxxxx", "xxxxxxx", "x
 def padded(a: Digit, b: Digit, x: Padding, y: Padding) -> LiteralString:
     return (a + x) + (y + b)
 ```
+
+The high and low fields below occupy disjoint bits. Each of the 10,000 pairs gives a different
+result for `|` and `^`, but every pair gives zero for `&`. A user-defined operator can still
+contribute another result type after the integer results widen.
+
+```py
+DecimalDigit = Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+class Other:
+    def __or__(self, other: int) -> str:
+        return str(other)
+
+def pack(a: DecimalDigit, b: DecimalDigit, c: DecimalDigit, d: DecimalDigit, flag: bool):
+    high = (a * 10 + b) << 8
+    low = c * 10 + d
+    reveal_type(high | low)  # revealed: int
+    reveal_type(high & low)  # revealed: Literal[0]
+    reveal_type(low << low)  # revealed: int
+    reveal_type(high >> (low + 64))  # revealed: Literal[0]
+    reveal_type((high if flag else Other()) | low)  # revealed: int | str
+    high ^= low
+    reveal_type(high)  # revealed: int
+```

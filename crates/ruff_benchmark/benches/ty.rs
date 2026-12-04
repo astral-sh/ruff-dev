@@ -904,6 +904,24 @@ fn benchmark_string_literal_concatenation(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[string_literal_concatenation]", &code);
 }
 
+/// Encoding four base-48 digits gives more than five million possible integers.
+fn benchmark_integer_literal_arithmetic(criterion: &mut Criterion) {
+    let digits = (0..48).join(", ");
+    let code = format!(
+        "
+        from typing import Literal
+
+        Digit = Literal[{digits}]
+
+        def encode(a: Digit, b: Digit, c: Digit, d: Digit) -> int:
+            high = a * 48 + b
+            low = c * 48 + d
+            return high * (48 * 48) + low
+        "
+    );
+    benchmark_micro_case(criterion, "ty_micro[integer_literal_arithmetic]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4924>.
 fn benchmark_string_literal_union_comparison(criterion: &mut Criterion) {
     for num_members in [100, 200, 400] {
@@ -3396,6 +3414,7 @@ criterion_group!(
     benchmark_cross_str_enum_comparison,
     benchmark_mixed_str_enum_comparison,
     benchmark_string_literal_concatenation,
+    benchmark_integer_literal_arithmetic,
     benchmark_string_literal_union_comparison,
     benchmark_many_enum_members_2,
     benchmark_many_protocol_members_mismatch,
