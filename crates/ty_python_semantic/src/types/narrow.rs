@@ -1527,6 +1527,9 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
 
     /// Check that the alias still describes the narrowed places and that every binding that can
     /// produce this outcome evaluates the recorded alias.
+    ///
+    /// Keep the temporaries for these checks out of each recursive predicate evaluation frame.
+    #[inline(never)]
     fn is_valid_alias(
         &self,
         name: &ast::ExprName,
