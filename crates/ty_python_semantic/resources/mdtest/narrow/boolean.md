@@ -95,8 +95,50 @@ def check(x: str | None):
         reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
 ```
 
-An earlier cross term can simplify to `None` before the two copies of the guard meet. Preserve the
-order of the inferred union in that case.
+A class can inherit from both `B` and `C` without inheriting from `A`. Its instances satisfy both
+clauses, so the union must include `B & C`.
+
+```py
+class A: ...
+class B: ...
+class C: ...
+
+def check_overlap(x: object):
+    if (isinstance(x, A) or isinstance(x, B)) and (isinstance(x, A) or isinstance(x, C)):
+        reveal_type(x)  # revealed: A | (B & C)
+    else:
+        reveal_type(x)  # revealed: (~A & ~B) | (~A & ~C)
+```
+
+A repeated `isinstance` check should preserve the element type of a sequence.
+
+```py
+from collections.abc import Sequence
+
+def check_generic(x: Sequence[int] | None):
+    if (isinstance(x, list) or x is None) and (isinstance(x, list) or isinstance(x, tuple)):
+        reveal_type(x)  # revealed: list[int]
+```
+
+The first two alternatives both narrow `x` to `list[Unknown] & Sequence[int]`. Only the first has
+already applied the exact `isinstance(x, list)` check. On the second path, that check can use the
+element type from `Sequence[int]`. The tuple alternative keeps the final checks necessary.
+
+```py
+from typing_extensions import TypeIs
+
+def is_int_seq(x: object) -> TypeIs[Sequence[int]]:
+    raise NotImplementedError
+
+def check_repeated_filter(x: object):
+    if ((isinstance(x, list) and is_int_seq(x)) or (isinstance(x, (list, bool)) and is_int_seq(x)) or isinstance(x, tuple)) and (
+        isinstance(x, list) or isinstance(x, bytes)
+    ):
+        reveal_type(x)  # revealed: (list[Unknown] & Sequence[int]) | list[int & Unknown]
+```
+
+`None` comes first in the union because it satisfies both `x != "b"` and the first alternative of
+the second clause.
 
 ```py
 def check_order(x: str | None):
@@ -117,6 +159,51 @@ def check_replacement(x: int | None):
         reveal_type(x)  # revealed: None
     if (x is None or x == 1) and (x is None or is_str(x)):
         reveal_type(x)  # revealed: str | None
+```
+
+## Repeated alternatives and union order
+
+The first condition repeats the same conjunction, so it contributes only once. In the second
+condition the last alternative has an additional operation. Even though it narrows to the same type
+as the first, it contributes separately. This matters because union simplification currently depends
+on the order and multiplicity of gradual types.
+
+```py
+from typing import Any, Sequence
+from typing_extensions import TypeIs
+
+def is_sequence(x: object) -> TypeIs[Sequence[Any]]:
+    raise NotImplementedError
+
+def accepts_anything(x: object) -> TypeIs[object]:
+    return True
+
+def check(x: Any):
+    if not is_sequence(x) or x != "a" or not is_sequence(x):
+        reveal_type(x)  # revealed: Any & ~Literal["a"]
+    if not is_sequence(x) or x != "a" or (not is_sequence(x) and accepts_anything(x)):
+        reveal_type(x)  # revealed: Any
+```
+
+Grouping also matters for replacements. In the first condition, the inner `and` has already combined
+the two replacements before the outer `and` adds another path through `outside_sequence`. In the
+second, the final `and` combines all three paths together and removes the duplicate.
+
+```py
+from typing import Literal, TypeGuard
+from ty_extensions import Intersection, Not
+
+def outside_sequence(x: object) -> TypeGuard[Intersection[Any, Not[Sequence[object]]]]:
+    raise NotImplementedError
+
+def outside_a(x: object) -> TypeGuard[Intersection[Any, Not[Literal["a"]]]]:
+    raise NotImplementedError
+
+def check_grouping(x: Any):
+    if outside_sequence(x) and ((outside_sequence(x) or outside_a(x) or accepts_anything(x)) and accepts_anything(x)):
+        reveal_type(x)  # revealed: Any
+    if (outside_sequence(x) and (outside_sequence(x) or outside_a(x) or accepts_anything(x))) and accepts_anything(x):
+        reveal_type(x)  # revealed: Any & ~Literal["a"]
 ```
 
 ## A shared guard can overlap a more specific alternative

@@ -2647,22 +2647,30 @@ fn benchmark_disjoint_membership_exclusions(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[disjoint_membership_exclusions]", code);
 }
 
-/// The false branch of each clause allows `None`. Distributing that alternative over every
-/// other clause would produce exponentially many ways to reach the final return.
+/// Each clause can fail because the same guard is false. Distributing that alternative over
+/// every other clause would produce exponentially many ways to reach the final return.
 fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
-    let condition = (0..14)
-        .map(|i| format!(r#"(x is not None and x == "s{i}")"#))
-        .join(" or ");
-    let code = format!(
-        "
-        def select(x: str | None):
-            if {condition}:
+    for (name, guard) in [
+        ("ty_micro[repeated_boolean_guard]", "x is not None"),
+        (
+            "ty_micro[repeated_boolean_guard_isinstance]",
+            "isinstance(x, str)",
+        ),
+    ] {
+        let condition = (0..14)
+            .map(|i| format!(r#"({guard} and x == "s{i}")"#))
+            .join(" or ");
+        let code = format!(
+            "
+            def select(x: str | None):
+                if {condition}:
+                    return x
                 return x
-            return None
-        "
-    );
+            "
+        );
 
-    benchmark_micro_case(criterion, "ty_micro[repeated_boolean_guard]", &code);
+        benchmark_micro_case(criterion, name, &code);
+    }
 }
 
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
