@@ -41,7 +41,7 @@ pub(super) struct Paths<'db> {
 }
 
 impl<'db> Paths<'db> {
-    fn push(&mut self, step: Step<'db>) -> usize {
+    pub(super) fn push(&mut self, step: Step<'db>) -> usize {
         let index = self.steps.len();
         self.steps.push(step);
         index
@@ -100,26 +100,6 @@ impl<'db> Paths<'db> {
             }
         }
         Some(root)
-    }
-
-    /// Find the checks between a fork's return and a later join. A sequence
-    /// can put its right operand on the stack or have already reached it.
-    /// If the paths have yet to rejoin, defer duplicate detection until later.
-    pub(super) fn steps_until(&self, suffix: &[usize], target: &[usize]) -> Option<Vec<usize>> {
-        let mut remaining = suffix.to_vec();
-        let mut before = Vec::new();
-        while remaining != target {
-            let step = remaining.pop()?;
-            if remaining == target || !target.starts_with(&remaining) {
-                before.push(step);
-                continue;
-            }
-            let Step::Then(first, next) = self.steps[step] else {
-                return None;
-            };
-            remaining.extend([next, first]);
-        }
-        Some(before)
     }
 
     pub(super) fn record_dependencies(

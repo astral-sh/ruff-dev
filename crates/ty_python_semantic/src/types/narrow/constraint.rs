@@ -682,6 +682,38 @@ impl<'a, 'db> Evaluation<'a, 'db> {
         false
     }
 
+    /// Find checks that an earlier alternative can follow to reach the current join.
+    /// A choice can contain the join inside one of its arms. Following the active arm
+    /// from the same caller proves that the earlier alternative can reach it too.
+    fn steps_until(&self, suffix: &[usize], target: &[usize]) -> Option<Vec<usize>> {
+        let mut remaining = suffix.to_vec();
+        let mut before = Vec::new();
+        let mut forks = self.forks.iter();
+        // Popping a step or replacing it with its children decreases the stack
+        // lexicographically. Consume a whole step unless that would pass the join.
+        while remaining.as_slice() > target {
+            let step = remaining.pop()?;
+            if remaining.as_slice() >= target {
+                before.push(step);
+                continue;
+            }
+            match &self.paths.steps[step] {
+                Step::Then(first, next) => remaining.extend([*next, *first]),
+                Step::Product(child) => remaining.push(*child),
+                Step::Choose(steps) => {
+                    let fork = forks.find(|fork| {
+                        fork.step == step
+                            && fork.suffix == remaining
+                            && matches!(fork.alternatives, Alternatives::Steps(_))
+                    })?;
+                    remaining.push(steps[fork.next - 1]);
+                }
+                Step::Apply(_) => return None,
+            }
+        }
+        (remaining == target).then_some(before)
+    }
+
     /// Every earlier path in this product first diverged at an active fork.
     /// At a join we can suppress a whole repeated prefix. At the end of a path
     /// we must also check alternatives that reached it through different suffixes.
@@ -691,14 +723,25 @@ impl<'a, 'db> Evaluation<'a, 'db> {
         };
         let mut target = self.pending.clone();
         target.extend(step);
-        // For each earlier alternative, track how much of the current ordered
-        // conjunction it can match. A check that already occurred in that prefix
-        // leaves its length unchanged. A new check must be exactly the next one.
+
+        // A repeated check leaves the matched prefix unchanged. A new check must
+        // be exactly the next one. If a check matches a prefix of length n, it
+        // also matches every longer prefix and gets at least as far. So between
+        // steps we only need the longest match from any earlier alternative.
+        let advance = |matched: usize, op| {
+            let position = self.operations.get_index_of(&op)?;
+            (position <= matched).then_some(matched + usize::from(position == matched))
+        };
         let mut matches: Outputs<usize> = Outputs::default();
-        let mut extend = |step, matched, positions: &mut FxOrderSet<usize>| {
+        let mut extend = |matched, step| {
+            // Most alternatives in a flat condition are single checks. Reject
+            // incompatible ones without allocating an entry for each occurrence.
+            if let Step::Apply(op) = self.paths.steps[step] {
+                return advance(matched, op);
+            }
+
+            let mut longest = None;
             let mut index = 0;
-            // Each step can only match prefixes of this one conjunction, so the
-            // number of distinct matches is already bounded by its length.
             while let Some(end) = matches
                 .get(
                     self.paths,
@@ -706,52 +749,47 @@ impl<'a, 'db> Evaluation<'a, 'db> {
                     matched,
                     index,
                     usize::MAX,
-                    |&matched, op| {
-                        let position = self.operations.get_index_of(&op)?;
-                        (position <= matched)
-                            .then_some((matched + usize::from(position == matched), 0))
-                    },
+                    |&matched, op| advance(matched, op).map(|end| (end, 0)),
                 )
                 .expect("prefix matching has no cache limit")
             {
-                positions.insert(end);
+                longest = longest.max(Some(end));
                 index += 1;
             }
+            longest
         };
+        let match_exits = |exits: &[Rc<Trace<'db>>]| {
+            exits
+                .iter()
+                .filter(|exit| {
+                    self.operations
+                        .iter()
+                        .take(exit.operations.len())
+                        .eq(exit.operations.iter())
+                })
+                .map(|exit| exit.operations.len())
+                .max()
+        };
+
         for fork in self.forks[product..].iter().rev() {
-            let Some(before) = self.paths.steps_until(&fork.suffix, &target) else {
+            // If returning from this fork would pass the join, its alternatives
+            // cannot have rejoined here. See `steps_until`.
+            if fork.suffix < target {
                 continue;
-            };
-            let mut positions = FxOrderSet::default();
-            let earlier_exits = match &fork.alternatives {
-                Alternatives::Steps(steps) => {
-                    for &earlier in &steps[..fork.next - 1] {
-                        extend(earlier, fork.prefix, &mut positions);
-                    }
-                    &[][..]
-                }
-                Alternatives::Shared { exits, .. } => &exits[..exits.len() - 1],
-                Alternatives::Replay(exits) => exits.as_slice(),
-            };
-            for exit in earlier_exits {
-                if self
-                    .operations
+            }
+            let matched = match &fork.alternatives {
+                Alternatives::Steps(steps) => steps[..fork.next - 1]
                     .iter()
-                    .take(exit.operations.len())
-                    .eq(exit.operations.iter())
-                {
-                    positions.insert(exit.operations.len());
-                }
-            }
-            for next in before {
-                if positions.is_empty() {
-                    break;
-                }
-                for matched in std::mem::take(&mut positions) {
-                    extend(next, matched, &mut positions);
-                }
-            }
-            if positions.contains(&self.operations.len()) {
+                    .filter_map(|&step| extend(fork.prefix, step))
+                    .max(),
+                Alternatives::Shared { exits, .. } => match_exits(&exits[..exits.len() - 1]),
+                Alternatives::Replay(exits) => match_exits(exits),
+            };
+            // Only walk the intervening checks if an earlier alternative matched.
+            if let Some(matched) = matched
+                && let Some(before) = self.steps_until(&fork.suffix, &target)
+                && before.into_iter().try_fold(matched, &mut extend) == Some(self.operations.len())
+            {
                 return false;
             }
         }
@@ -831,6 +869,49 @@ mod tests {
             1
         );
         assert_eq!(both.apply_to(db, &env, Type::object()), one);
+    }
+
+    #[test]
+    fn duplicate_prefix_inside_a_later_choice() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let a = NarrowingOperation::Intersection(Type::none(db, &env).negate(db, &env));
+        let b = NarrowingOperation::Intersection(Type::int_literal(0).negate(db, &env));
+
+        // In (a or b) and (a or (b and a and tail)), both paths to tail check
+        // a and b, but in opposite orders. If we already checked a before the
+        // first choice, the two paths reach tail with the same ordered checks.
+        let mut paths = Paths::default();
+        let left = paths.push(Step::Apply(a));
+        let right = paths.push(Step::Apply(b));
+        let first = paths.push(Step::Choose(vec![left, right]));
+        let tail = paths.push(Step::Choose(vec![left, right]));
+        let after_b = paths.push(Step::Then(left, tail));
+        let nested = paths.push(Step::Then(right, after_b));
+        let second = paths.push(Step::Choose(vec![left, nested]));
+        let both = paths.push(Step::Then(first, second));
+        let root = paths.push(Step::Product(both));
+
+        let subject = NarrowingOperation::Intersection(Type::object());
+        for (initial, expected) in [(subject, [true, true]), (a, [true, false])] {
+            let mut evaluation = Evaluation::new(&paths, UnionBuilder::new(db, &env));
+            evaluation.apply(db, &env, initial);
+            evaluation.pending.push(root);
+            let mut first_visits = Vec::new();
+            loop {
+                if let Some(step) = evaluation.pending.pop() {
+                    if step == tail {
+                        first_visits.push(evaluation.is_first(Some(step)));
+                    } else if evaluation.visit(db, &env, step) {
+                        continue;
+                    }
+                }
+                if !evaluation.advance(db, &env) {
+                    break;
+                }
+            }
+            assert_eq!(first_visits, expected);
+        }
     }
 
     #[test]

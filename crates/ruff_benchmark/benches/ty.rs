@@ -2693,6 +2693,57 @@ fn benchmark_impossible_boolean_guard(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[impossible_boolean_guard]", &code);
 }
 
+/// Each nested branch checks `first or test_i` before continuing through `test_i`.
+/// Since `first` was already checked, both paths reach the same ordered conjunction.
+/// Missing the join inside the nested choice doubles the work at each level.
+fn benchmark_nested_boolean_joins(criterion: &mut Criterion) {
+    const TESTS: Range<usize> = 0..13;
+
+    let mut code = String::from("from collections.abc import Sequence\nfrom typing import Any\n\n");
+    code.push_str("def check(x: Any):\n    outside = not isinstance(x, Sequence)\n");
+    code.push_str(
+        "    first = x != \"_\"\n    middle = x != \"a\"\n    text = isinstance(x, str)\n",
+    );
+    for i in TESTS {
+        writeln!(code, "    test{i} = x != \"{i}\"").unwrap();
+    }
+    let tests = TESTS.map(|i| format!("test{i}")).join(" and ");
+    let mut nested = String::new();
+    for i in TESTS.rev() {
+        nested = format!(" and (first or test{i}) and ((test{i}{nested}) or text)");
+    }
+    writeln!(
+        code,
+        "    if (outside and first and {tests}) or middle or (outside and first{nested}):\n        return x"
+    )
+    .unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[nested_boolean_joins]", &code);
+}
+
+/// Repeating `outside` on either side of `middle` makes narrowing check for duplicate
+/// paths. The remaining clauses have only four distinct orders of checks on `x`.
+/// Walking back to every earlier fork at each clause can take cubic time.
+fn benchmark_repeated_boolean_prefixes(criterion: &mut Criterion) {
+    let repeated = ["(present or nonzero)"; 128].join(" and ");
+    let code = format!(
+        r#"
+        from collections.abc import Sequence
+        from typing import Any
+
+        def check(x: Any, left: bool, right: bool):
+            outside = not isinstance(x, Sequence)
+            middle = x != "a"
+            present = x is not None
+            nonzero = x != 0
+            if (left and outside) or middle or (right and outside) or ({repeated}):
+                return x
+        "#
+    );
+
+    benchmark_micro_case(criterion, "ty_micro[repeated_boolean_prefixes]", &code);
+}
+
 /// Both aliases at each level depend on the same two earlier aliases. Expanding each
 /// reference independently doubles the size of the narrowing constraints at every level.
 fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
@@ -3546,6 +3597,8 @@ criterion_group!(
     benchmark_disjoint_membership_exclusions,
     benchmark_repeated_boolean_guard,
     benchmark_impossible_boolean_guard,
+    benchmark_nested_boolean_joins,
+    benchmark_repeated_boolean_prefixes,
     benchmark_shared_boolean_aliases,
     benchmark_single_use_boolean_aliases,
     benchmark_repeated_boolean_alias,
