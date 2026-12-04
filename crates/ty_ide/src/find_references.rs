@@ -680,7 +680,7 @@ def parse(x): return x
             .source("main.py", "from lib import parse\nparse(1.0)")
             .build();
 
-        assert_snapshot!(test.references(), @r#"
+        assert_snapshot!(test.references(), @"
         info[references]: Found 5 references
           --> lib.py:11:5
            |
@@ -698,7 +698,7 @@ def parse(x): return x
            |                 -----
          2 | parse(1.0)
            | -----
-        "#);
+        ");
     }
 
     #[test]
@@ -721,7 +721,7 @@ class C:
             .source("main.py", "from lib import C\nprint(C().value)")
             .build();
 
-        assert_snapshot!(test.references(), @r#"
+        assert_snapshot!(test.references(), @"
         info[references]: Found 6 references
           --> lib.py:4:9
            |
@@ -742,7 +742,7 @@ class C:
            |
          2 | print(C().value)
            |           -----
-        "#);
+        ");
     }
 
     #[test]
