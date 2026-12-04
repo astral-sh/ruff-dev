@@ -723,25 +723,25 @@ class C:
 
         assert_snapshot!(test.references(), @r#"
         info[references]: Found 6 references
-         --> lib.py:4:9
-          |
-        4 |     def value(self) -> int: ...
-          |         -----
-        5 |
-        6 |     @value.setter
-          |      -----
-        7 |     def value(self, new: int) -> None: ...
-          |         -----
-        8 |
-        9 |     @value.deleter
-          |      -----
-       10 |     def value(self) -> None: ...
-          |         -----
-          |
-         ::: main.py:2:11
-          |
-        2 | print(C().value)
-          |           -----
+          --> lib.py:4:9
+           |
+         4 |     def value(self) -> int: ...
+           |         -----
+         5 |
+         6 |     @value.setter
+           |      -----
+         7 |     def value(self, new: int) -> None: ...
+           |         -----
+         8 |
+         9 |     @value.deleter
+           |      -----
+        10 |     def value(self) -> None: ...
+           |         -----
+           |
+          ::: main.py:2:11
+           |
+         2 | print(C().value)
+           |           -----
         "#);
     }
 
