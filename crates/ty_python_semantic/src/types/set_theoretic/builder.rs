@@ -1662,6 +1662,10 @@ impl<'db> UnionBuilder<'db> {
     }
 
     pub(crate) fn try_build(self) -> Option<Type<'db>> {
+        self.try_build_reusing(None)
+    }
+
+    fn try_build_reusing(self, source: Option<UnionType<'db>>) -> Option<Type<'db>> {
         let db = self.db;
 
         let unpack_aliases = self.unpack_aliases;
@@ -1731,6 +1735,12 @@ impl<'db> UnionBuilder<'db> {
         match types.len() {
             0 => None,
             1 => Some(types[0]),
+            len if len >= 64
+                && !recursively_defined.is_yes()
+                && let Some(source) = source =>
+            {
+                Some(Type::Union(source.narrowed(db, types.into_boxed_slice())))
+            }
             _ => Some(Type::Union(UnionType::new(
                 db,
                 types.into_boxed_slice(),
@@ -1785,6 +1795,8 @@ pub(crate) struct IntersectionBuilder<'db> {
     intersections: Vec<InnerIntersectionBuilder<'db>>,
     db: &'db dyn Db,
     env: ProgramEnvironment<'db>,
+    // A narrowed union can often share a range of the members we distributed over.
+    source_union: Option<UnionType<'db>>,
     // One disjunction does not multiply alternatives. Only subsequent distributions consume
     // the bounded constructor's budget, after impossible and redundant branches are removed.
     has_disjunction: bool,
@@ -1797,6 +1809,7 @@ impl<'db> IntersectionBuilder<'db> {
             db,
             env: env.clone(),
             intersections: vec![InnerIntersectionBuilder::default()],
+            source_union: None,
             has_disjunction: false,
             preserve_positive_aliases: false,
         }
@@ -1986,6 +1999,7 @@ impl<'db> IntersectionBuilder<'db> {
                     self.extend_distributed::<L>(&mut distributed, branch, self.has_disjunction)?;
                 }
                 self.intersections = distributed.into_iter().collect();
+                self.source_union = Some(union);
                 self.has_disjunction = true;
             }
             // `(A & B & ~C) & (D & E & ~F)` -> `A & B & D & E & ~C & ~F`
@@ -2157,6 +2171,30 @@ impl<'db> IntersectionBuilder<'db> {
 
     pub(crate) fn build(self) -> Type<'db> {
         let db = self.db;
+        // Distributing a comparison over a finite literal union leaves literals
+        // and `Never`. The union builder groups them cheaply. Caching each full
+        // normalization input would retain another array per comparison, even
+        // when all but one entry is `Never`.
+        if let Some(source) = self.source_union
+            && self.intersections.len() >= WIDE_UNION
+            && self.intersections.iter().all(|inner| {
+                inner.negative.is_empty()
+                    && match inner.positive.iter().exactly_one() {
+                        Ok(Type::Never) => true,
+                        Ok(Type::LiteralValue(literal)) => literal.is_concrete_builtin(),
+                        _ => false,
+                    }
+            })
+        {
+            let mut builder = UnionBuilder::new(db, &self.env);
+            for inner in self.intersections {
+                builder.add_in_place(inner.build(db, &self.env));
+            }
+            return builder
+                .try_build_reusing(Some(source))
+                .unwrap_or(Type::Never);
+        }
+
         UnionType::from_elements(
             db,
             &self.env,
@@ -3092,6 +3130,35 @@ mod tests {
         let union = UnionType::from_elements(db, &env, [t0, t1]).expect_union();
 
         assert_eq!(union.elements(db), &[t0, t1]);
+    }
+
+    #[test]
+    fn narrowing_literal_union_shares_slices() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let members = (0..128).map(Type::int_literal).collect::<Vec<_>>();
+        let original = UnionType::from_elements(&db, &env, members.iter().copied());
+        let remove = |ty, index: usize| {
+            IntersectionType::from_positive_and_negative(&db, &env, ty, members[index])
+        };
+        let suffix = remove(original, 0);
+        let shorter = remove(suffix, 1);
+        let middle = remove(shorter, 127);
+        let suffix_elements = suffix.expect_union().elements(&db);
+        let middle_elements = middle.expect_union().elements(&db);
+        assert_eq!(middle_elements, &members[2..127]);
+        assert!(std::ptr::eq(middle_elements, &suffix_elements[1..126]));
+
+        // A freshly built union with the same members must intern to the same type.
+        assert_eq!(
+            middle,
+            UnionType::from_elements(&db, &env, members[2..127].iter().copied())
+        );
+
+        // Removing an interior member must preserve the order on both sides of the gap.
+        let with_gap = remove(middle, 64);
+        let expected = members[2..64].iter().chain(&members[65..127]).copied();
+        assert_eq!(with_gap, UnionType::from_elements(&db, &env, expected));
     }
 
     #[test]
