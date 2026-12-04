@@ -7107,7 +7107,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     fn infer_standalone_statement_impl(&mut self, standalone_statement: Statement<'db>) {
-        let types = infer_statement_types(self.db(), standalone_statement);
+        let types =
+            infer_statement_types(self.db(), self.index, self.module(), standalone_statement);
         self.extend_statement(&types);
     }
 
@@ -8796,7 +8797,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             for (statement, use_expression) in
                 self.index.constraining_collection_uses(collection_def)
             {
-                let statement_use_types = infer_statement_types(self.db(), statement);
+                let statement_use_types =
+                    infer_statement_types(self.db(), self.index, self.module(), statement);
 
                 if let Some(divergent) = statement_use_types
                     .expression_type(use_expression)

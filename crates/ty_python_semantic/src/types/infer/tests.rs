@@ -2126,6 +2126,25 @@ fn collection_type_follows_edits_to_its_receiver() -> anyhow::Result<()> {
 }
 
 #[test]
+fn collection_type_follows_edits_to_subscript_assignments() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_file(
+        "/src/main.py",
+        "from typing_extensions import reveal_type\nfrom tables import names\nreveal_type(names)",
+    )?;
+    for (writes, expected) in [
+        ("names[1] = 'one'", "dict[int, str]"),
+        ("names[1] = 'one'\nnames[2] = 2", "dict[int, str | int]"),
+        ("names[1] = 'one'\nnames[2] = 'two'", "dict[int, str]"),
+        ("names[2] = 2", "dict[int, int]"),
+    ] {
+        db.write_file("/src/tables.py", format!("names = {{}}\n{writes}"))?;
+        assert_revealed_type(&db, "/src/main.py", expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn iteration_follows_changes_to_the_iterator() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_file(

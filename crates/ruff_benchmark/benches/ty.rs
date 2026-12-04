@@ -364,6 +364,18 @@ fn benchmark_tuple_implicit_instance_attributes(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[many_tuple_assignments]", code);
 }
 
+/// Generated lookup tables, such as pydicom's `_cid_dict.py`, often populate
+/// an unannotated dictionary one entry at a time. Each assignment constrains
+/// the initializer, so caching the cycle dependencies per statement is costly.
+fn benchmark_inferred_dict_writes(criterion: &mut Criterion) {
+    let mut code = String::from("names = {}\n");
+    for i in 0..1024 {
+        writeln!(code, "names[{i}] = 'name{i}'").unwrap();
+    }
+
+    benchmark_micro_case(criterion, "ty_micro[inferred_dict_writes_1024]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4466>.
 ///
 /// Uses of empty dictionaries in a nested conditional constrain their initializers. Without
@@ -3361,6 +3373,7 @@ criterion_group!(
     benchmark_many_string_assignments,
     benchmark_many_tuple_assignments,
     benchmark_tuple_implicit_instance_attributes,
+    benchmark_inferred_dict_writes,
     benchmark_recursive_collection_use_constraints,
     benchmark_complex_constrained_attributes_1,
     benchmark_complex_constrained_attributes_2,
