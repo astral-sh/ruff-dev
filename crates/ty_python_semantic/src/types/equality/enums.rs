@@ -126,19 +126,26 @@ pub(super) fn compare_enum_with_literals<'db>(
     if matches.is_empty() {
         return Some(operator.result_from_equality(false));
     }
-    // Both sides have multiple keys. Inequality can hold for any value on either side.
-    if branch.is_none_or(|branch| !operator.condition_expects_equality(branch)) {
+    let Some(branch) = branch else {
         return Some(ComparisonResult::Ambiguous);
+    };
+    if !operator.condition_expects_equality(branch) {
+        if enum_ty == target {
+            return Some(ComparisonResult::Ambiguous);
+        }
+        // Every literal excluded by the first member survives the second. Combining these
+        // two results preserves the ordinary evaluator's union order, which matters, for
+        // example, when the literal is used to index a tuple.
+        let results = (0..2).map(|i| {
+            let matching = matches.get(&i);
+            evaluate_target_union(db, env, literals, branch, |literal| {
+                operator.result_from_equality(Some(&literal) == matching)
+            })
+        });
+        return Some(evaluate_against_results(db, env, target, branch, results));
     }
 
-    // When every value survives, intersecting the operand with a reordered union
-    // would distribute each literal over every alternative again.
-    let target_count = if enum_ty == target {
-        indices.len()
-    } else {
-        literals.len()
-    };
-    if matches.len() == target_count {
+    if enum_ty == target && matches.len() == indices.len() {
         return Some(ComparisonResult::Ambiguous);
     }
     // The ordinary comparison visits the enum in declaration order for either operand.
@@ -152,7 +159,12 @@ pub(super) fn compare_enum_with_literals<'db>(
             });
         }
     }
-    Some(ComparisonResult::CanNarrow(builder.build()))
+    let narrowed = builder.build();
+    Some(if narrowed == target {
+        ComparisonResult::Ambiguous
+    } else {
+        ComparisonResult::CanNarrow(narrowed)
+    })
 }
 
 /// Compare values that are all enum members.

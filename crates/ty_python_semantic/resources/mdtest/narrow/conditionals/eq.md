@@ -1266,6 +1266,18 @@ def compare_status(status: Status, raw: Literal[True, 3]):
     reveal_type(raw)  # revealed: Literal[True]
 ```
 
+The matching values appear in enum declaration order. For inequality, `Status.OK` allows `2` and
+`1`, and `Status.FAILURE` also allows `0`. This order can affect which type ty retains when the
+literals index a tuple with equivalent element types.
+
+```py
+def compare_indices(status: Status, index: Literal[2, 0, 1]):
+    if status == index:
+        reveal_type(index)  # revealed: Literal[0, 1, 2]
+    else:
+        reveal_type(index)  # revealed: Literal[2, 1, 0]
+```
+
 If a guard excludes a member before we compare `code` with `candidate.value`, ty can distinguish the
 remaining members by `code.value` in either branch.
 
