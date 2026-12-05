@@ -1182,10 +1182,8 @@ impl<'db> SharedGuard<'db> {
         Some(NarrowingConstraints::from_iter([(place, constraint)]))
     }
 
-    fn expand(&self) -> NarrowingConstraint<'db> {
-        NarrowingConstraint(NarrowingConstraintKind::Combined(Box::new(
-            self.expand_from(Conjunctions::default()),
-        )))
+    fn is_distinct_check(&self, ty: Type<'db>) -> bool {
+        !ty.is_never() && ty != self.guard && !self.alternatives.contains(&ty)
     }
 
     /// Distribute the clauses over an empty row or a distinct, non-bottom subject.
@@ -1377,7 +1375,13 @@ impl<'db> NarrowingConstraint<'db> {
         SmallVec<[Conjunctions<'db>; 1]>,
     ) {
         match self.0 {
-            NarrowingConstraintKind::SharedGuard(shared) => shared.expand().into_disjuncts(),
+            NarrowingConstraintKind::SharedGuard(shared) => {
+                let combined = shared.expand_from(Conjunctions::default());
+                (
+                    combined.intersection_disjuncts,
+                    combined.replacement_disjuncts,
+                )
+            }
             NarrowingConstraintKind::Empty => (smallvec![], smallvec![]),
             NarrowingConstraintKind::Intersection(operation) => (
                 smallvec_inline![Conjunctions::from_operation(operation)],
@@ -1449,7 +1453,18 @@ impl<'db> NarrowingConstraint<'db> {
             return other;
         }
         if let NarrowingConstraintKind::SharedGuard(shared) = &self.0 {
-            return shared.expand().merge_constraint_and(other);
+            let mut combined = shared.expand_from(Conjunctions::default());
+            if let NarrowingConstraintKind::Intersection(check) = other.0
+                && shared.is_distinct_check(check.ty())
+            {
+                // Appending the same new check preserves the distinct subsets of alternatives.
+                for row in &mut combined.intersection_disjuncts {
+                    row.conjuncts.push(check);
+                }
+                return Self(NarrowingConstraintKind::Combined(Box::new(combined)));
+            }
+            return Self(NarrowingConstraintKind::Combined(Box::new(combined)))
+                .merge_constraint_and(other);
         }
 
         let (other_intersection_disjuncts, mut new_replacement_disjuncts) = other.into_disjuncts();
@@ -1513,9 +1528,7 @@ impl<'db> NarrowingConstraint<'db> {
         match self.0 {
             NarrowingConstraintKind::SharedGuard(_) if subject.is_never() => return Type::Never,
             // If the subject repeats a check, merging it into the DNF can collapse rows.
-            NarrowingConstraintKind::SharedGuard(shared)
-                if subject != shared.guard && !shared.alternatives.contains(&subject) =>
-            {
+            NarrowingConstraintKind::SharedGuard(shared) if shared.is_distinct_check(subject) => {
                 let input = SharedGuardInput::new(db, env.program(db), subject, shared);
                 return NarrowingInput::SharedGuard(input).evaluate(db);
             }
