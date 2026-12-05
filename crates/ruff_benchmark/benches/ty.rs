@@ -3360,6 +3360,20 @@ fn benchmark_diagnostic_range_reachability(criterion: &mut Criterion) {
     });
 }
 
+/// A single assignment expression requires tracking the paths that short-circuit.
+/// Each later operand narrows a different field that those paths must merge.
+fn benchmark_short_circuit_assignment(criterion: &mut Criterion) {
+    let mut code = String::from(
+        "def validate(row: dict[str, str | None]) -> str | None:\n    if ((name := row['name']) is None\n",
+    );
+    for field in 1..128 {
+        writeln!(code, "        or row['field{field}'] is None").unwrap();
+    }
+    code.push_str("    ):\n        return None\n    return name\n");
+
+    benchmark_micro_case(criterion, "ty_micro[short_circuit_assignment]", &code);
+}
+
 /// Exercises repeated control-flow gates with and without interleaved statement-call predicates.
 ///
 /// Each suppressing context manager merges the old binding with a reassigned binding. Repeating
@@ -3698,6 +3712,7 @@ criterion_group!(
     benchmark_typeis_narrowing,
     benchmark_repeated_statement_calls,
     benchmark_diagnostic_range_reachability,
+    benchmark_short_circuit_assignment,
     benchmark_repeated_suppressing_context_managers,
     benchmark_repeated_narrowed_assignments,
 );

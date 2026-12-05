@@ -3377,16 +3377,36 @@ impl<'db> UseDefMapBuilder<'db> {
         &mut self,
         reachability_constraint: ScopedReachabilityConstraintId,
     ) {
+        self.record_reachability_constraint_with_prefix(reachability_constraint, None);
+    }
+
+    /// Apply the next condition and return the narrowing that the following operand inherits.
+    ///
+    /// Earlier operands already constrain reachability. Only narrowing needs the prefix
+    /// for bindings introduced by a later operand. Combining the gates here changes which
+    /// intermediate constraints we intern, so a scope can hit the precision limit at a
+    /// different point than it would if we replayed each gate separately.
+    pub(super) fn record_reachability_constraint_with_prefix(
+        &mut self,
+        reachability_constraint: ScopedReachabilityConstraintId,
+        narrowing_prefix: Option<ScopedNarrowingConstraint>,
+    ) -> ScopedNarrowingConstraint {
         self.checkpoint_flow = self
             .reachability_constraints
             .add_and_constraint(self.checkpoint_flow, reachability_constraint);
-        let narrowing_constraint = if self.reachability_narrowing_enabled {
+        let mut narrowing_constraint = if self.reachability_narrowing_enabled {
             self.reachability_constraints
                 .narrowing_gate(reachability_constraint, &mut self.narrowing_constraints)
         } else {
             ScopedNarrowingConstraint::ALWAYS_TRUE
         };
+        if let Some(prefix) = narrowing_prefix {
+            narrowing_constraint = self
+                .narrowing_constraints
+                .add_and_constraint(prefix, narrowing_constraint);
+        }
         self.record_reachability_constraint_impl(reachability_constraint, narrowing_constraint);
+        narrowing_constraint
     }
 
     /// Restricts this path to the given call outcome and returns its reachability constraint.
