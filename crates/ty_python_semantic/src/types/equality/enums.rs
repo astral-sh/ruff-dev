@@ -1,7 +1,7 @@
 //! Equality reasoning for enum value domains without expanding member unions.
 
 use ruff_python_ast::name::Name;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use ty_python_core::Truthiness;
 
 use crate::types::literal::IntLiteralType;
@@ -43,6 +43,120 @@ pub(super) fn evaluate_enum_comparison<'db>(
             },
         )
     })
+}
+
+/// Compare a scalar enum with a literal or a union of literals, as in `code == other.value`.
+/// Without a branch, compute only the operator's truthiness. Both operands must have
+/// known, built-in equality semantics, so even an ambiguous comparison returns a boolean.
+pub(super) fn compare_enum_with_literals<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    target: Type<'db>,
+    other: Type<'db>,
+    operator: ComparisonOperator,
+    branch: Option<ComparisonBranch>,
+) -> Option<ComparisonResult<'db>> {
+    fn candidate<'a, 'db>(db: &'db dyn Db, ty: &'a Type<'db>) -> Option<&'a [Type<'db>]> {
+        let elements = match ty {
+            Type::LiteralValue(_) => std::slice::from_ref(ty),
+            Type::Union(union) => union.elements(db),
+            _ => return None,
+        };
+        matches!(elements.first()?, Type::LiteralValue(lit) if lit.is_concrete_builtin())
+            .then_some(elements)
+    }
+
+    let target = target.resolve_type_alias(db);
+    let other = other.resolve_type_alias(db);
+    let (literals, enum_ty) = if let Some(literals) = candidate(db, &other) {
+        (literals, target)
+    } else {
+        (candidate(db, &target)?, other)
+    };
+    // An intersection or NewType can impose additional restrictions on the operand.
+    match enum_ty {
+        Type::NominalInstance(_) => {}
+        Type::EnumComplement(complement) if complement.rest(db).is_empty() => {}
+        Type::Union(union)
+            if union
+                .elements(db)
+                .iter()
+                .all(|ty| ty.as_enum_literal().is_some()) => {}
+        _ => return None,
+    }
+    let domain = EnumValueSet::from_type(db, env, enum_ty, &mut FxHashSet::default())?;
+    let class = domain.enum_class;
+    let profile = enum_class_key_profile(db, class, operator);
+    let semantics = profile.semantics?;
+
+    if let [literal] = literals {
+        // Dispatch chains compare the same enum with one scalar at a time. Look up its
+        // canonical member once, then keep only that member in the branch constraint.
+        let key = enum_comparison_key(semantics, *literal)?;
+        let index = scalar_member_indices(db, class, operator).as_ref()?;
+        let Some(&i) = index.get(&key) else {
+            return Some(operator.result_from_equality(false));
+        };
+        let name = &profile.members[i].0;
+        let Some(promotable) = domain.member_promotability(db, name) else {
+            return Some(operator.result_from_equality(false));
+        };
+        if domain.member_count(db) == 1 {
+            return Some(operator.result_from_equality(true));
+        }
+        let Some(branch) = branch.filter(|_| enum_ty == target) else {
+            return Some(ComparisonResult::Ambiguous);
+        };
+        let member = domain.member_type(db, name, promotable);
+        return Some(ComparisonResult::CanNarrow(member.negate_if(
+            db,
+            env,
+            !operator.condition_expects_equality(branch),
+        )));
+    }
+
+    // Compare value sets without building a union of rejected arms for every scalar.
+    let key = |ty| enum_comparison_key(semantics, ty).map(EnumComparisonKey::Scalar);
+    let literal_keys = literals
+        .iter()
+        .copied()
+        .map(key)
+        .collect::<Option<FxHashSet<_>>>()?;
+    let mut members = EnumKeyProjection::default();
+    domain.add_keys_to_projection(db, operator, &mut members)?;
+    if !members.unknown_domains.is_empty() || members.keys.len() < 2 || literal_keys.len() < 2 {
+        return None;
+    }
+
+    if members.keys.is_disjoint(&literal_keys) {
+        return Some(operator.result_from_equality(false));
+    }
+    // Both sides have multiple keys. The comparison is ambiguous, and inequality cannot
+    // exclude any values. Only equality can narrow an operand.
+    if branch.is_none_or(|branch| !operator.condition_expects_equality(branch)) {
+        return Some(ComparisonResult::Ambiguous);
+    }
+
+    let narrowed = if enum_ty == target {
+        if members.keys.is_subset(&literal_keys) {
+            return Some(ComparisonResult::Ambiguous);
+        }
+        domain
+            .retain_keys(db, operator, &literal_keys)
+            .ok()??
+            .restriction_type(db, env)
+    } else {
+        if literal_keys.is_subset(&members.keys) {
+            return Some(ComparisonResult::Ambiguous);
+        }
+        literals
+            .iter()
+            .copied()
+            .filter(|&ty| key(ty).is_some_and(|k| members.keys.contains(&k)))
+            .fold(UnionBuilder::new(db, env), UnionBuilder::add)
+            .build()
+    };
+    Some(ComparisonResult::CanNarrow(narrowed))
 }
 
 /// Compare values that are all enum members.
@@ -1153,6 +1267,27 @@ fn enum_class_key_profile<'db>(
         semantics,
         members,
     }
+}
+
+/// Index canonical members when their scalar comparison keys are known and distinct.
+/// A sequence of guards can then look up each literal without revisiting all the members.
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn scalar_member_indices<'db>(
+    db: &'db dyn Db,
+    class: EnumClassLiteral<'db>,
+    operator: ComparisonOperator,
+) -> Option<FxHashMap<LiteralValueTypeKind<'db>, usize>> {
+    let profile = enum_class_key_profile(db, class, operator);
+    if !profile.members_are_exhaustive {
+        return None;
+    }
+    let mut indices = FxHashMap::default();
+    for (index, (_, key)) in profile.members.iter().enumerate() {
+        if indices.insert((*key)?, index).is_some() {
+            return None;
+        }
+    }
+    Some(indices)
 }
 
 /// Whether distinct declared members are known to have distinct runtime comparison keys.

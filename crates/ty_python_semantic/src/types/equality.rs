@@ -252,6 +252,12 @@ fn evaluate_type_comparison<'db>(
         return Some(right);
     }
 
+    if let Some(result) =
+        enums::compare_enum_with_literals(db, env, left, right, operator, Some(branch))
+    {
+        return result.constraint(branch);
+    }
+
     enum_literal_constraint(db, env, left, right, operator, condition_expects_equality)
         .or_else(|| {
             builtin_literal_constraint(db, env, left, right, operator, condition_expects_equality)
@@ -261,6 +267,29 @@ fn evaluate_type_comparison<'db>(
                 .evaluate(left, right, branch, operator)
                 .constraint(branch)
         })
+}
+
+/// A comparison between a scalar enum and its built-in literal values returns a boolean
+/// even when its truthiness is ambiguous. Inferring the operator on individual alternatives
+/// in that case would expand a Cartesian product.
+pub(super) fn enum_scalar_truthiness<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+    op: RichCompareOperator,
+) -> Option<Truthiness> {
+    let operator = match op {
+        RichCompareOperator::Eq => ComparisonOperator::Equality,
+        RichCompareOperator::Ne => ComparisonOperator::Inequality,
+        _ => return None,
+    };
+    let comparison = enums::compare_enum_with_literals(db, env, left, right, operator, None)?;
+    Some(match comparison {
+        ComparisonResult::AlwaysTrue => Truthiness::AlwaysTrue,
+        ComparisonResult::AlwaysFalse => Truthiness::AlwaysFalse,
+        ComparisonResult::CanNarrow(_) | ComparisonResult::Ambiguous => Truthiness::Ambiguous,
+    })
 }
 
 /// Return the truthiness of `left == right` when it is known for every represented runtime value.

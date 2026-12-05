@@ -218,6 +218,55 @@ class RuntimeIntAlias(IntEnum):
 reveal_type(RuntimeIntAlias.FIRST == RuntimeIntAlias.SECOND)  # revealed: Literal[True]
 ```
 
+When a string enum is compared to a union of string literals, equality keeps the shared
+values on both sides. The enum retains its canonical members and the strings remain strings.
+Inequality cannot exclude a value if the other operand has multiple possible values.
+
+```py
+class MediaType(StrEnum):
+    XML = "xml"
+    JSON = "json"
+    ALIAS = "json"
+    TEXT = "text"
+
+def compare(code: MediaType, raw: Literal["json", "csv"]):
+    if code == raw:
+        reveal_type(code)  # revealed: Literal[MediaType.JSON]
+        reveal_type(raw)  # revealed: Literal["json"]
+    else:
+        reveal_type(code)  # revealed: MediaType
+        reveal_type(raw)  # revealed: Literal["json", "csv"]
+
+def compare_values(code: MediaType, candidate: MediaType):
+    if code == candidate.value:
+        reveal_type(code)  # revealed: MediaType
+        reveal_type(candidate.value)  # revealed: Literal["xml", "json", "text"]
+
+def disjoint(code: MediaType, raw: Literal["png", "jpg"]):
+    reveal_type(raw != code)  # revealed: Literal[True]
+    if code == raw:
+        reveal_type(code)  # revealed: Never
+
+def dispatch(code: MediaType):
+    if "json" == code:
+        reveal_type(code)  # revealed: Literal[MediaType.JSON]
+        return
+    reveal_type(code == "json")  # revealed: Literal[False]
+    if code != "xml":
+        reveal_type(code)  # revealed: Literal[MediaType.TEXT]
+
+class Status(IntEnum):
+    OK = 0
+    FAILURE = 1
+    RETRY = 2
+
+def compare_status(status: Status, raw: Literal[True, 3]):
+    if raw != status:
+        return
+    reveal_type(status)  # revealed: Literal[Status.FAILURE]
+    reveal_type(raw)  # revealed: Literal[True]
+```
+
 An enum with a `str` data type constructs its values before checking for aliases. Here, `str`
 converts `1` to `"1"`, so the two members are aliases:
 

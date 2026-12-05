@@ -11,8 +11,8 @@ use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context::InferContext;
 use crate::types::cyclic::CycleDetector;
 use crate::types::equality::{
-    ComparisonSoundnessPolicy, ContainerElementEqualityEvaluator, equality_truthiness,
-    inequality_truthiness,
+    ComparisonSoundnessPolicy, ContainerElementEqualityEvaluator, enum_scalar_truthiness,
+    equality_truthiness, inequality_truthiness,
 };
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::known_instance::{FunctoolsPartialInstance, InternedType, MethodWrapper};
@@ -905,6 +905,12 @@ fn infer_binary_type_comparison_inner<'db>(
 
         let (left, right) = comparison.widened_operands(db, env);
         return infer_binary_type_comparison_inner(context, left, op, right, range, visitor);
+    }
+
+    if let NonIdentityOperator::Rich(rich) = op
+        && let Some(truthiness) = enum_scalar_truthiness(db, env, left, right, rich)
+    {
+        return Ok(Type::from_truthiness(db, env, truthiness));
     }
 
     let try_dunder = |policy: MemberLookupPolicy| {
