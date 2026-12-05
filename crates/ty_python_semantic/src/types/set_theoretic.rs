@@ -66,6 +66,16 @@ impl<'db> UnionElements<'db> {
         Self::new(db, elements.into_boxed_slice(), RecursivelyDefined::No)
     }
 
+    /// Place reads can combine the same types as a call or a distributed intersection.
+    /// Use the same normalization key and borrow the slice when there is no `Never` to remove.
+    fn from_slice(db: &'db dyn Db, elements: &[Type<'db>]) -> Self {
+        if elements.contains(&Type::Never) {
+            Self::from_elements(db, elements.iter().copied())
+        } else {
+            Self::new(db, elements, RecursivelyDefined::No)
+        }
+    }
+
     fn normalize(self, db: &'db dyn Db, program: Program<'db>, unpack_aliases: bool) -> Type<'db> {
         // A provisional redundancy check can drop a union member on one iteration and retain it
         // on the next. Build the union in the caller when normalization participates in a cycle.
@@ -224,11 +234,7 @@ impl<'db> UnionType<'db> {
                 |ty| matches!(ty, Type::Union(union) if union.elements(db).len() >= WIDE_UNION),
             )
         {
-            return UnionElements::new(db, types, RecursivelyDefined::No).normalize(
-                db,
-                env.program(db),
-                true,
-            );
+            return UnionElements::from_slice(db, types).normalize(db, env.program(db), true);
         }
 
         let mut builder = UnionBuilder::new(db, env);
@@ -1839,6 +1845,32 @@ mod tests {
 
         let result = UnionType::from_elements(&db, &env, inputs).expect_union();
         assert_eq!(members, result.0);
+    }
+
+    #[test]
+    fn place_reads_share_normalization_after_dropping_never() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let wide = UnionType::from_elements(
+            &db,
+            &env,
+            (0..WIDE_UNION).map(|i| Type::string_literal(&db, i.to_string().as_str())),
+        );
+        // A call can return the same types as the assignments reaching a place,
+        // including `Never` for alternatives that raise.
+        let mut inputs = [Type::Never; WIDE_UNION];
+        inputs[0] = Type::int_literal(0);
+        inputs[1] = wide;
+        let expected = UnionType::from_elements(&db, &env, inputs);
+
+        events_db.clear_salsa_events();
+        assert_eq!(
+            UnionType::normalize_place_types(&db, &env, &inputs),
+            expected
+        );
+        let events = events_db.take_salsa_events();
+        assert_function_query_was_not_run_by_name(&db, "normalized", None, &events);
     }
 
     #[test]
