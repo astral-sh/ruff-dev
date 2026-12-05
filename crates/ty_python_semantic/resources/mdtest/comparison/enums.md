@@ -1,5 +1,7 @@
 # Comparison: Enums
 
+## Member comparisons
+
 ```py
 from enum import Enum
 
@@ -78,4 +80,56 @@ class CustomEquality(Enum):
 
 reveal_type(CustomEquality.MEMBER == CustomEquality.MEMBER)  # revealed: EqResult
 reveal_type(CustomEquality.MEMBER != CustomEquality.MEMBER)  # revealed: NeResult
+```
+
+## Comparing a computed enum value with an excluded member
+
+After an identity guard, ty may still need to call the inherited comparison methods because the
+remaining member's integer value is unknown. These stubs omit the return annotations on those
+methods.
+
+```toml
+[environment]
+typeshed = "/typeshed"
+```
+
+`/typeshed/stdlib/builtins.pyi`:
+
+```pyi
+class object: ...
+
+class int:
+    def __eq__(self, other: object, /): ...
+    def __ne__(self, other: object, /): ...
+
+class bool(int): ...
+```
+
+`/typeshed/stdlib/enum.pyi`:
+
+```pyi
+class Enum: ...
+```
+
+`/typeshed/stdlib/typing_extensions.pyi`:
+
+```pyi
+def reveal_type(obj, /): ...
+```
+
+```py
+from enum import Enum
+
+def read_value() -> int:
+    return 2
+
+class Code(int, Enum):
+    FIRST = 1
+    SECOND = read_value()
+
+def compare(code: Code):
+    if code is Code.FIRST:
+        return
+    reveal_type(code == Code.FIRST)  # revealed: Unknown
+    reveal_type(Code.FIRST != code)  # revealed: Unknown
 ```

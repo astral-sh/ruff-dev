@@ -734,7 +734,10 @@ pub struct EnumExclusions {
 
 impl EnumExclusions {
     /// Iterate the gaps before, between and after the excluded ranges.
-    fn remaining_indices(&self, member_count: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn remaining_indices(
+        &self,
+        member_count: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
         let starts = std::iter::once(0).chain(self.ranges.iter().map(|&(_, end)| end));
         let ends = self
             .ranges

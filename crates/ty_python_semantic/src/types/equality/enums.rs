@@ -283,7 +283,13 @@ pub(super) fn complement_member_truthiness<'db>(
     let mut seen = FxHashSet::default();
     let left = EnumValueSet::from_type(db, env, left, &mut seen)?;
     let right = EnumValueSet::from_type(db, env, right, &mut seen)?;
-    SameEnumComparison::new(db, left, right, operator).truthiness(db, operator)
+    let comparison = SameEnumComparison::new(db, left, right, operator);
+    // With distinct keys every member pair has a definite boolean result. Otherwise
+    // an ambiguous pair can take its result type from the comparison method.
+    if comparison.profile.comparison_keys != Some(SameEnumComparisonKeys::Distinct) {
+        return None;
+    }
+    comparison.truthiness(db, operator)
 }
 
 /// Two non-empty value domains from the same enum and the semantics used to compare them.
@@ -594,20 +600,6 @@ impl<'db> EnumValueSet<'db> {
 
     fn is_singleton(&self, db: &'db dyn Db, members_are_exhaustive: bool) -> bool {
         self.member_count(db) == 1 && self.is_closed(members_are_exhaustive)
-    }
-
-    fn member_promotability(&self, db: &'db dyn Db, name: &Name) -> Option<bool> {
-        match &self.members {
-            EnumValueSetMembers::All => Some(true),
-            EnumValueSetMembers::One {
-                name: member,
-                promotable,
-            } => (*member == name).then_some(*promotable),
-            EnumValueSetMembers::Included(members) => members.get(name).copied(),
-            EnumValueSetMembers::AllExcept(complement) => {
-                (!complement.excludes_name(db, name)).then_some(true)
-            }
-        }
     }
 
     fn overlaps(&self, other: &Self, db: &'db dyn Db) -> bool {
@@ -1057,6 +1049,52 @@ impl<'db> EnumKeyProjection<'db> {
 }
 
 impl<'db> EnumValueSet<'db> {
+    /// Visit the comparison keys of admitted members in declaration order.
+    fn for_each_member_key(
+        &self,
+        db: &'db dyn Db,
+        profile: &'db EnumClassKeyProfile<'db>,
+        mut visit: impl FnMut(&'db Name, Option<EnumComparisonKey<'db>>, bool),
+    ) {
+        // The profile and the exclusion ranges both index the class's canonical member names.
+        let mut visit_index = |index: usize, promotable| {
+            let (name, scalar_key) = &profile.members[index];
+            let key = if profile.semantics == Some(KnownComparisonSemantics::Object) {
+                Some(EnumComparisonKey::Object(self.enum_class, name))
+            } else {
+                scalar_key.map(EnumComparisonKey::Scalar)
+            };
+            visit(name, key, promotable);
+        };
+        match &self.members {
+            EnumValueSetMembers::All => {
+                for index in 0..profile.members.len() {
+                    visit_index(index, true);
+                }
+            }
+            EnumValueSetMembers::One { name, promotable } => {
+                if let Some(index) = self.enum_class.member_names(db).get_index_of(*name) {
+                    visit_index(index, *promotable);
+                }
+            }
+            EnumValueSetMembers::Included(members) => {
+                for (index, (name, _)) in profile.members.iter().enumerate() {
+                    if let Some(&promotable) = members.get(name) {
+                        visit_index(index, promotable);
+                    }
+                }
+            }
+            EnumValueSetMembers::AllExcept(complement) => {
+                for index in complement
+                    .exclusions(db)
+                    .remaining_indices(profile.members.len())
+                {
+                    visit_index(index, true);
+                }
+            }
+        }
+    }
+
     fn add_keys_to_projection(
         &self,
         db: &'db dyn Db,
@@ -1067,15 +1105,7 @@ impl<'db> EnumValueSet<'db> {
         let semantics = profile.semantics?;
         let key_domain = EnumComparisonKeyDomain::new(self.enum_class, semantics);
 
-        for (name, scalar_key) in &profile.members {
-            if self.member_promotability(db, name).is_none() {
-                continue;
-            }
-            let key = if semantics == KnownComparisonSemantics::Object {
-                Some(EnumComparisonKey::Object(self.enum_class, name))
-            } else {
-                scalar_key.map(EnumComparisonKey::Scalar)
-            };
+        self.for_each_member_key(db, profile, |_, key, _| {
             if let Some(key) = key
                 && let Some(domain) = key.domain()
             {
@@ -1084,7 +1114,7 @@ impl<'db> EnumValueSet<'db> {
             } else {
                 projection.unknown_domains.insert(key_domain);
             }
-        }
+        });
 
         if !self.is_closed(profile.members_are_exhaustive) {
             projection.unknown_domains.insert(key_domain);
@@ -1099,21 +1129,13 @@ impl<'db> EnumValueSet<'db> {
         keys: &FxHashSet<EnumComparisonKey<'db>>,
     ) -> Result<Option<Self>, ()> {
         let profile = enum_class_key_profile(db, self.enum_class, operator);
-        let semantics = profile.semantics.ok_or(())?;
+        profile.semantics.ok_or(())?;
         let mut included = FxOrderMap::default();
-        for (name, scalar_key) in &profile.members {
-            let Some(promotable) = self.member_promotability(db, name) else {
-                continue;
-            };
-            let key = if semantics == KnownComparisonSemantics::Object {
-                Some(EnumComparisonKey::Object(self.enum_class, name))
-            } else {
-                scalar_key.map(EnumComparisonKey::Scalar)
-            };
+        self.for_each_member_key(db, profile, |name, key, promotable| {
             if key.is_some_and(|key| keys.contains(&key)) {
                 Self::insert_member(&mut included, name, promotable);
             }
-        }
+        });
         if included.len() == self.member_count(db) && self.is_closed(profile.members_are_exhaustive)
         {
             return Ok(Some(self.clone()));
