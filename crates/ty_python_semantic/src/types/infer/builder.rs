@@ -55,8 +55,8 @@ use crate::types::attribute_write::{
     AssignmentAttributeMembers, assignment_attribute_members, nested_class_instance_override,
 };
 use crate::types::call::bind::{
-    ArgumentContextCache, ArgumentTypeContext, CallableDescription, CheckTypesMode, OverloadSet,
-    inferable_typevar_occurrences, requires_overload_evaluation,
+    ArgumentContextCache, ArgumentTypeContext, CallableDescription, CheckTypesMode,
+    DirectCandidates, OverloadSet, inferable_typevar_occurrences, requires_overload_evaluation,
 };
 use crate::types::call::{Binding, Bindings, CallArguments, CallError, CallErrorKind};
 use crate::types::callable::CallableTypeKind;
@@ -6604,7 +6604,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let mut narrowed = narrowed.into_iter();
         let result = match narrowed.next() {
-            Some((narrowed_bindings, narrowed_arguments, builder)) if narrowed.len() > 0 => {
+            Some((narrowed_bindings, narrowed_arguments, ref builder)) if narrowed.len() > 0 => {
                 // If there are multiple applicable type contexts, infer the arguments without type
                 // context as the default inference.
                 for (index, argument) in ast_arguments.enumerate() {
@@ -6676,7 +6676,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
         let env = self.program_environment();
         let requires_overload_evaluation = requires_overload_evaluation(candidates);
-        let arguments_tcx = self.collect_call_arguments_type_context(
+        let mut arguments_tcx = self.collect_call_arguments_type_context(
             argument_types,
             bindings,
             requires_overload_evaluation.then_some(candidates),
@@ -6690,9 +6690,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.infer_all_argument_types(
                 ast_arguments,
                 argument_types,
-                &arguments_tcx,
+                &mut arguments_tcx,
                 infer_argument_ty,
                 CallArgumentInferenceMode::commit_for(candidates, narrowing),
+                None,
             );
 
             return bindings.check_types_impl(
@@ -6709,45 +6710,64 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Otherwise, we first infer the argument types speculatively.
         let mut speculative_builder = self.speculate();
         let mut checked_argument_types = argument_types.clone();
+        let mut direct = bindings
+            .direct_candidates(candidates, argument_types)
+            .filter(|_| !collects_expected_types(db, self.file()));
         speculative_builder.infer_all_argument_types(
             ast_arguments.clone(),
             &mut checked_argument_types,
-            &arguments_tcx,
+            &mut arguments_tcx,
             infer_argument_ty,
-            // If there are multiple matching overloads, we will re-infer with the final set
-            // of matching overloads after overload evaluation, and so can avoid the default
-            // inference here.
             CallArgumentInferenceMode::Speculate,
+            direct.as_mut(),
         );
+        let result = if let Some(direct) = direct.map(DirectCandidates::finish) {
+            if let Some(pending) = bindings.check_direct_overloads(
+                db,
+                env,
+                constraints,
+                &checked_argument_types,
+                call_expression_tcx,
+                &direct,
+            ) {
+                speculative_builder.infer_all_argument_types(
+                    ast_arguments.clone(),
+                    &mut checked_argument_types,
+                    &mut arguments_tcx,
+                    infer_argument_ty,
+                    CallArgumentInferenceMode::Speculate,
+                    None,
+                );
+                pending.finish(&checked_argument_types);
+            }
+            bindings.finalize_argument_inference(
+                db,
+                env,
+                &checked_argument_types,
+                &self.dataclass_field_specifiers,
+            )
+        } else {
+            bindings.check_types_impl(
+                db,
+                env,
+                constraints,
+                &checked_argument_types,
+                call_expression_tcx,
+                &self.dataclass_field_specifiers,
+                CheckTypesMode::Finalize,
+            )
+        };
 
-        let result = bindings.check_types_impl(
-            db,
-            env,
-            constraints,
-            &checked_argument_types,
-            call_expression_tcx,
-            &self.dataclass_field_specifiers,
-            CheckTypesMode::Finalize,
-        );
-
-        // And re-infer argument types after overload evaluation, ensuring that only
-        // inferred types and diagnostics from matching overloads are preserved.
-        let arguments_tcx = self.collect_call_arguments_type_context(
-            &checked_argument_types,
-            bindings,
-            None,
-            constraints,
-            call_expression_tcx,
-        );
-        self.infer_all_argument_types(
+        self.commit_matching_arguments(
             ast_arguments,
             argument_types,
-            &arguments_tcx,
             infer_argument_ty,
-            CallArgumentInferenceMode::Commit,
+            bindings,
+            constraints,
+            call_expression_tcx,
+            &checked_argument_types,
+            &speculative_builder.expected_types,
         );
-        self.union_expected_types(&speculative_builder.expected_types);
-
         result
     }
 
@@ -6790,7 +6810,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             speculative_builder.infer_all_argument_types(
                 ast_arguments.clone(),
                 &mut next_argument_types,
-                &arguments_tcx,
+                &mut arguments_tcx,
                 infer_argument_ty,
                 if requires_overload_evaluation {
                     // If there are multiple matching overloads, we will re-infer with the final set
@@ -6800,6 +6820,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 } else {
                     CallArgumentInferenceMode::commit_for(candidates, narrowing)
                 },
+                None,
             );
 
             let inferred_types_converged = next_argument_types
@@ -6862,27 +6883,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             &self.dataclass_field_specifiers,
         );
 
-        // If the set of candidate bindings contained multiple matching overloads, re-infer the argument
-        // types against the final set of matching overloads, such that only the relevant diagnostics
-        // and inferred types are preserved.
         if requires_overload_evaluation {
-            let arguments_tcx = self.collect_call_arguments_type_context(
-                &converged_argument_types,
-                &next_bindings,
-                None,
-                constraints,
-                call_expression_tcx,
-            );
-
-            self.infer_all_argument_types(
+            self.commit_matching_arguments(
                 ast_arguments.clone(),
                 argument_types,
-                &arguments_tcx,
                 infer_argument_ty,
-                CallArgumentInferenceMode::Commit,
+                &next_bindings,
+                constraints,
+                call_expression_tcx,
+                &converged_argument_types,
+                &converged_builder.expected_types,
             );
-
-            self.union_expected_types(&converged_builder.expected_types);
         } else {
             // Otherwise, we can simply use the newly inferred types.
             *argument_types = converged_argument_types;
@@ -6891,6 +6902,40 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         *bindings = next_bindings;
         result
+    }
+
+    /// Re-infer arguments with the final bindings to commit their types and diagnostics.
+    /// Keep expected types from all candidates for completions.
+    // Allocate the final contexts after recursive speculative inference returns.
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn commit_matching_arguments(
+        &mut self,
+        ast_arguments: ArgumentsIter<'_>,
+        argument_types: &mut CallArguments<'_, 'db>,
+        infer_argument_ty: &mut dyn FnMut(&mut Self, ArgExpr<'db, '_>) -> Type<'db>,
+        bindings: &Bindings<'db>,
+        constraints: &ConstraintSetBuilder<'db>,
+        call_expression_tcx: TypeContext<'db>,
+        checked_argument_types: &CallArguments<'_, 'db>,
+        expected_types: &FxHashMap<ExpressionNodeKey, Type<'db>>,
+    ) {
+        let mut arguments_tcx = self.collect_call_arguments_type_context(
+            checked_argument_types,
+            bindings,
+            None,
+            constraints,
+            call_expression_tcx,
+        );
+        self.infer_all_argument_types(
+            ast_arguments,
+            argument_types,
+            &mut arguments_tcx,
+            infer_argument_ty,
+            CallArgumentInferenceMode::Commit,
+            None,
+        );
+        self.union_expected_types(expected_types);
     }
 
     /// Collects the type contexts used to infer the arguments of a call expression.
@@ -6959,14 +7004,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .collect()
     }
 
-    /// Infers every call argument using the provided set of type context.
+    /// Infer each argument under the given contexts. When tracking direct candidates,
+    /// leave only the outstanding contexts in the buffer for expansion and recovery.
     fn infer_all_argument_types(
         &mut self,
         ast_arguments: ArgumentsIter<'_>,
         argument_types: &mut CallArguments<'_, 'db>,
-        arguments_tcx: &[Option<MatchingArgumentTypeContext<'db>>],
+        arguments_tcx: &mut [Option<MatchingArgumentTypeContext<'db>>],
         infer_argument_ty: &mut dyn FnMut(&mut Self, ArgExpr<'db, '_>) -> Type<'db>,
         mode: CallArgumentInferenceMode,
+        mut direct: Option<&mut DirectCandidates<'_, 'db>>,
     ) {
         let insert_argument_ty =
             |argument_index,
@@ -6994,7 +7041,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
             let ast_argument = ast_argument.value();
 
-            let Some(argument_tcx) = &arguments_tcx[argument_index] else {
+            let Some(argument_tcx) = &mut arguments_tcx[argument_index] else {
                 continue;
             };
 
@@ -7055,7 +7102,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     // as inner expressions are repeatedly inferred with the same type context.
                     let teardown_expression_cache = self.setup_expression_cache();
 
-                    for argument_tcx in argument_tcx {
+                    let deferred = direct
+                        .as_ref()
+                        .map(|direct| direct.defer_contexts(argument_index, argument_tcx))
+                        .unwrap_or_default();
+
+                    for argument_tcx in argument_tcx.iter() {
                         let inference_cache_key =
                             argument_tcx.map(ArgumentTypeContext::inference_cache_key);
                         if let Some(inferred_ty) =
@@ -7091,6 +7143,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
                         inferred_by_cache_key.insert(inference_cache_key, inferred_ty);
                         self.union_expected_types(&speculative_builder.expected_types);
+                    }
+
+                    if let Some(direct) = &mut direct {
+                        *argument_tcx = deferred;
+                        let arg = argument_types.get(argument_index).unwrap();
+                        direct.observe_argument(self.db(), argument_index, arg);
                     }
 
                     if teardown_expression_cache {

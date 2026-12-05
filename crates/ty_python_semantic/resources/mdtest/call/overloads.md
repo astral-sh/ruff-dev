@@ -353,6 +353,28 @@ def _(a: A, bc: B | C, cd: C | D):
     reveal_type(f(*(a, cd)))  # revealed: Unknown
 ```
 
+### Expanding a context-dependent argument after a literal mismatch
+
+Both calls reach argument expansion. The annotated variable has the same union type under all three
+signatures. For the conditional expression, the `"repeat"` signature gives `[1]` the type
+`list[object]`, and the `"add"` signatures infer `list[int]`. This disagreement prevents expansion.
+
+```py
+from typing import Literal, overload
+
+@overload
+def transform(operation: Literal["repeat"], value: list[object], amount: int) -> list[object]: ...
+@overload
+def transform(operation: Literal["add"], value: list[int], amount: int) -> list[int]: ...
+@overload
+def transform(operation: Literal["add"], value: int, amount: int) -> int: ...
+def transform(operation, value, amount): ...
+def example(many: bool, value: list[int] | int):
+    reveal_type(transform("add", value, 2))  # revealed: list[int] | int
+    # error: [no-matching-overload]
+    reveal_type(transform("add", [1] if many else 1, 2))  # revealed: Unknown
+```
+
 ### Expanding a keyword argument after unpacking into a variadic parameter
 
 Valid unpacked positional arguments must not prevent expansion of an unrelated union-typed keyword
