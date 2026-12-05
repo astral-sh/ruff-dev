@@ -29,8 +29,8 @@ def _(value: Base):
     reveal_type(value)  # revealed: Base
 ```
 
-Successive guarded calls should preserve every alternative except the one whose call never
-returns, including when a later read reuses an earlier narrowing checkpoint.
+Successive guarded calls should preserve every alternative except the one whose call never returns,
+including when a later read reuses an earlier narrowing checkpoint.
 
 ```py
 from typing import NoReturn
