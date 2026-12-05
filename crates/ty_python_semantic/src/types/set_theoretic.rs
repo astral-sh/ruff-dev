@@ -95,8 +95,23 @@ fn is_mixed_prefix(elements: &[Type<'_>]) -> bool {
         && elements.iter().any(Type::is_dynamic)
 }
 
+/// A separate key keeps the extension memo slot off ordinary union inputs.
+#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+struct UnionExtension<'db> {
+    #[returns(copy)]
+    program: Program<'db>,
+    #[returns(copy)]
+    seed: Type<'db>,
+    #[returns(deref)]
+    block: Box<[Type<'db>]>,
+}
+
 /// Read the initial normalization and each extension as siblings. A query that reads a
 /// preceding extension itself adds another stack frame when Salsa validates dependencies.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Salsa supplies None while the extension query is resolving a cycle"
+)]
 fn normalize_in_blocks<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
@@ -104,12 +119,11 @@ fn normalize_in_blocks<'db>(
     base: usize,
 ) -> Option<Type<'db>> {
     #[salsa::tracked(returns(copy), cycle_result=|_, _, _| None, heap_size=ruff_memory_usage::heap_size)]
-    fn extend_mapping<'db>(db: &'db dyn Db, input: OrderedUnionInput<'db>) -> Option<Type<'db>> {
-        let env = ProgramEnvironment::from_program(input.program(db));
-        let (&seed, tail) = input.elements(db).split_first()?;
+    fn extend_mapping<'db>(db: &'db dyn Db, extension: UnionExtension<'db>) -> Option<Type<'db>> {
+        let env = ProgramEnvironment::from_program(extension.program(db));
         let mut builder = UnionBuilder::new(db, &env).unpack_aliases(false);
-        builder.restore_prefix(seed);
-        for &item in tail {
+        builder.restore_prefix(extension.seed(db));
+        for &item in extension.block(db) {
             builder.add_in_place(item);
         }
         Some(builder.build())
@@ -123,11 +137,7 @@ fn normalize_in_blocks<'db>(
         // Group adjacent insertions so even a long chain needs only logarithmically
         // many reads. For example, thirteen appended members use batches of 8, 4, 1.
         let (block, tail) = rest.split_at(1 << rest.len().ilog2());
-        let input = std::iter::once(result)
-            .chain(block.iter().copied())
-            .collect::<Box<[_]>>();
-        let stage = OrderedUnionInput::new(db, program, input, false, RecursivelyDefined::No);
-        result = extend_mapping(db, stage)?;
+        result = extend_mapping(db, UnionExtension::new(db, program, result, block))?;
         rest = tail;
     }
     Some(result)
