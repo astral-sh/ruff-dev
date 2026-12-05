@@ -117,8 +117,8 @@ class NestedClassExplicitSelf:
 
 ## Inherited methods returning `Self` on a union of subclasses
 
-When the receiver is the only parameter annotated with `Self`, each subclass supplies its
-own return type. A second `Self` parameter can also contribute to the inferred type.
+When the receiver is the only parameter annotated with `Self`, each subclass supplies its own return
+type. A second `Self` parameter can also contribute to the inferred type.
 
 ```py
 from typing import Self
