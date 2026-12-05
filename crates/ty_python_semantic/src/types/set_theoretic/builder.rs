@@ -1888,21 +1888,13 @@ impl<'db> IntersectionBuilder<'db> {
             return None;
         }
 
-        // As in `simplify_intersection_pair`, an exclusion compares literal values
-        // independently of promotion and recursion flags.
-        let excluded = exclusions
-            .iter_negative(db)
-            .map(|ty| {
-                let literal = ty.as_literal_value()?;
-                literal.is_concrete_builtin().then_some(literal.kind())
-            })
-            .collect::<Option<FxHashSet<_>>>()?;
+        let excluded = exclusions.negative(db).builtin_literal_membership()?;
 
         // Structural substitutions can leave duplicate members. Like `extend_distributed`,
         // deduplicate before narrowing so a duplicate cannot trigger literal widening.
         let members: FxOrderSet<_> = members.iter().copied().collect();
         let remaining = members.into_iter().map(|ty| match ty {
-            Type::LiteralValue(literal) if excluded.contains(&literal.kind()) => Type::Never,
+            Type::LiteralValue(literal) if excluded(literal) => Type::Never,
             Type::LiteralValue(_) => ty,
             _ => Self::new(db, env)
                 .add_positive(ty)
@@ -2736,7 +2728,7 @@ impl<'db> InnerIntersectionBuilder<'db> {
             let Type::LiteralValue(literal) = ty else {
                 return false;
             };
-            literal.has_same_flags(*first)
+            literal.flags() == first.flags()
                 && match enum_class {
                     Some(class) => literal
                         .as_enum()
@@ -4082,6 +4074,11 @@ mod tests {
             IntersectionBuilder::new(&db, &env)
                 .add_negative(zero)
                 .add_negative(false_literal)
+                .build(),
+            // The two exclusions themselves can also have different flags.
+            IntersectionBuilder::new(&db, &env)
+                .add_negative(Type::int_literal(1))
+                .add_negative(other_zero)
                 .build(),
             Type::int_literal(2).negate(&db, &env),
         ] {

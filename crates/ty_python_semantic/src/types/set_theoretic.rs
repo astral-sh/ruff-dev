@@ -977,6 +977,30 @@ impl<'db> NegativeIntersectionElements<'db> {
         }
     }
 
+    /// If all exclusions are built-in literals, test membership by value.
+    ///
+    /// A single guard can apply the same exclusions to many bindings. Reuse the
+    /// existing set by looking up each value with the combinations of promotion
+    /// and recursion flags present in the set. Usually there is only one.
+    fn builtin_literal_membership(&self) -> Option<impl Fn(LiteralValueType<'db>) -> bool> {
+        let mut combinations = SmallVec::<[_; 4]>::new();
+        for ty in self {
+            let literal = ty.as_literal_value()?;
+            if !literal.is_concrete_builtin() {
+                return None;
+            }
+            let flags = literal.flags();
+            if !combinations.contains(&flags) {
+                combinations.push(flags);
+            }
+        }
+        Some(move |literal: LiteralValueType<'db>| {
+            combinations
+                .iter()
+                .any(|&flags| self.contains(&Type::LiteralValue(literal.with_flags(flags))))
+        })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Empty => true,
