@@ -167,7 +167,7 @@ impl get_size2::GetSize for UnionType<'_> {}
 
 #[salsa::tracked]
 impl<'db> UnionType<'db> {
-    pub fn new(
+    pub(super) fn new(
         db: &'db dyn Db,
         elements: Box<[Type<'db>]>,
         recursively_defined: RecursivelyDefined,
