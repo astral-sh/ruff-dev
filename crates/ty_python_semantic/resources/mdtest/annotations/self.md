@@ -117,8 +117,8 @@ class NestedClassExplicitSelf:
 
 ## Inherited methods returning `Self` on a union of subclasses
 
-When the receiver is the only parameter annotated with `Self`, each subclass supplies its own return
-type. A second `Self` parameter can also contribute to the inferred type.
+A call to an inherited method can preserve the union of its possible receivers. A second `Self`
+parameter can also contribute to the inferred type.
 
 ```py
 from typing import Self
@@ -147,6 +147,29 @@ def parse(cls: type[Left] | type[Right], value: object):
 def choose(left: Left, right: Right):
     result: Base = left.choose(right)
     reveal_type(result)  # revealed: Left | Right
+```
+
+When the expected type and the receiver are mutually assignable, inference can prefer the expected
+type for `Self`. Here the expected element type is `Any`.
+
+```py
+from typing import Any, Sequence
+
+def collect(x: Left | Right):
+    values: Sequence[Any] = [x.clone()]
+    reveal_type(values)  # revealed: list[Any]
+```
+
+Inheriting from `Any` makes the base class and its subclasses mutually assignable as well.
+
+```py
+class Gradual(Base, Any): ...
+class First(Gradual): ...
+class Second(Gradual): ...
+
+def clone_gradual(x: First | Second):
+    result: Gradual | None = x.clone()
+    reveal_type(result)  # revealed: Gradual
 ```
 
 ## Type of (unannotated) `self` parameters
@@ -588,6 +611,31 @@ class Mixin:
     def method(self) -> None:
         assert isinstance(self, Base)
         self.warn()
+```
+
+### Wrapping an instance method in `classmethod`
+
+`Left` and `Right` are instances of `Mixin` through their metaclass. Wrapping `Mixin.identity` in
+`classmethod` passes the class object as `self`, so the result is the class object.
+
+```py
+from typing import Self
+
+class Mixin:
+    def identity(self) -> Self:
+        return self
+
+class Meta(Mixin, type): ...
+
+class Base(metaclass=Meta):
+    get_class = classmethod(Mixin.identity)
+
+class Left(Base): ...
+class Right(Base): ...
+
+def get_class(x: Left | Right):
+    reveal_type(x.get_class())  # revealed: type[Left | Right]
+    instance: Left | Right = x.get_class()  # error: [invalid-assignment]
 ```
 
 ## Attributes

@@ -6310,7 +6310,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // fails we simply fall back to inferring against the entire union (i.e., the rank-n
         // expansion). This can lead to less correlated results for generic calls that themselves
         // return a union.
-        let narrow_targets = call_expression_tcx
+        let mut narrow_targets = call_expression_tcx
             .narrow_targets(db, env)
             // We only need to attempt narrowing on generic calls, otherwise the type
             // context has no effect.
@@ -6324,6 +6324,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .contains(&bindings.callable_type())
             })
             .unwrap_or_default();
+
+        // Inferred contexts can accept a full-union result from multiple single-target attempts.
+        if !call_expression_tcx.is_inferred()
+            && bindings.specialize_matching_self_returns(db, env, &narrow_targets)
+        {
+            narrow_targets = Cow::Borrowed(&[]);
+        }
 
         let is_concrete_literal = |ty: &Type<'db>| {
             ty.as_literal_value()

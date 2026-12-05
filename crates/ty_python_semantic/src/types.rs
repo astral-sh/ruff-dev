@@ -7531,7 +7531,7 @@ impl<'db> Type<'db> {
                         } else {
                             binding.push_overload(
                                 overload
-                                    .specialize_implicit_self(db, env, bound_method)
+                                    .with_unused_self_upper_bound(db, env)
                                     .unwrap_or_else(|| overload.clone()),
                             );
                         }

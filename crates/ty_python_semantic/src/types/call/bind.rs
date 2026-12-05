@@ -1193,6 +1193,69 @@ impl<'db> Bindings<'db> {
         });
     }
 
+    /// Specialize a union of methods returning `Self` when the expected union
+    /// contains each concrete receiver. The receiver supplies the exact lower
+    /// bound and the expected union admits it. Individual targets would need
+    /// to accept every receiver for narrowing to succeed.
+    pub(crate) fn specialize_matching_self_returns(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        targets: &[Type<'db>],
+    ) -> bool {
+        if self.elements.len() < 2 || self.elements.len() > targets.len() {
+            return false;
+        }
+
+        let mut remaining = targets.iter().copied().collect::<FxHashSet<_>>();
+        let mut specialized = Vec::with_capacity(self.elements.len());
+        for element in &mut self.elements {
+            let [CallableItem::Regular(binding)] = element.items.as_mut_slice() else {
+                return false;
+            };
+            let (Some(receiver), [overload]) =
+                (binding.bound_type, binding.overloads.as_mut_slice())
+            else {
+                return false;
+            };
+            if !overload.errors.is_empty() {
+                return false;
+            }
+            let Some(signature) = overload.signature.specialize_self_return(db, env, receiver)
+            else {
+                return false;
+            };
+            if !remaining.remove(&signature.return_ty) {
+                return false;
+            }
+            specialized.push((overload, signature));
+        }
+
+        for target in targets {
+            let Some(instance) = target.as_nominal_instance() else {
+                return false;
+            };
+            let class = instance.class(db, env);
+            if class.is_generic() || class.iter_mro(db).any(|entry| entry.into_class().is_none()) {
+                return false;
+            }
+        }
+        for target in remaining {
+            if specialized
+                .iter()
+                .all(|(_, signature)| signature.return_ty.is_assignable_to(db, env, target))
+            {
+                return false;
+            }
+        }
+
+        for (overload, signature) in specialized {
+            overload.return_ty = signature.return_ty;
+            overload.signature = signature;
+        }
+        true
+    }
+
     /// Whether the solver retried without the declared type for any selected overload.
     pub(crate) fn ignored_declared_constraints(&self) -> bool {
         let mut ignored_declared_constraints = false;
