@@ -421,14 +421,16 @@ impl<'db> NominalInstanceType<'db> {
         let NominalInstanceInner::NonTuple(class) = self.0 else {
             return None;
         };
-        let class = class.class(db);
-        let literal = class.static_class_literal(db)?;
+        let ClassType::Generic(alias) = class.class(db) else {
+            return None;
+        };
+        let literal = alias.origin(db);
         if !literal.is_known(db, KnownClass::CoroutineType)
             || !literal.file(db).path(db).is_vendored_path()
         {
             return None;
         }
-        let [yield_type, send_type, return_type] = class.specialization(db)?.types(db) else {
+        let [yield_type, send_type, return_type] = alias.specialization(db).types(db) else {
             return None;
         };
         (*yield_type == Type::any() && *send_type == Type::any()).then_some(*return_type)

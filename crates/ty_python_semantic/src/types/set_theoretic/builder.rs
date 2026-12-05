@@ -1526,6 +1526,7 @@ impl<'db> UnionBuilder<'db> {
         let should_simplify_full = !ty.is_alias_like() && !self.cycle_recovery;
 
         let mut incoming_tuple = None;
+        let mut incoming_coroutine_result = None;
         let mut ty_negated: Option<Type> = None;
         let mut reductions = UnionReductions::default();
 
@@ -1671,21 +1672,22 @@ impl<'db> UnionBuilder<'db> {
             if should_simplify_full && !element_type.is_alias_like() {
                 if let (Type::NominalInstance(left), Type::NominalInstance(right)) =
                     (ty, element_type)
-                    && left.has_unrelated_class(db, right)
                 {
-                    continue;
-                }
+                    // Async calls wrap every result in the same class. Its return
+                    // type is covariant, so unrelated result classes also rule
+                    // out redundancy between the coroutines.
+                    if let Some(Type::NominalInstance(left_result)) = *incoming_coroutine_result
+                        .get_or_insert_with(|| left.coroutine_return_type(db))
+                        && let Some(Type::NominalInstance(right_result)) =
+                            right.coroutine_return_type(db)
+                        && left_result.has_unrelated_class(db, right_result)
+                    {
+                        continue;
+                    }
 
-                // Async calls wrap every result in the same class. Its return
-                // type is covariant, so unrelated result classes also rule
-                // out redundancy between the coroutines.
-                if let (Type::NominalInstance(left), Type::NominalInstance(right)) =
-                    (ty, element_type)
-                    && let Some(Type::NominalInstance(left)) = left.coroutine_return_type(db)
-                    && let Some(Type::NominalInstance(right)) = right.coroutine_return_type(db)
-                    && left.has_unrelated_class(db, right)
-                {
-                    continue;
+                    if left.has_unrelated_class(db, right) {
+                        continue;
+                    }
                 }
 
                 // Narrowing a union of classes can add the same exclusions to every
