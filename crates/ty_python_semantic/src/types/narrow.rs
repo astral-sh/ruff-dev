@@ -1247,7 +1247,9 @@ impl<'db> NarrowingPath<'db> {
             .rev()
             .map(NarrowingConstraint::intersection_alternatives);
         let product = AttributeProduct::from_groups(db, base, groups)?;
-        product.is_independent(db, env).then_some(product)
+        product
+            .is_independent(db, env.program(db))
+            .then_some(product)
     }
 }
 

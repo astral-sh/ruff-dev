@@ -1,10 +1,11 @@
 use itertools::Itertools;
 use rustc_hash::FxHashSet;
+use ty_python_core::place_table;
+use ty_python_core::symbol::Symbol;
 
 use super::{IntersectionType, NegativeIntersectionElements};
-use crate::types::protocol_class::object_member_names;
 use crate::types::{ClassType, Type};
-use crate::{Db, FxOrderSet, ProgramEnvironment};
+use crate::{Db, FxOrderSet, Program, ProgramEnvironment};
 
 /// An ordered union of intersections formed by independent choices of excluded attributes.
 ///
@@ -164,26 +165,33 @@ impl<'db> AttributeProduct<'db> {
                     .flat_map(|axis| axis.choices[1..].iter().copied()),
             )
     }
-
-    /// The representation depends only on the terms. Skipping normalization additionally
-    /// requires that subclasses of `object` can independently supply or omit each attribute.
-    pub(crate) fn is_independent(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
-        if ClassType::object(db, env).is_final(db) {
-            return false;
-        }
-        // A conditional declaration can look absent while its type is being inferred.
-        let declared = object_member_names(db, env.program(db));
-        self.attributes(db).all(|term| {
-            term.tested_attribute_name(db).is_some_and(|name| {
-                !declared.contains(name)
-                    && Type::object().member(db, env, name).place.is_undefined()
-            })
-        })
-    }
 }
 
 #[salsa::tracked]
 impl<'db> AttributeProduct<'db> {
+    /// The representation depends only on the terms. Skipping normalization additionally
+    /// requires that subclasses of `object` can independently supply or omit each attribute.
+    #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
+    pub(crate) fn is_independent(self, db: &'db dyn Db, program: Program<'db>) -> bool {
+        let env = ProgramEnvironment::from_program(program);
+        let Some(object) = ClassType::object(db, &env).static_class_literal(db) else {
+            return false;
+        };
+        if object.is_final(db) {
+            return false;
+        }
+        // A conditional declaration can look absent while its type is being inferred.
+        let declarations = place_table(db, object.body_scope(db));
+        self.attributes(db).all(|term| {
+            term.tested_attribute_name(db).is_some_and(|name| {
+                !declarations
+                    .symbol_by_name(name)
+                    .is_some_and(Symbol::is_local)
+                    && Type::object().member(db, &env, name).place.is_undefined()
+            })
+        })
+    }
+
     #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
     pub(super) fn elements(self, db: &'db dyn Db) -> Box<[Type<'db>]> {
         let first = self.first(db);

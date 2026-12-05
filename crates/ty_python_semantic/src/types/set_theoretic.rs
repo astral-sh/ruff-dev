@@ -166,7 +166,7 @@ impl<'db> UnionType<'db> {
         env: &ProgramEnvironment<'db>,
     ) -> bool {
         self.attribute_product(db)
-            .is_some_and(|product| product.is_independent(db, env))
+            .is_some_and(|product| product.is_independent(db, env.program(db)))
     }
 
     /// Create a union from a list of elements
