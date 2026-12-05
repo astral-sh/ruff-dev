@@ -1345,6 +1345,13 @@ impl LengthComparison {
     }
 }
 
+/// Estimate how much work a cache hit saves when expanding a shared alias.
+#[derive(Default)]
+struct AliasExpansion {
+    work: usize,
+    largest_copy: usize,
+}
+
 struct NarrowingConstraintsBuilder<'db, 'ast> {
     db: &'db dyn Db,
     env: ProgramEnvironment<'db>,
@@ -1354,7 +1361,7 @@ struct NarrowingConstraintsBuilder<'db, 'ast> {
     is_provisional: bool,
     seen_aliases: FxHashSet<(Expression<'db>, bool)>,
     alias_constraints: FxHashMap<(Expression<'db>, bool), Option<NarrowingConstraints<'db>>>,
-    revisiting_alias: bool,
+    revisit: Option<AliasExpansion>,
 }
 
 impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
@@ -1374,7 +1381,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             is_provisional: false,
             seen_aliases: FxHashSet::default(),
             alias_constraints: FxHashMap::default(),
-            revisiting_alias: false,
+            revisit: None,
         }
     }
 
@@ -1420,14 +1427,23 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
     ) -> Option<NarrowingConstraints<'db>> {
         let key = (expression, is_positive);
         if let Some(constraints) = self.alias_constraints.get(&key) {
+            if let Some(expansion) = &mut self.revisit
+                && let Some(constraints) = constraints
+            {
+                // A cache hit still copies one map. Count the cost of copying all
+                // but the largest, so merging several wide maps justifies caching.
+                let entries = constraints.len();
+                expansion.work += entries.min(expansion.largest_copy);
+                expansion.largest_copy = entries.max(expansion.largest_copy);
+            }
             return constraints.clone();
         }
 
         // Recomputing a shared alias also revisits its single-use dependencies. Only
         // cache the alias itself. Any sharing within it was discovered on the first visit.
-        let cache_result = !self.revisiting_alias && !self.seen_aliases.insert(key);
-        if cache_result {
-            self.revisiting_alias = true;
+        let shared = self.revisit.is_none() && !self.seen_aliases.insert(key);
+        if shared {
+            self.revisit = Some(AliasExpansion::default());
         }
 
         let mut constraints = self.evaluate_expression_predicate(expression, is_positive);
@@ -1440,8 +1456,16 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                 constraint.share_for_alias(self.db);
             }
         }
-        if cache_result {
-            self.revisiting_alias = false;
+        // Many aliases like `ready and flag(i)` can each inherit a large map from
+        // `ready`. Once `ready` is cached, expanding each wrapper takes only a few
+        // visits. Keep a map only if a hit saves at least one visit or copy per entry.
+        // As the cache grows, later expansions can only visit the same nodes or fewer.
+        if shared
+            && let Some(expansion) = self.revisit.take()
+            && constraints
+                .as_ref()
+                .is_none_or(|map| map.len() <= expansion.work)
+        {
             self.alias_constraints.insert(key, constraints.clone());
         }
         constraints
@@ -1453,6 +1477,9 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
         expression: Expression<'db>,
         is_positive: bool,
     ) -> Option<NarrowingConstraints<'db>> {
+        if let Some(expansion) = &mut self.revisit {
+            expansion.work += 1;
+        }
         let db = self.db;
         match expression_node {
             ast::Expr::Name(name) => {
