@@ -1535,7 +1535,12 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                                 predicate.node,
                                 PredicateNode::ContextManagerSuppresses { .. }
                                     | PredicateNode::FinallyNormalPathImpossible { .. }
-                            ))
+                            )
+                            // A guarded call joins the taken path with the path that
+                            // bypasses the call. Cache the combined projection so the
+                            // next read need not expand each arm to cancel the guard.
+                            || (matches!(predicate.node, PredicateNode::IsNonTerminalCall(_))
+                                && !node.if_uncertain.is_terminal()))
                     {
                         let checkpoint = evaluate_projected_narrowing_checkpoint(
                             db,

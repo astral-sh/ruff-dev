@@ -29,6 +29,29 @@ def _(value: Base):
     reveal_type(value)  # revealed: Base
 ```
 
+Successive guarded calls should preserve every alternative except the one whose call never
+returns, including when a later read reuses an earlier narrowing checkpoint.
+
+```py
+from typing import NoReturn
+
+def fail() -> NoReturn:
+    raise ValueError
+
+def _(name: str | None):
+    if name == "a":
+        consume(name)
+    if name == "b":
+        consume(name)
+    if name == "c":
+        consume(name)
+    if name is None:
+        fail()
+    if name == "d":
+        consume(name)
+    reveal_type(name)  # revealed: str
+```
+
 ## Narrowing can have a persistent effect if the variable is mutated in one branch
 
 ```py
