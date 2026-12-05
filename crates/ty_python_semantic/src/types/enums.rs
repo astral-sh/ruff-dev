@@ -802,6 +802,16 @@ impl EnumExclusions {
             .is_some_and(|&(start, _)| start <= index)
     }
 
+    fn bitmap(&self, member_count: usize) -> Box<[u8]> {
+        let mut bytes = vec![0; member_count.div_ceil(8)];
+        for &(start, end) in &self.ranges {
+            for index in start..end {
+                bytes[index / 8] |= 1 << (index % 8);
+            }
+        }
+        bytes.into_boxed_slice()
+    }
+
     fn insert(&mut self, index: usize) {
         let next = self.ranges.partition_point(|&(_, end)| end <= index);
         if self
@@ -888,6 +898,35 @@ impl<'db> EnumComplementType<'db> {
             .member_names(db)
             .get_index_of(name)
             .is_some_and(|index| self.exclusions(db).contains(index))
+    }
+
+    /// Test distinct canonical names from an explicit subset of this enum.
+    pub(super) fn admits_any(
+        self,
+        db: &'db dyn Db,
+        names: impl ExactSizeIterator<Item = &'db Name>,
+    ) -> bool {
+        let exclusions = self.exclusions(db);
+        if names.len() > exclusions.len {
+            return true;
+        }
+        let members = self.enum_class_literal(db).member_names(db);
+        let mut indices = names.map(|name| members.get_index_of(name));
+        // Index fragmented exclusions on demand, keeping the bitmap within the
+        // storage budget of the ranges. One range already has constant-time membership.
+        if exclusions.ranges.len() > 1
+            && members.len().div_ceil(8) <= size_of_val(exclusions.ranges.as_slice())
+        {
+            let bitmap = self.exclusion_bitmap(db);
+            return indices.any(|index| index.is_none_or(|i| bitmap[i / 8] & (1 << (i % 8)) == 0));
+        }
+        indices.any(|index| index.is_none_or(|i| !exclusions.contains(i)))
+    }
+
+    #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+    fn exclusion_bitmap(self, db: &'db dyn Db) -> Box<[u8]> {
+        self.exclusions(db)
+            .bitmap(self.enum_class_literal(db).member_count(db))
     }
 
     /// Apply a single-member guard without reconstructing the previous exclusions as
@@ -2426,6 +2465,15 @@ mod tests {
         }
         assert_eq!(forward, gapped);
         assert!(!gapped.contains(1024));
+    }
+
+    #[test]
+    fn enum_exclusion_bitmap_spans_bytes() {
+        let mut exclusions = EnumExclusions::default();
+        for index in [0, 6, 7, 8, 9, 16] {
+            exclusions.insert(index);
+        }
+        assert_eq!(exclusions.bitmap(17).as_ref(), &[0b1100_0001, 0b11, 1]);
     }
 
     #[test]

@@ -1366,19 +1366,18 @@ impl<'db> IntersectionType<'db> {
             heap_size=ruff_memory_usage::heap_size
         )]
         fn intersection_from_two_elements<'db>(db: &'db dyn Db, types: TypePair<'db>) -> Type<'db> {
+            let (a, b) = (types.first(db), types.second(db));
+            // Repeated reads after a guard can reuse the updated exclusion ranges.
+            if let (Type::EnumComplement(complement), other)
+            | (other, Type::EnumComplement(complement)) = (a, b)
+                && let Some(result) = complement.try_intersect(db, other)
+            {
+                return result;
+            }
             let env = ProgramEnvironment::from_program(types.program(db));
             IntersectionBuilder::new(db, &env)
-                .positive_elements([types.first(db), types.second(db)])
+                .positive_elements([a, b])
                 .build()
-        }
-
-        // These updates use only the interned member positions. They do not need
-        // cycle recovery or a separate memoized pair for each successive guard.
-        if let (Type::EnumComplement(complement), other) | (other, Type::EnumComplement(complement)) =
-            (a, b)
-            && let Some(result) = complement.try_intersect(db, other)
-        {
-            return result;
         }
 
         intersection_from_two_elements(db, TypePair::new(db, env.program(db), a, b))

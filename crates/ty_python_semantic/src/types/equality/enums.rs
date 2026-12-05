@@ -628,7 +628,7 @@ impl<'db> EnumValueSet<'db> {
             }
             (EnumValueSetMembers::Included(names), EnumValueSetMembers::AllExcept(complement))
             | (EnumValueSetMembers::AllExcept(complement), EnumValueSetMembers::Included(names)) => {
-                names.keys().any(|name| !complement.excludes_name(db, name))
+                complement.admits_any(db, names.keys().copied())
             }
             (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => !left
                 .exclusions(db)

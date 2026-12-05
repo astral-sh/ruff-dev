@@ -133,3 +133,46 @@ def compare(code: Code):
     reveal_type(code == Code.FIRST)  # revealed: Unknown
     reveal_type(Code.FIRST != code)  # revealed: Unknown
 ```
+
+## Comparing remaining enum members when typeshed omits `bool`
+
+```toml
+[environment]
+typeshed = "/typeshed"
+```
+
+`/typeshed/stdlib/builtins.pyi`:
+
+```pyi
+class object: ...
+class int: ...
+```
+
+`/typeshed/stdlib/enum.pyi`:
+
+```pyi
+class Enum: ...
+```
+
+`/typeshed/stdlib/typing.pyi`:
+
+```pyi
+class _SpecialForm: ...
+
+Literal: _SpecialForm
+```
+
+```py
+from enum import Enum
+from typing import Literal
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+    GREEN = 3
+
+def is_red(color: Color) -> Literal[False]:
+    if color is Color.BLUE:
+        return False
+    return color == Color.RED  # error: [invalid-explicit-return]
+```
