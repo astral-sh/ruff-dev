@@ -209,11 +209,25 @@ fn assert_diagnostics(db: &dyn Db, diagnostics: &[Diagnostic], expected: &[KeyDi
 }
 
 fn benchmark_micro_case(criterion: &mut Criterion, name: &str, code: &str) {
+    benchmark_with_setup(criterion, name, || setup_micro_case(code));
+}
+
+/// Use the CLI's open-file state. Open files retain overloads for completions.
+fn benchmark_cli_micro_case(criterion: &mut Criterion, name: &str, code: &str) {
+    benchmark_with_setup(criterion, name, || {
+        let mut case = setup_micro_case(code);
+        case.db.set_check_mode(CheckMode::AllFiles);
+        case.db.freeze_open_files();
+        case
+    });
+}
+
+fn benchmark_with_setup(criterion: &mut Criterion, name: &str, setup: impl Fn() -> Case) {
     setup_rayon();
 
     criterion.bench_function(name, |b| {
         b.iter_batched_ref(
-            || setup_micro_case(code),
+            &setup,
             |case| {
                 let Case { db } = case;
                 let result = db.check();
@@ -1197,6 +1211,46 @@ fn benchmark_typed_dict_get_many_groups(criterion: &mut Criterion) {
         writeln!(code, "    data.get(\"a{i}\", None)").ok();
     }
     benchmark_micro_case(criterion, "ty_micro[typed_dict_get_many_groups]", &code);
+}
+
+/// A distinct group of optional fields on each variant supplies a different type context for the
+/// default unless we filter out overloads for unrelated keys.
+fn benchmark_typed_dict_nested_get(criterion: &mut Criterion) {
+    const VARIANTS: usize = 32;
+
+    let mut code = "from typing import Literal, TypedDict, Union\n".to_string();
+    for i in 0..VARIANTS {
+        writeln!(code, "class Node{i}(TypedDict, total=False):").ok();
+        writeln!(
+            code,
+            "    tag: Literal[{i}]\n    kind: Literal[{i}]\n    metadata: dict[str, object]"
+        )
+        .ok();
+    }
+    let variants = (0..VARIANTS)
+        .map(|i| format!("Node{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(code, "Schema = Union[{variants}]").ok();
+    code.push_str("def metadata(child: Schema, parent: Schema):\n");
+    code.push_str("    return child.get('metadata', parent.get('metadata', {}))\n");
+    benchmark_cli_micro_case(criterion, "ty_micro[typed_dict_nested_get]", &code);
+}
+
+/// Each `pop` needs the overloads for a different field of the same signature.
+fn benchmark_typed_dict_pop_options(criterion: &mut Criterion) {
+    const FIELDS: usize = 200;
+
+    let mut code =
+        "from typing import TypedDict\nclass Options(TypedDict, total=False):\n".to_string();
+    for i in 0..FIELDS {
+        writeln!(code, "    key{i}: int").ok();
+    }
+    code.push_str("def load(options: Options):\n");
+    for i in 0..FIELDS {
+        writeln!(code, "    options.pop('key{i}', 0)").ok();
+    }
+    benchmark_cli_micro_case(criterion, "ty_micro[typed_dict_pop_options]", &code);
 }
 
 /// Regression benchmarks for ty#4269: recursive protocol inference and assignment diagnostics.
@@ -3643,6 +3697,8 @@ criterion_group!(
     benchmark_many_protocol_members_mismatch,
     benchmark_typed_dict_copy_with_overrides,
     benchmark_typed_dict_get_many_groups,
+    benchmark_typed_dict_nested_get,
+    benchmark_typed_dict_pop_options,
     benchmark_inherited_recursive_protocol,
     benchmark_nested_generic_constructor_arguments,
     benchmark_generic_list_arguments,

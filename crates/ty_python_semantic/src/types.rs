@@ -7508,14 +7508,16 @@ impl<'db> Type<'db> {
                     binding.into()
                 } else {
                     let selection = call.and_then(|call| call.overloads(db, env, bound_method));
-                    let candidates = signature.iter().filter(|overload| {
-                        selection.is_none_or(|selection| selection.includes(overload))
+                    let overloads = selection
+                        .and_then(|selection| selection.candidates)
+                        .unwrap_or(&signature.overloads);
+                    let candidates = overloads.iter().filter(|overload| {
+                        selection.is_none_or(|selection| selection.includes(db, overload))
                     });
 
                     // Solve exact receiver constraints before checking the other arguments, but
                     // retain the receiver itself for call inference and receiver diagnostics.
-                    let mut binding =
-                        CallableBinding::with_capacity(self, signature.overloads.len());
+                    let mut binding = CallableBinding::with_capacity(self, overloads.len());
                     for overload in candidates {
                         if overload.has_receiver_determined_method_typevar(db, env)
                             && let Some(specialized) = overload.specialize_for_bound_receiver(

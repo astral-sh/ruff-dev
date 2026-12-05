@@ -371,42 +371,91 @@ fn synthesize_typed_dict_delitem<'db>(
     ))
 }
 
-/// Overloads to retain for a positional call to the synthesized `TypedDict.get`.
+/// Overloads to retain for a positional call to a synthesized `TypedDict` method.
 #[derive(Copy, Clone)]
-pub(in crate::types) enum TypedDictGetOverloads<'db> {
-    Key(Option<StringLiteralType<'db>>),
-    /// Even other keys can supply inference context for the default or affect
-    /// argument expansion when another member of a union is overloaded.
-    WithDefault,
+pub(in crate::types) struct TypedDictMethodOverloads<'db> {
+    key: Option<StringLiteralType<'db>>,
+    has_default: bool,
+    pub(in crate::types) candidates: Option<&'db [Signature<'db>]>,
 }
 
-impl<'db> TypedDictGetOverloads<'db> {
+impl<'db> TypedDictMethodOverloads<'db> {
     /// An attribute named `get` can hold another method, such as `row.pop`.
     pub(in crate::types) fn applies_to(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         method: BoundMethodType<'db>,
+        name: &str,
     ) -> bool {
         let receiver = method.self_instance(db);
         receiver.is_typed_dict()
             && matches!(method.func(db), Type::Callable(_))
-            && receiver.member(db, env, "get").ignore_possibly_undefined()
+            && receiver.member(db, env, name).ignore_possibly_undefined()
                 == Some(Type::BoundMethod(method))
     }
 
-    pub(in crate::types) fn includes(self, signature: &Signature<'db>) -> bool {
-        match (self, signature.parameters().as_slice()) {
-            (Self::Key(Some(key)), [_, parameter]) => {
-                // Non-literal parameters cover missing keys and the general string fallback.
-                parameter
-                    .annotated_type()
-                    .as_string_literal()
-                    .is_none_or(|expected| key == expected)
-            }
-            (Self::Key(None), [_, _]) | (Self::WithDefault, [_, _, _]) => true,
-            _ => false,
+    pub(in crate::types) fn new(
+        db: &'db dyn Db,
+        method: BoundMethodType<'db>,
+        name: &str,
+        key: Option<StringLiteralType<'db>>,
+        has_default: bool,
+    ) -> Option<Self> {
+        let candidates = if name == "get" {
+            None
+        } else {
+            let key = key?;
+            let ranges = mutation_overload_ranges(db, method).as_ref()?;
+            let range = ranges.get(&key)?;
+            Some(&method.unbound_signatures(db)?.overloads[range.clone()])
+        };
+        Some(Self {
+            key,
+            has_default,
+            candidates,
+        })
+    }
+
+    pub(in crate::types) fn includes(self, db: &'db dyn Db, signature: &Signature<'db>) -> bool {
+        let parameter = match (self.has_default, signature.parameters().as_slice()) {
+            (false, [_, key]) | (true, [_, key, _]) => key,
+            _ => return false,
+        };
+        let Some(key) = self.key else {
+            return true;
+        };
+
+        // Keep the general string and missing-key fallbacks. A union of
+        // string literals is a group of fields sharing the same overloads.
+        let may_match = |ty: Type<'db>| {
+            ty.as_string_literal()
+                .is_none_or(|expected| key == expected)
+        };
+        match parameter.annotated_type() {
+            Type::Union(group) => group.elements(db).iter().copied().any(may_match),
+            ty => may_match(ty),
         }
     }
+}
+
+/// `pop` and `setdefault` emit consecutive overloads for each field. Index
+/// their ranges once to avoid walking every field again for each call. Keep the
+/// full signature if it contains a fallback that accepts arbitrary keys.
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn mutation_overload_ranges<'db>(
+    db: &'db dyn Db,
+    method: BoundMethodType<'db>,
+) -> Option<rustc_hash::FxHashMap<StringLiteralType<'db>, std::ops::Range<usize>>> {
+    let mut ranges = rustc_hash::FxHashMap::default();
+    for (index, overload) in method.unbound_signatures(db)?.iter().enumerate() {
+        let key = overload
+            .parameters()
+            .get(1)?
+            .annotated_type()
+            .as_string_literal()?;
+        ranges.entry(key).or_insert(index..index).end = index + 1;
+    }
+    Some(ranges)
 }
 
 /// Synthesize the `get` method for a `TypedDict`.

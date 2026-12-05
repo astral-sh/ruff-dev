@@ -62,7 +62,7 @@ use crate::types::call::{Binding, Bindings, CallArguments, CallError, CallErrorK
 use crate::types::callable::CallableTypeKind;
 use crate::types::class::{
     ClassLiteral, CodeGeneratorKind, FrozenDataclassDispatch, MethodDecorator,
-    TypedDictGetOverloads,
+    TypedDictMethodOverloads,
 };
 use crate::types::constraints::{CandidateSolutions, ConstraintSetBuilder, Solutions};
 use crate::types::context::{InferContext, InferContextResult};
@@ -593,53 +593,69 @@ fn transparent_callable_decorator_result<'db>(
 }
 
 /// Method calls whose syntax can rule out overloads before argument inference.
-pub(in crate::types) enum MethodCall<'a> {
-    Get {
-        key: &'a ast::ExprStringLiteral,
-        file: File,
-    },
-    GetWithDefault,
+pub(in crate::types) struct MethodCall<'a> {
+    name: &'a str,
+    key: Option<&'a ast::ExprStringLiteral>,
+    file: File,
+    has_default: bool,
 }
 
 impl<'a> MethodCall<'a> {
-    fn from_expr(call: &'a ast::ExprCall, file: File) -> Option<Self> {
-        if call.func.as_attribute_expr()?.attr.id != "get" || !call.arguments.keywords.is_empty() {
+    fn from_expr<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        callable: Type<'db>,
+        call: &'a ast::ExprCall,
+        file: File,
+    ) -> Option<Self> {
+        let name = call.func.as_attribute_expr()?.attr.id.as_str();
+        if !matches!(name, "get" | "pop" | "setdefault") || !call.arguments.keywords.is_empty() {
             return None;
         }
 
-        match call.arguments.args.as_ref() {
-            [ast::Expr::StringLiteral(key)] => Some(Self::Get { key, file }),
-            [ast::Expr::StringLiteral(_), default] if !default.is_starred_expr() => {
-                Some(Self::GetWithDefault)
-            }
-            _ => None,
+        let (key, has_default) = match call.arguments.args.as_ref() {
+            [ast::Expr::StringLiteral(key)] if name != "setdefault" => (key, false),
+            [ast::Expr::StringLiteral(key), default] if !default.is_starred_expr() => (key, true),
+            _ => return None,
+        };
+        // A mutation may not be valid for every union arm. Keep all overloads so
+        // invalid keys and incompatible defaults get the usual diagnostics.
+        if name != "get" && callable.as_union().is_some() {
+            return None;
         }
+        // Every synthesized `get` accepts an arbitrary default. A different method
+        // in a union may require argument expansion, which can use contexts from
+        // overloads for other keys. In that case only filter by arity.
+        let select_key = !has_default || callable.as_union().is_none_or(|union| {
+            union.elements(db).iter().all(|element| {
+                matches!(element, Type::BoundMethod(method) if TypedDictMethodOverloads::applies_to(db, env, *method, name))
+            })
+        });
+        Some(Self {
+            name,
+            key: select_key.then_some(key),
+            file,
+            has_default,
+        })
     }
 
-    /// Decide independently for each bound method in a union. Unrelated methods
-    /// keep all their overloads and don't depend on the file's open state.
+    /// Unrelated methods keep all their overloads and don't depend on the file's open state.
     pub(in crate::types) fn overloads<'db>(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         method: BoundMethodType<'db>,
-    ) -> Option<TypedDictGetOverloads<'db>> {
-        if !TypedDictGetOverloads::applies_to(db, env, method) {
+    ) -> Option<TypedDictMethodOverloads<'db>> {
+        if !TypedDictMethodOverloads::applies_to(db, env, method, self.name) {
             return None;
         }
 
-        Some(match self {
-            Self::Get { key, file } => {
-                // Keep all keys for completions or when inference widens the literal.
-                let key = if collects_expected_types(db, *file) {
-                    None
-                } else {
-                    TypeInferenceBuilder::string_literal_type(db, key).as_string_literal()
-                };
-                TypedDictGetOverloads::Key(key)
-            }
-            Self::GetWithDefault => TypedDictGetOverloads::WithDefault,
-        })
+        // Keep all keys for completions or when inference widens the literal.
+        let key = self
+            .key
+            .filter(|_| !collects_expected_types(db, self.file))
+            .and_then(|key| TypeInferenceBuilder::string_literal_type(db, key).as_string_literal());
+        TypedDictMethodOverloads::new(db, method, self.name, key, self.has_default)
     }
 }
 
@@ -1092,7 +1108,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         callable_type: Type<'db>,
         call: Option<&ast::ExprCall>,
     ) -> Bindings<'db> {
-        let method_call = call.and_then(|expr| MethodCall::from_expr(expr, self.file()));
+        let method_call = call.and_then(|expr| {
+            MethodCall::from_expr(
+                self.db(),
+                self.program_environment(),
+                callable_type,
+                expr,
+                self.file(),
+            )
+        });
         callable_type
             .bindings_for_method_call(self.db(), self.program_environment(), method_call.as_ref())
             .with_call_site_scope(self.scope())
