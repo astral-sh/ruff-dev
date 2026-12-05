@@ -96,3 +96,29 @@ def check(value: int | str | None, flag: bool):
     isinstance(value, str) and (flag or reveal_type(value))  # revealed: str
     reveal_type(value)  # revealed: int | str
 ```
+
+## Repeated guards
+
+If all three clauses fail, `x` can be `None` or a string that differs from each tested literal.
+
+```py
+def check(x: str | None):
+    if (x is not None and x == "a") or (x is not None and x == "b") or (x is not None and x == "c"):
+        reveal_type(x)  # revealed: Literal["a", "b", "c"]
+    else:
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
+```
+
+## Overlapping identity checks
+
+Both `left` and `right` have type `list[Any]`. When `right` is `numbers`, the checks `x is numbers`
+and `x is right` can both succeed, so the union also includes `list[int]`.
+
+```py
+from typing import Any
+
+def check(x: object, left: list[Any], right: list[Any], numbers: list[int]):
+    if (x is left or x is numbers) and (x is right or x is None):
+        reveal_type(x)  # revealed: list[Any] | list[int]
+        x.append("bad")  # error: [invalid-argument-type]
+```
