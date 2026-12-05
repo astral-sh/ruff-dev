@@ -1,9 +1,9 @@
 use crate::Db;
 use crate::ProgramEnvironment;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::hash::Hash;
 
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use ty_python_core::definition::Definition;
 
@@ -1116,56 +1116,94 @@ pub(super) fn any_over_type_expanding_aliases<'db>(
     ty: Type<'db>,
     query: impl Fn(Type<'db>) -> bool,
 ) -> bool {
+    #[derive(Default)]
+    struct AliasVisits<'db> {
+        active: ActiveRecursionDetector<TypeIdentity<'db>>,
+        completed: RefCell<FxHashMap<Type<'db>, u64>>,
+        last_completion: Cell<u64>,
+        scope_start: Cell<u64>,
+    }
+
+    impl<'db> AliasVisits<'db> {
+        fn remember(&self, ty: Type<'db>) {
+            // Predicates can recursively start independent searches. Limit the memory
+            // each one retains, keeping recent results for the next sibling.
+            const MAX_CACHED_ALIASES: usize = 64;
+            let now = self.last_completion.get() + 1;
+            self.last_completion.set(now);
+            let mut completed = self.completed.borrow_mut();
+            completed.insert(ty, now);
+            if completed.len() > MAX_CACHED_ALIASES {
+                let cutoff = now - (MAX_CACHED_ALIASES / 2) as u64;
+                completed.retain(|_, at| *at > cutoff);
+            }
+        }
+    }
+
     struct AliasSearch<'db, 'a, F> {
         db: &'db dyn Db,
         env: &'a ProgramEnvironment<'db>,
-        query: F,
-        active: ActiveRecursionDetector<TypeIdentity<'db>>,
+        query: &'a F,
+        visits: OnceCell<Box<AliasVisits<'db>>>,
     }
 
     impl<'db, F: Fn(Type<'db>) -> bool> AliasSearch<'db, '_, F> {
-        // Reserve stack space for the collector only when starting a new scope.
-        #[inline(never)]
-        fn search_in_new_scope(&self, ty: Type<'db>) -> bool {
-            self.search(ty, &TypeCollector::default())
+        fn visits(&self) -> &AliasVisits<'db> {
+            self.visits.get_or_init(Box::default)
         }
 
-        fn search(&self, ty: Type<'db>, seen: &TypeCollector<'db>) -> bool {
+        fn begin_expansion(
+            &self,
+            ty: Type<'db>,
+            identity: TypeIdentity<'db>,
+        ) -> Option<(Type<'db>, u64)> {
+            let visits = self.visits();
+            let start = visits.scope_start.get();
+            // A negative result found since entering the innermost growing definition
+            // has already ruled out cycles with every growing definition active here.
+            if let Some(&at) = visits.completed.borrow().get(&ty)
+                && at > start
+            {
+                return None;
+            }
+            let value = match ty {
+                Type::TypeAlias(alias) => alias.value_type(self.db),
+                Type::Recursive(recursive) => recursive.unfold(self.db, self.env).into_type(),
+                _ => return None,
+            };
+            // Entering a growing definition makes its other specializations match,
+            // so start its body with a new lower bound on reusable completions.
+            if !matches!(identity, TypeIdentity::Other(_)) {
+                visits.scope_start.set(visits.last_completion.get());
+            }
+            Some((value, start))
+        }
+
+        fn expand(&self, nested: Type<'db>) -> bool {
+            let identity = nested.to_type_identity(self.db);
+            self.visits().active.visit(
+                &identity,
+                || true,
+                || {
+                    if let Some((value, start)) = self.begin_expansion(nested, identity) {
+                        let matched = self.search(value);
+                        self.visits().scope_start.set(start);
+                        if matched {
+                            return true;
+                        }
+                    }
+                    // Refresh hits too. Many different siblings can share the same child.
+                    self.visits().remember(nested);
+                    false
+                },
+            )
+        }
+
+        fn search(&self, ty: Type<'db>) -> bool {
             any_over_type(self.db, self.env, ty, false, |nested| {
-                if (self.query)(nested) {
-                    return true;
-                }
-                if !matches!(nested, Type::TypeAlias(_) | Type::Recursive(_)) {
-                    return false;
-                }
-
-                let identity = nested.to_type_identity(self.db);
-                self.active.visit(
-                    &identity,
-                    || true,
-                    || {
-                        // Active visits are caught above, and a match ends the search, so a
-                        // previously seen specialization must have completed without a match.
-                        if seen.type_was_already_seen(nested) {
-                            return false;
-                        }
-
-                        let expansion = match nested {
-                            Type::TypeAlias(alias) => alias.value_type(self.db),
-                            Type::Recursive(recursive) => {
-                                recursive.unfold(self.db, self.env).into_type()
-                            }
-                            _ => unreachable!(),
-                        };
-                        // Under a growing definition, reaching a different specialization of it
-                        // now counts as a match. Share results only within this new context.
-                        if matches!(identity, TypeIdentity::Other(_)) {
-                            self.search(expansion, seen)
-                        } else {
-                            self.search_in_new_scope(expansion)
-                        }
-                    },
-                )
+                (self.query)(nested)
+                    || (matches!(nested, Type::TypeAlias(_) | Type::Recursive(_))
+                        && self.expand(nested))
             })
         }
     }
@@ -1173,10 +1211,10 @@ pub(super) fn any_over_type_expanding_aliases<'db>(
     AliasSearch {
         db,
         env,
-        query,
-        active: ActiveRecursionDetector::default(),
+        query: &query,
+        visits: OnceCell::new(),
     }
-    .search_in_new_scope(ty)
+    .search(ty)
 }
 
 /// Recurse into a type and calls the passed-in closure on every nested type
@@ -1234,17 +1272,18 @@ mod tests {
             from typing import Any
 
             type Pair[T] = tuple[T, T]
-            type Growing[T] = T | list[Growing[list[T]]]
+            type Growing[T, U] = tuple[T, U | list[Growing[list[T], U]]]
             type Identity[T] = T
             type Branch[T, U] = U | tuple[Identity[Branch[list[T], object]]]
 
             shared: Pair[Pair[int]]
             different: tuple[Pair[int], Pair[Any]]
-            recursive: list[Growing[int]]
+            recursive: list[Growing[int, int]]
             simplified: Branch[list[int], object]
             direct: tuple[Branch[list[int], object], Branch[int, int]]
             indirect: tuple[Identity[Branch[list[int], object]], Branch[int, int]]
             reversed_order: tuple[Branch[int, int], Identity[Branch[list[int], object]]]
+            siblings: tuple[Growing[Identity[Branch[list[int], object]], object], Branch[int, int]]
             "#,
         )?;
         let env = db.program_environment();
@@ -1266,6 +1305,8 @@ mod tests {
         assert!(contains_any("direct"));
         assert!(contains_any("indirect"));
         assert!(contains_any("reversed_order"));
+        // Identity is reached at the same depth under two different growing definitions.
+        assert!(contains_any("siblings"));
         Ok(())
     }
 
