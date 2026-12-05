@@ -1116,58 +1116,67 @@ pub(super) fn any_over_type_expanding_aliases<'db>(
     ty: Type<'db>,
     query: impl Fn(Type<'db>) -> bool,
 ) -> bool {
-    fn search<'db>(
+    struct AliasSearch<'db, 'a, F> {
         db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        ty: Type<'db>,
-        query: &impl Fn(Type<'db>) -> bool,
-        active: &ActiveRecursionDetector<TypeIdentity<'db>>,
-        seen: &TypeCollector<'db>,
-    ) -> bool {
-        any_over_type(db, env, ty, false, |nested| {
-            if query(nested) {
-                return true;
-            }
-            if !matches!(nested, Type::TypeAlias(_) | Type::Recursive(_)) {
-                return false;
-            }
-
-            let identity = nested.to_type_identity(db);
-            active.visit(
-                &identity,
-                || true,
-                || {
-                    // Active visits are caught above, and a match ends the search, so a
-                    // previously seen specialization must have completed without a match.
-                    if seen.type_was_already_seen(nested) {
-                        return false;
-                    }
-
-                    let expansion = match nested {
-                        Type::TypeAlias(alias) => alias.value_type(db),
-                        Type::Recursive(recursive) => recursive.unfold(db, env).into_type(),
-                        _ => unreachable!(),
-                    };
-                    // Under a growing definition, reaching a different specialization of it
-                    // now counts as a match. Share results only within this new context.
-                    if matches!(identity, TypeIdentity::Other(_)) {
-                        search(db, env, expansion, query, active, seen)
-                    } else {
-                        search(db, env, expansion, query, active, &TypeCollector::default())
-                    }
-                },
-            )
-        })
+        env: &'a ProgramEnvironment<'db>,
+        query: F,
+        active: ActiveRecursionDetector<TypeIdentity<'db>>,
     }
 
-    search(
+    impl<'db, F: Fn(Type<'db>) -> bool> AliasSearch<'db, '_, F> {
+        // Reserve stack space for the collector only when starting a new scope.
+        #[inline(never)]
+        fn search_in_new_scope(&self, ty: Type<'db>) -> bool {
+            self.search(ty, &TypeCollector::default())
+        }
+
+        fn search(&self, ty: Type<'db>, seen: &TypeCollector<'db>) -> bool {
+            any_over_type(self.db, self.env, ty, false, |nested| {
+                if (self.query)(nested) {
+                    return true;
+                }
+                if !matches!(nested, Type::TypeAlias(_) | Type::Recursive(_)) {
+                    return false;
+                }
+
+                let identity = nested.to_type_identity(self.db);
+                self.active.visit(
+                    &identity,
+                    || true,
+                    || {
+                        // Active visits are caught above, and a match ends the search, so a
+                        // previously seen specialization must have completed without a match.
+                        if seen.type_was_already_seen(nested) {
+                            return false;
+                        }
+
+                        let expansion = match nested {
+                            Type::TypeAlias(alias) => alias.value_type(self.db),
+                            Type::Recursive(recursive) => {
+                                recursive.unfold(self.db, self.env).into_type()
+                            }
+                            _ => unreachable!(),
+                        };
+                        // Under a growing definition, reaching a different specialization of it
+                        // now counts as a match. Share results only within this new context.
+                        if matches!(identity, TypeIdentity::Other(_)) {
+                            self.search(expansion, seen)
+                        } else {
+                            self.search_in_new_scope(expansion)
+                        }
+                    },
+                )
+            })
+        }
+    }
+
+    AliasSearch {
         db,
         env,
-        ty,
-        &query,
-        &ActiveRecursionDetector::default(),
-        &TypeCollector::default(),
-    )
+        query,
+        active: ActiveRecursionDetector::default(),
+    }
+    .search_in_new_scope(ty)
 }
 
 /// Recurse into a type and calls the passed-in closure on every nested type
