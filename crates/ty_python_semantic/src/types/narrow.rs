@@ -1296,7 +1296,7 @@ impl<'db> NarrowingInput<'db> {
 impl<'db> NarrowingConstraint<'db> {
     /// Create an "intersection" constraint: the previous type will be
     /// intersected with this constraint
-    pub(crate) fn intersection(constraint: Type<'db>) -> Self {
+    fn intersection(constraint: Type<'db>) -> Self {
         Self(NarrowingConstraintKind::Intersection(
             NarrowingOperation::Intersection(constraint),
         ))
