@@ -4,7 +4,6 @@ use ruff_python_ast::name::Name;
 use rustc_hash::FxHashSet;
 use ty_python_core::Truthiness;
 
-use crate::types::infer::RichCompareOperator;
 use crate::types::literal::IntLiteralType;
 use crate::types::{
     EnumClassLiteral, EnumComplementType, EnumLiteralType, IntersectionBuilder, IntersectionType,
@@ -264,16 +263,13 @@ impl<'db> PartitionedEnumComparison<'db> {
     }
 }
 
-/// A guard against a member of the same enum has a boolean result if we can
-/// model the comparison. Avoid inferring it on a union of all remaining members.
-pub(in crate::types) fn complement_member_truthiness<'db>(
+pub(super) fn complement_member_truthiness<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     left: Type<'db>,
     right: Type<'db>,
-    op: RichCompareOperator,
+    operator: ComparisonOperator,
 ) -> Option<Truthiness> {
-    let operator = ComparisonOperator::from_rich(op)?;
     let ((Type::EnumComplement(complement), member) | (member, Type::EnumComplement(complement))) =
         (left, right)
     else {

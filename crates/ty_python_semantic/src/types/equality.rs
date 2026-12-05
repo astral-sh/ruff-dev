@@ -26,8 +26,8 @@ use super::{
 
 mod enums;
 
+pub(super) use self::enums::enum_has_distinct_member_equality;
 use self::enums::evaluate_enum_comparison;
-pub(super) use self::enums::{complement_member_truthiness, enum_has_distinct_member_equality};
 
 /// The result of evaluating a runtime comparison between two types.
 ///
@@ -261,6 +261,18 @@ fn evaluate_type_comparison<'db>(
                 .evaluate(left, right, branch, operator)
                 .constraint(branch)
         })
+}
+
+/// A guard against a member of the same enum has a boolean result if we can
+/// model the comparison. Avoid inferring it on a union of all remaining members.
+pub(super) fn complement_member_truthiness<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+    op: RichCompareOperator,
+) -> Option<Truthiness> {
+    enums::complement_member_truthiness(db, env, left, right, ComparisonOperator::from_rich(op)?)
 }
 
 /// Return the truthiness of `left == right` when it is known for every represented runtime value.
