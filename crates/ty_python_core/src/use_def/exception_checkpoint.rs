@@ -101,14 +101,14 @@ impl ExceptionCheckpointState {
 #[derive(Debug, Default)]
 pub(crate) struct ExceptionCheckpoints {
     runs: Vec<CheckpointRun>,
-    revision: Revision,
+    /// Highest pending-reachability ID observed by this handler.
+    highest_tip: usize,
     // Until the first update the run's initial snapshot is also its latest.
     latest: Option<Box<FlowSnapshot>>,
 }
 
-/// Along one path, keep only changes since the preceding checkpoint. Writing
-/// one field at a time then takes linear space. Restores and joins change the
-/// control-flow revision and start a new run.
+/// Keep place changes relative to the preceding checkpoint. To preserve coverage
+/// at a fork, the preceding checkpoint or its predecessor must cover this path.
 #[derive(Debug)]
 struct CheckpointRun {
     first: FlowSnapshot,
@@ -117,6 +117,8 @@ struct CheckpointRun {
 
 #[derive(Debug)]
 struct CheckpointUpdate {
+    /// The next checkpoint is on a sibling path and shares this update's predecessor.
+    save_predecessor: bool,
     state: ExceptionCheckpointSnapshot,
     reachability: ScopedReachabilityConstraintId,
     checkpoint_flow: ScopedReachabilityConstraintId,
@@ -126,11 +128,10 @@ struct CheckpointUpdate {
 
 impl ExceptionCheckpoints {
     pub(crate) fn push(&mut self, builder: &UseDefMapBuilder<'_>) {
-        let revision = builder.checkpoint_state.control_flow_revision;
-        if self.revision == revision
-            && let Some(run) = self.runs.last_mut()
-            && let Some(update) =
-                CheckpointUpdate::between(self.latest.as_deref().unwrap_or(&run.first), builder)
+        let highest_tip = self.highest_tip;
+        self.highest_tip = highest_tip.max(builder.pending_reachability.current.index());
+        if let Some(run) = self.runs.last_mut()
+            && let Some(update) = run.update(builder, self.latest.as_deref(), highest_tip)
         {
             if let Some(latest) = &mut self.latest {
                 latest.apply_update(&update);
@@ -141,12 +142,48 @@ impl ExceptionCheckpoints {
             return;
         }
 
-        self.revision = revision;
         self.latest = None;
         self.runs.push(CheckpointRun {
             first: builder.snapshot(),
             updates: Vec::new(),
         });
+    }
+}
+
+impl CheckpointRun {
+    fn update(
+        &mut self,
+        builder: &UseDefMapBuilder<'_>,
+        latest: Option<&FlowSnapshot>,
+        highest_tip: usize,
+    ) -> Option<CheckpointUpdate> {
+        let previous = latest.unwrap_or(&self.first);
+        // Pending IDs are append-only. No earlier checkpoint in this handler has
+        // a tip above `highest_tip`. Across all pushes we visit each new ID at most once.
+        let pending = &builder.pending_reachability;
+        let mut ancestor = pending.current;
+        while ancestor.index() > highest_tip {
+            ancestor = pending.constraints[ancestor].parent;
+        }
+        if ancestor == previous.pending_reachability {
+            return CheckpointUpdate::between(previous, builder);
+        }
+
+        // A guard like `if err: raise ValueError(err)` can contribute one checkpoint
+        // on the failing arm. Its sibling continues at the fork. For more distant
+        // ancestors, start a full run and let `checkpoint_coverage` find the ancestor.
+        let (arm, earlier) = self.updates.split_last_mut()?;
+        let before_arm = earlier
+            .last()
+            .map_or(self.first.pending_reachability, |update| {
+                update.pending_reachability
+            });
+        if ancestor != before_arm {
+            return None;
+        }
+        let update = CheckpointUpdate::between(previous, builder)?;
+        arm.save_predecessor = true;
+        Some(update)
     }
 }
 
@@ -188,6 +225,7 @@ impl CheckpointUpdate {
             return None;
         }
         Some(Self {
+            save_predecessor: false,
             state: current.checkpoint_state.snapshot(),
             reachability: current.reachability,
             checkpoint_flow: current.checkpoint_flow,
@@ -262,10 +300,21 @@ impl UseDefMapBuilder<'_> {
             } else {
                 self.merge_checkpoint(&snapshot, covered.as_ref());
             }
+            let mut fork = None;
             for (offset, update) in run.updates.into_iter().enumerate() {
+                // Reconstruct in source order. A sibling needs the same coverage
+                // as a full checkpoint compared with the snapshot at its fork.
+                let parent = fork.take();
+                if update.save_predecessor && self.can_cover_checkpoints() {
+                    fork = Some(snapshot.clone());
+                }
                 snapshot.apply_update(&update);
                 if self.can_cover_checkpoints() {
-                    covered.get_or_insert_default().reset(&snapshot, &update);
+                    if let Some(parent) = parent {
+                        covered = Some(CheckpointCoverage::between(&parent, &snapshot));
+                    } else {
+                        covered.get_or_insert_default().reset(&snapshot, &update);
+                    }
                 } else {
                     covered = None;
                 }
@@ -312,7 +361,7 @@ impl CheckpointCoverage {
     }
 }
 
-/// Within a run the preceding checkpoint always covers unchanged places. A new
+/// Within a run the preceding checkpoint or its predecessor covers unchanged places. A new
 /// run can branch from any earlier checkpoint, including one before a call in
 /// the middle of a run. Compare each branch's first checkpoint as soon as
 /// replay reaches its ancestor. Keeping only the masks lets sibling
