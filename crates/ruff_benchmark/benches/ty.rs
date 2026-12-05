@@ -2114,8 +2114,14 @@ fn benchmark_dict_merge_chain(criterion: &mut Criterion) {
         writeln!(code, "cfg{i} = {{'{i}': {{'cls': C{i}, 'enabled': True}}}}").ok();
     }
     let operands = (0..COUNT).map(|i| format!("cfg{i}")).join(" | ");
+    let disabled = format!("{code}registry = {{'disabled': None}} | {operands}\n");
     writeln!(code, "registry = {operands}").ok();
     benchmark_micro_case(criterion, "ty_micro[dict_merge_chain_128]", &code);
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[dict_merge_chain_with_none_128]",
+        &disabled,
+    );
 }
 
 fn benchmark_literal_union_aliases(criterion: &mut Criterion) {

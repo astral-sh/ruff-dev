@@ -38,6 +38,12 @@ pub struct UnionType<'db> {
 // can avoid a quadratic number of pairwise comparisons.
 const WIDE_UNION: usize = 8;
 
+/// Members whose normalized union preserves the state needed to extend it.
+/// See [`UnionBuilder::try_add_normalized_prefix`].
+fn can_reuse_in_prefix(ty: &Type<'_>) -> bool {
+    matches!(ty, Type::NominalInstance(_) | Type::Dynamic(_))
+}
+
 #[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
 struct OrderedUnionInput<'db> {
     #[returns(copy)]
@@ -83,13 +89,13 @@ impl<'db> OrderedUnionInput<'db> {
             // Iterating a large tuple can repeat the same few types thousands of times.
             // Avoid interning overlapping copies of those inputs. Each prefix owns its
             // entire slice, even when all the prefixes simplify to the same type.
-            let distinct_nominals = {
+            let reusable = {
                 let mut seen = FxHashSet::default();
                 prefix
                     .iter()
-                    .all(|ty| ty.is_nominal_instance() && seen.insert(ty))
+                    .all(|ty| can_reuse_in_prefix(ty) && seen.insert(ty))
             };
-            if distinct_nominals && builder.try_add_nominal_prefix(prefix) {
+            if reusable && builder.try_add_normalized_prefix(prefix) {
                 elements = suffix;
             }
         }

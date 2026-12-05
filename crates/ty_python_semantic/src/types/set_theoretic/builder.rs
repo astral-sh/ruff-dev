@@ -44,7 +44,7 @@ use std::hint::cold_path;
 use std::ops::ControlFlow;
 
 use super::generic_gradual_intersections::{GenericIntersection, generic_gradual_intersection};
-use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
+use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION, can_reuse_in_prefix};
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
@@ -1153,16 +1153,16 @@ impl<'db> UnionBuilder<'db> {
     /// Resume from the normalized prefix, including any removals or replacements.
     ///
     /// In general, finishing a union loses information needed to extend it (e.g. literal
-    /// groups). For nominal instances, adding members can only leave nominal instances,
-    /// and neither complement reduction in `try_build` applies. The result therefore
-    /// contains exactly the builder's ordered members, even if only one survived.
-    pub(super) fn try_add_nominal_prefix(&mut self, elements: &[Type<'db>]) -> bool {
+    /// groups). Nominal instances and dynamic types are stored individually, and neither
+    /// complement reduction in `try_build` applies to them. The result preserves the
+    /// builder's ordered members, including any merged dynamic types.
+    pub(super) fn try_add_normalized_prefix(&mut self, elements: &[Type<'db>]) -> bool {
         if elements.len() < WIDE_UNION
             || !self.elements.is_empty()
             || self.cycle_recovery
             || self.recursively_defined.is_yes()
             || self.checks.is_some()
-            || !elements.iter().all(|ty| ty.is_nominal_instance())
+            || !elements.iter().all(can_reuse_in_prefix)
         {
             return false;
         }
@@ -1176,11 +1176,11 @@ impl<'db> UnionBuilder<'db> {
         // Ask the query directly so a cycle can decline reuse and let the caller replay
         // the original members in its own inference context.
         match input.try_normalize(self.db) {
-            Some(ty @ Type::NominalInstance(_)) => self.elements.push(UnionElement::Type(ty)),
+            Some(ty) if can_reuse_in_prefix(&ty) => self.elements.push(UnionElement::Type(ty)),
             Some(Type::Union(union)) => {
                 let members = union.elements(self.db);
                 debug_assert!(!union.recursively_defined(self.db).is_yes());
-                debug_assert!(members.iter().all(|ty| ty.is_nominal_instance()));
+                debug_assert!(members.iter().all(can_reuse_in_prefix));
                 self.elements
                     .extend(members.iter().copied().map(UnionElement::Type));
             }
@@ -1205,7 +1205,7 @@ impl<'db> UnionBuilder<'db> {
                 let recursive = union.recursively_defined(db);
                 if seen_aliases.is_empty()
                     && !recursive.is_yes()
-                    && self.try_add_nominal_prefix(new_elements)
+                    && self.try_add_normalized_prefix(new_elements)
                 {
                     return;
                 }
@@ -3667,6 +3667,34 @@ mod tests {
                 assert!(union.elements(db).contains(&right));
             }
         }
+    }
+
+    #[test]
+    fn extend_normalized_prefix_with_unknown() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let prefix = [
+            Type::none(&db, &env),
+            Type::unknown(),
+            KnownClass::Bool.to_instance(&db, &env),
+            KnownClass::Str.to_instance(&db, &env),
+            KnownClass::Range.to_instance(&db, &env),
+            KnownClass::Bytes.to_instance(&db, &env),
+            KnownClass::Slice.to_instance(&db, &env),
+            KnownClass::Memoryview.to_instance(&db, &env),
+        ];
+        let mut resumed = UnionBuilder::new(&db, &env);
+        assert!(resumed.try_add_normalized_prefix(&prefix));
+
+        // Both builders should drop `bool` when we add `int` and keep just one `Unknown`.
+        let int = KnownClass::Int.to_instance(&db, &env);
+        let replayed = prefix
+            .into_iter()
+            .fold(UnionBuilder::new(&db, &env), UnionBuilder::add);
+        assert_eq!(
+            resumed.add(int).add(Type::unknown()).build(),
+            replayed.add(int).add(Type::unknown()).build(),
+        );
     }
 
     #[test]
