@@ -417,9 +417,10 @@ impl<'db> TypedDictMethodOverloads<'db> {
     }
 
     pub(in crate::types) fn includes(self, db: &'db dyn Db, signature: &Signature<'db>) -> bool {
-        let parameter = match (self.has_default, signature.parameters().as_slice()) {
-            (false, [_, key]) | (true, [_, key, _]) => key,
-            _ => return false,
+        let ((false, [_, parameter]) | (true, [_, parameter, _])) =
+            (self.has_default, signature.parameters().as_slice())
+        else {
+            return false;
         };
         let Some(key) = self.key else {
             return true;
