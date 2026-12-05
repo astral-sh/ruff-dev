@@ -119,3 +119,38 @@ def check(value: object):
     if isinstance(value, (int, str)):
         reveal_type(value + "!")  # revealed: str
 ```
+
+## Generic operands after failed attribute checks
+
+`None` already belongs to the narrowed type of `value`, so the conditional expression preserves that
+type. Both operands have the same specialization of `Box`, so only forward operator methods apply.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+class Box[T]:
+    def __init__(self, item: T): ...
+    def __add__(self, other: object) -> int:
+        return 1
+
+    def __radd__(self, other: object) -> str:
+        return ""
+
+    def __rsub__(self, other: object) -> str:
+        return ""
+
+def check(value: object, flag: bool) -> int | None:
+    if hasattr(value, "x") and hasattr(value, "y"):
+        return None
+    if hasattr(value, "width") and hasattr(value, "height"):
+        return None
+
+    maybe_value = value if flag else None
+    left = Box((value,))
+    right = Box((maybe_value,))
+    left - right  # error: [unsupported-operator]
+    return left + right  # ok
+```

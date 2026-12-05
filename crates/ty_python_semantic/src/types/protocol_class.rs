@@ -3592,7 +3592,7 @@ impl<'db> ProtocolMemberCandidate<'db> {
 
 /// Cache `object` member names so missing protocol members can be rejected without member lookup.
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-fn object_member_names<'db>(db: &'db dyn Db, program: Program<'db>) -> FxHashSet<Name> {
+pub(super) fn object_member_names<'db>(db: &'db dyn Db, program: Program<'db>) -> FxHashSet<Name> {
     let env = ProgramEnvironment::from_program(program);
     let Some(object) = ClassType::object(db, &env).static_class_literal(db) else {
         return FxHashSet::default();

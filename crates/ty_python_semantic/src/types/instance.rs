@@ -186,28 +186,15 @@ impl<'db> Type<'db> {
         ))
     }
 
-    /// Name tested by a synthesized `hasattr` protocol or its negation.
-    pub(super) fn attribute_test(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-    ) -> Option<&'db str> {
-        let ty = match self {
-            Type::Intersection(arm) if arm.is_simple_negation(db) => {
-                arm.iter_negative(db).next()?
-            }
-            ty => ty,
-        };
-        let Protocol::Synthesized(protocol) = ty.as_protocol_instance()?.inner else {
+    /// Name of an ordinary attribute tested by a synthesized `hasattr` protocol.
+    pub(super) fn tested_attribute_name(self, db: &'db dyn Db) -> Option<&'db str> {
+        let Protocol::Synthesized(protocol) = self.as_protocol_instance()?.inner else {
             return None;
         };
         let name = protocol
             .interface()
             .single_readonly_member(db, Type::object())?;
-        // An independent test needs both outcomes. Special attributes can
-        // be implicit, and every instance inherits the members of `object`.
-        (!is_dunder(name) && Type::object().member(db, env, name).place.is_undefined())
-            .then_some(name)
+        (!is_dunder(name)).then_some(name)
     }
 
     /// Synthesize a protocol instance type with a given set of methods.

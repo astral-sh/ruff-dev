@@ -1220,7 +1220,7 @@ impl<'db> Type<'db> {
     ) -> bool {
         if let (Type::Never, ty) | (ty, Type::Never) = (self, other) {
             // `Never` is redundant with every type, so only the converse needs checking.
-            return ty.might_be_equivalent_to_never(db)
+            return ty.might_be_equivalent_to_never(db, env)
                 && ty.is_pure_redundant_with(db, env, Type::Never);
         }
         self.when_equivalent_to(db, env, other, ConstraintSetBuilder::new().unlimited())
@@ -1235,11 +1235,11 @@ impl<'db> Type<'db> {
     /// ```
     ///
     /// A `true` result still needs a relation check. For example, an alias may expand to `Never`.
-    fn might_be_equivalent_to_never(self, db: &'db dyn Db) -> bool {
+    fn might_be_equivalent_to_never(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
         match self {
             // An object can have exactly the required attributes and omit
             // the others, since their names are independent.
-            Type::Union(union) if union.attribute_product(db).is_some() => false,
+            Type::Union(union) if union.has_independent_attributes(db, env) => false,
             Type::NominalInstance(_)
             | Type::LiteralValue(_)
             | Type::Dynamic(_)
@@ -1250,7 +1250,7 @@ impl<'db> Type<'db> {
             Type::Union(union) => union
                 .elements(db)
                 .iter()
-                .all(|element| element.might_be_equivalent_to_never(db)),
+                .all(|element| element.might_be_equivalent_to_never(db, env)),
             _ => true,
         }
     }

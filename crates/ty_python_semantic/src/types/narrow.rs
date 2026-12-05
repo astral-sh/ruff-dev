@@ -1177,24 +1177,44 @@ impl<'db> NarrowingInput<'db> {
     }
 }
 
-impl<'db> NarrowingConstraint<'db> {
-    /// Apply a path of constraints, ordered from the use back to its binding.
-    pub(crate) fn apply_path(
+/// Constraints on a projected path, ordered from the use back to its binding.
+#[derive(Clone, Default)]
+pub(crate) struct NarrowingPath<'db>(SmallVec<[NarrowingConstraint<'db>; 1]>);
+
+impl<'db> NarrowingPath<'db> {
+    pub(crate) fn with(mut self, constraint: Option<NarrowingConstraint<'db>>) -> Self {
+        if let Some(constraint) = constraint {
+            self.0.push(constraint);
+        }
+        self
+    }
+
+    /// Distribute the shared path's disjunctions once before branching.
+    pub(crate) fn for_branches(self) -> Self {
+        Self(self.merge().into_iter().collect())
+    }
+
+    fn merge(self) -> Option<NarrowingConstraint<'db>> {
+        self.0
+            .into_iter()
+            .reduce(|accumulated, earlier| earlier.merge_constraint_and(accumulated))
+    }
+
+    pub(crate) fn apply(
+        self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         base: Type<'db>,
-        path: &[&Self],
     ) -> Type<'db> {
-        let Some((&first, rest)) = path.split_first() else {
-            return base;
-        };
-        if let Some(product) = Self::attribute_product(db, env, base, path) {
+        if !self.0.is_empty()
+            && let Some(product) = self.attribute_product(db, env, base)
+        {
             return Type::Union(UnionType::from_attribute_product(db, product));
         }
-        let combined = rest
-            .iter()
-            .fold(first.clone(), |acc, item| item.merge_constraint_and(acc));
-        Self::intersection(base)
+        let Some(combined) = self.merge() else {
+            return base;
+        };
+        NarrowingConstraint::intersection(base)
             .merge_constraint_and(combined)
             .evaluate_constraint_type(db, env)
     }
@@ -1204,13 +1224,14 @@ impl<'db> NarrowingConstraint<'db> {
     /// possible and contributes a distinct arm. Keep the factors until a consumer
     /// needs to enumerate the union.
     fn attribute_product(
+        &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         base: Type<'db>,
-        path: &[&Self],
     ) -> Option<AttributeProduct<'db>> {
         let base = if base == Type::object() {
-            if !path
+            if !self
+                .0
                 .iter()
                 .any(|c| matches!(c.0, NarrowingConstraintKind::Combined(_)))
             {
@@ -1220,46 +1241,27 @@ impl<'db> NarrowingConstraint<'db> {
         } else {
             Some(base.as_union()?.attribute_product(db)?)
         };
-        let mut seen = FxHashSet::default();
-        let groups: Box<[_]> = path
+        let groups = self
+            .0
             .iter()
             .rev()
-            .map(|constraint| constraint.independent_attributes(db, env, &mut seen))
-            .collect::<Option<_>>()?;
-        let mut next = base;
-        while let Some(previous) = next {
-            for group in previous.groups(db) {
-                for ty in group {
-                    if seen.contains(ty.attribute_test(db, env)?) {
-                        return None;
-                    }
-                }
-            }
-            next = previous.base(db);
-        }
-        Some(AttributeProduct::new(db, env.program(db), base, groups))
+            .map(NarrowingConstraint::intersection_alternatives);
+        let product = AttributeProduct::from_groups(db, base, groups)?;
+        product.is_independent(db, env).then_some(product)
     }
+}
 
-    fn independent_attributes(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        seen: &mut FxHashSet<&'db str>,
-    ) -> Option<Box<[Type<'db>]>> {
+impl<'db> NarrowingConstraint<'db> {
+    fn intersection_alternatives(&self) -> Option<Box<[Type<'db>]>> {
         if self.disjuncts(false).next().is_some() {
             return None;
         }
-        let group: Box<[_]> = self
-            .disjuncts(true)
-            .map(|disjunct| {
-                let [NarrowingOperation::Intersection(ty)] = disjunct.conjuncts.as_slice() else {
-                    return None;
-                };
-                seen.insert(ty.attribute_test(db, env)?).then_some(*ty)
+        self.disjuncts(true)
+            .map(|disjunct| match disjunct.conjuncts.as_slice() {
+                [NarrowingOperation::Intersection(ty)] => Some(*ty),
+                _ => None,
             })
-            .collect::<Option<_>>()?;
-        (!group.is_empty() && (group.len() == 1 || group.iter().all(|ty| ty.is_intersection())))
-            .then_some(group)
+            .collect()
     }
 
     /// Create an "intersection" constraint: the previous type will be

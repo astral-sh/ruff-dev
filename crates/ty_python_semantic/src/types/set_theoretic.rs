@@ -18,55 +18,12 @@ use crate::types::{
 use crate::types::{TypeVarBoundOrConstraints, visitor};
 use crate::{Db, FxOrderSet, Program};
 
+mod attribute_product;
 pub(crate) mod builder;
 mod generic_gradual_intersections;
 
+pub(crate) use attribute_product::AttributeProduct;
 pub(crate) use builder::{IntersectionBuilder, UnionBuilder};
-
-/// Cartesian product of independent attribute tests on an `object`.
-/// Each term requires or excludes a single read-only attribute of type
-/// `object`. The names are distinct and absent from `object`, so all
-/// combinations are possible and no resulting arm subsumes another.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
-pub struct AttributeProduct<'db> {
-    #[returns(copy)]
-    program: Program<'db>,
-    #[returns(copy)]
-    pub(crate) base: Option<AttributeProduct<'db>>,
-    #[returns(deref)]
-    pub(crate) groups: Box<[Box<[Type<'db>]>]>,
-}
-
-impl get_size2::GetSize for AttributeProduct<'_> {}
-
-#[salsa::tracked]
-impl<'db> AttributeProduct<'db> {
-    #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
-    fn elements(self, db: &'db dyn Db) -> Box<[Type<'db>]> {
-        let env = ProgramEnvironment::from_program(self.program(db));
-        let initial = [Type::object()];
-        let base = self.base(db).map_or(&initial[..], |base| base.elements(db));
-        let mut elements = Vec::new();
-        for terms in self
-            .groups(db)
-            .iter()
-            .map(|group| group.iter().copied())
-            .multi_cartesian_product()
-        {
-            // Narrowing distributes each conjunction over the previous union.
-            // Its arms vary fastest, but their terms come first.
-            for &arm in base {
-                elements.push(
-                    IntersectionBuilder::new(db, &env)
-                        .add_positive(arm)
-                        .positive_elements(terms.iter().copied())
-                        .build(),
-                );
-            }
-        }
-        elements.into_boxed_slice()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub enum UnionStorage<'db> {
@@ -172,6 +129,11 @@ impl<'db> UnionType<'db> {
         elements: Box<[Type<'db>]>,
         recursively_defined: RecursivelyDefined,
     ) -> Self {
+        if !recursively_defined.is_yes()
+            && let Some(product) = AttributeProduct::from_elements(db, &elements)
+        {
+            return Self::from_attribute_product(db, product);
+        }
         Self::new_internal(db, UnionStorage::Elements(elements), recursively_defined)
     }
 
@@ -196,6 +158,15 @@ impl<'db> UnionType<'db> {
             UnionStorage::Attributes(product) => Some(*product),
             UnionStorage::Elements(_) => None,
         }
+    }
+
+    pub(super) fn has_independent_attributes(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> bool {
+        self.attribute_product(db)
+            .is_some_and(|product| product.is_independent(db, env))
     }
 
     /// Create a union from a list of elements
@@ -250,7 +221,7 @@ impl<'db> UnionType<'db> {
     ) -> Type<'db> {
         // Every arm of an independent attribute product is already normalized.
         if let [Type::Union(union)] = types
-            && union.attribute_product(db).is_some()
+            && union.has_independent_attributes(db, env)
         {
             return Type::Union(*union);
         }

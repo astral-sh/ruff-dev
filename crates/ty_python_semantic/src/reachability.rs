@@ -206,8 +206,8 @@ use crate::{
         class_pattern_coverage_target, definite_match_pattern_type,
         definite_match_pattern_type_for_subject, equality_truthiness, expand_type,
         infer_narrowing_constraints, infer_predicate_truthiness, infer_same_file_expression_type,
-        mapping_pattern_type, pattern_binding_fallthrough_type, same_enum_or_pattern_type,
-        sequence_pattern_type_builder, singleton_pattern_type,
+        mapping_pattern_type, narrow::NarrowingPath, pattern_binding_fallthrough_type,
+        same_enum_or_pattern_type, sequence_pattern_type_builder, singleton_pattern_type,
     },
 };
 use ruff_index::{Idx, IndexSlice};
@@ -578,19 +578,6 @@ fn analyze_pattern_predicate<'db>(db: &'db dyn Db, predicate: PatternPredicate<'
     } else {
         truthiness
     }
-}
-
-/// Constraints encountered on the path to a terminal or a cached join.
-type PathConstraints<'a, 'db> = SmallVec<[&'a NarrowingConstraint<'db>; 4]>;
-
-fn accumulate_constraint<'a, 'db>(
-    mut accumulated: PathConstraints<'a, 'db>,
-    new: Option<&'a NarrowingConstraint<'db>>,
-) -> PathConstraints<'a, 'db> {
-    if let Some(new) = new {
-        accumulated.push(new);
-    }
-    accumulated
 }
 
 const NON_TERMINAL_CALL_CHUNK_SIZE: usize = 16;
@@ -1288,7 +1275,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
             graph: &self.graph,
             join_cache: &mut self.narrowed_cache,
         };
-        let narrowed = context.narrow(root, SmallVec::new());
+        let narrowed = context.narrow(root, NarrowingPath::default());
         self.narrowed_cache.insert(key, narrowed);
         narrowed
     }
@@ -1662,7 +1649,7 @@ struct ProjectedNarrowingContext<'a, 'db> {
     join_cache: &'a mut FxHashMap<(ProjectedNarrowingNodeId, Type<'db>), Type<'db>>,
 }
 
-impl<'a, 'db> ProjectedNarrowingContext<'a, 'db> {
+impl<'db> ProjectedNarrowingContext<'_, 'db> {
     fn is_join(&self, id: ProjectedNarrowingNodeId) -> bool {
         !id.is_terminal() && self.graph.joins[id.0]
     }
@@ -1674,33 +1661,29 @@ impl<'a, 'db> ProjectedNarrowingContext<'a, 'db> {
             return *cached;
         }
 
-        let result = self.narrow_uncached(id, SmallVec::new());
+        let result = self.narrow_uncached(id, NarrowingPath::default());
         self.join_cache.insert(key, result);
         result
     }
 
     /// Recursively evaluates a projected path while accumulating narrowing constraints.
-    fn narrow(
-        &mut self,
-        id: ProjectedNarrowingNodeId,
-        accumulated: PathConstraints<'a, 'db>,
-    ) -> Type<'db> {
+    fn narrow(&mut self, id: ProjectedNarrowingNodeId, path: NarrowingPath<'db>) -> Type<'db> {
         let db = self.db;
         if self.is_join(id) {
             // Preserve replacement narrowing order at a join: evaluate the shared suffix once,
             // then apply the constraints accumulated before the join to its narrowed type.
             let suffix_ty = self.narrow_join(id);
-            return NarrowingConstraint::apply_path(db, self.env, suffix_ty, &accumulated);
+            return path.apply(db, self.env, suffix_ty);
         }
 
-        self.narrow_uncached(id, accumulated)
+        self.narrow_uncached(id, path)
     }
 
     /// Recursively evaluates an unshared projected path while accumulating narrowing constraints.
     fn narrow_uncached(
         &mut self,
         id: ProjectedNarrowingNodeId,
-        accumulated: PathConstraints<'a, 'db>,
+        path: NarrowingPath<'db>,
     ) -> Type<'db> {
         let db = self.db;
         if id == ProjectedNarrowingNodeId::ALWAYS_FALSE {
@@ -1708,12 +1691,12 @@ impl<'a, 'db> ProjectedNarrowingContext<'a, 'db> {
         }
 
         if id == ProjectedNarrowingNodeId::ALWAYS_TRUE {
-            NarrowingConstraint::apply_path(db, self.env, self.base_ty, &accumulated)
+            path.apply(db, self.env, self.base_ty)
         } else {
             let node = match self.graph.node(id) {
                 ProjectedNarrowingEntry::Predicate(node) => node,
                 ProjectedNarrowingEntry::Checkpoint { ty, .. } => {
-                    return NarrowingConstraint::apply_path(db, self.env, ty, &accumulated);
+                    return path.apply(db, self.env, ty);
                 }
             };
             let (pos_constraint, neg_constraint) =
@@ -1722,22 +1705,16 @@ impl<'a, 'db> ProjectedNarrowingContext<'a, 'db> {
             if node.if_true == ProjectedNarrowingNodeId::ALWAYS_FALSE
                 && node.if_uncertain == ProjectedNarrowingNodeId::ALWAYS_FALSE
             {
-                let false_accumulated = accumulate_constraint(accumulated, neg_constraint.as_ref());
-                self.narrow(node.if_false, false_accumulated)
+                self.narrow(node.if_false, path.with(neg_constraint.clone()))
             } else if node.if_false == ProjectedNarrowingNodeId::ALWAYS_FALSE
                 && node.if_uncertain == ProjectedNarrowingNodeId::ALWAYS_FALSE
             {
-                let true_accumulated = accumulate_constraint(accumulated, pos_constraint.as_ref());
-                self.narrow(node.if_true, true_accumulated)
+                self.narrow(node.if_true, path.with(pos_constraint.clone()))
             } else {
-                let true_accumulated =
-                    accumulate_constraint(accumulated.clone(), pos_constraint.as_ref());
-                let true_ty = self.narrow(node.if_true, true_accumulated);
-
-                let uncertain_ty = self.narrow(node.if_uncertain, accumulated.clone());
-
-                let false_accumulated = accumulate_constraint(accumulated, neg_constraint.as_ref());
-                let false_ty = self.narrow(node.if_false, false_accumulated);
+                let path = path.for_branches();
+                let true_ty = self.narrow(node.if_true, path.clone().with(pos_constraint.clone()));
+                let uncertain_ty = self.narrow(node.if_uncertain, path.clone());
+                let false_ty = self.narrow(node.if_false, path.with(neg_constraint.clone()));
 
                 let true_or_uncertain =
                     UnionType::from_two_elements(db, self.env, true_ty, uncertain_ty);
