@@ -323,7 +323,7 @@ fn normalize_enum_complement_unions<'db>(
         let enum_class = complement.enum_class(db);
         let enum_class_literal = complement.enum_class_literal(db);
         let mut shared_excluded_names: FxHashSet<_> =
-            complement.excluded_names(db).iter().cloned().collect();
+            complement.excluded_names(db).cloned().collect();
 
         let mut remove_indices = Vec::new();
         for (index, ty) in types.iter().enumerate() {
@@ -335,8 +335,7 @@ fn normalize_enum_complement_unions<'db>(
                 if other_complement.enum_class(db) == enum_class
                     && other_complement.rest(db) == complement.rest(db)
                 {
-                    shared_excluded_names
-                        .retain(|name| other_complement.excluded_names(db).contains(name));
+                    shared_excluded_names.retain(|name| other_complement.excludes_name(db, name));
                     remove_indices.push(index);
                 }
                 continue;

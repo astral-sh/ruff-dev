@@ -26,7 +26,7 @@ use super::{
 
 mod enums;
 
-pub(super) use self::enums::enum_has_distinct_member_equality;
+pub(super) use self::enums::{complement_member_truthiness, enum_has_distinct_member_equality};
 use self::enums::evaluate_enum_comparison;
 
 /// The result of evaluating a runtime comparison between two types.
@@ -1925,6 +1925,14 @@ enum ComparisonOperator {
 }
 
 impl ComparisonOperator {
+    fn from_rich(op: RichCompareOperator) -> Option<Self> {
+        match op {
+            RichCompareOperator::Eq => Some(Self::Equality),
+            RichCompareOperator::Ne => Some(Self::Inequality),
+            _ => None,
+        }
+    }
+
     const fn dunder(self) -> &'static str {
         match self {
             ComparisonOperator::Equality => "__eq__",

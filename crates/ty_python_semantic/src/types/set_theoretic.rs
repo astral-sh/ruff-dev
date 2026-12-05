@@ -1372,6 +1372,15 @@ impl<'db> IntersectionType<'db> {
                 .build()
         }
 
+        // These updates use only the interned member positions. They do not need
+        // cycle recovery or a separate memoized pair for each successive guard.
+        if let (Type::EnumComplement(complement), other) | (other, Type::EnumComplement(complement)) =
+            (a, b)
+            && let Some(result) = complement.try_intersect(db, other)
+        {
+            return result;
+        }
+
         intersection_from_two_elements(db, TypePair::new(db, env.program(db), a, b))
     }
 

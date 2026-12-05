@@ -710,9 +710,9 @@ impl<'db> EnumMetadata<'db> {
 pub struct EnumComplementType<'db> {
     #[returns(copy)]
     pub(crate) enum_class_literal: EnumClassLiteral<'db>,
-    /// Canonical enum-member names excluded by this complement.
+    /// Canonical member positions excluded by this complement.
     #[returns(ref)]
-    pub(crate) excluded_names: FxOrderSet<Name>,
+    pub(crate) exclusions: EnumExclusions,
     /// The rest of the intersection's positive components, such as `Any`, that must be kept when
     /// expanding the complement.
     #[returns(ref)]
@@ -721,6 +721,47 @@ pub struct EnumComplementType<'db> {
 
 // The Salsa heap is tracked separately.
 impl get_size2::GetSize for EnumComplementType<'_> {}
+
+/// Positions in the enum's interned declaration order. Merging adjacent positions
+/// lets each prefix of an ordered dispatch chain fit in one inline range.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, get_size2::GetSize, salsa::SalsaValue)]
+pub struct EnumExclusions {
+    // Nonempty half-open intervals, sorted and separated by at least one member.
+    ranges: SmallVec<[(usize, usize); 1]>,
+    len: usize,
+}
+
+impl EnumExclusions {
+    fn contains(&self, index: usize) -> bool {
+        let next = self.ranges.partition_point(|&(_, end)| end <= index);
+        self.ranges
+            .get(next)
+            .is_some_and(|&(start, _)| start <= index)
+    }
+
+    fn insert(&mut self, index: usize) {
+        let next = self.ranges.partition_point(|&(_, end)| end <= index);
+        if self
+            .ranges
+            .get(next)
+            .is_some_and(|&(start, _)| start <= index)
+        {
+            return;
+        }
+        self.len += 1;
+        let touches_left = next > 0 && self.ranges[next - 1].1 == index;
+        let touches_right = self
+            .ranges
+            .get(next)
+            .is_some_and(|&(start, _)| start == index + 1);
+        match (touches_left, touches_right) {
+            (true, true) => self.ranges[next - 1].1 = self.ranges.remove(next).1,
+            (true, false) => self.ranges[next - 1].1 += 1,
+            (false, true) => self.ranges[next].0 = index,
+            (false, false) => self.ranges.insert(next, (index, index + 1)),
+        }
+    }
+}
 
 pub(crate) type EnumComplement<'db> = EnumComplementType<'db>;
 
@@ -760,28 +801,81 @@ impl<'db> EnumComplementType<'db> {
         if !enum_class_literal.members_are_exhaustive(db) {
             return None;
         }
-        let mut excluded_names = FxHashSet::default();
+        let members = enum_class_literal.member_names(db);
+        let mut indices = SmallVec::<[usize; 4]>::new();
         for negative in negative {
             let enum_literal = negative.resolve_type_alias(db).as_enum_literal()?;
             if enum_literal.enum_class_literal(db) != enum_class_literal {
                 return None;
             }
-
-            let name = enum_literal.name(db);
-            let canonical_name = enum_class_literal.resolve_member(db, name)?;
-            excluded_names.insert(canonical_name.clone());
+            let name = enum_class_literal.resolve_member(db, enum_literal.name(db))?;
+            indices.push(members.get_index_of(name)?);
         }
+        indices.sort_unstable();
+        let mut exclusions = EnumExclusions::default();
+        for index in indices {
+            exclusions.insert(index);
+        }
+        let rest: FxOrderSet<Type<'db>> = rest.into_iter().collect();
+        Some(Self::new(db, enum_class_literal, exclusions, rest))
+    }
 
-        (!excluded_names.is_empty()).then(|| {
-            let excluded_names: FxOrderSet<Name> = enum_class_literal
-                .member_names(db)
-                .iter()
-                .filter(|name| excluded_names.contains(*name))
-                .cloned()
-                .collect();
-            let rest: FxOrderSet<Type<'db>> = rest.into_iter().collect();
-            Self::new(db, enum_class_literal, excluded_names, rest)
-        })
+    pub(super) fn excluded_names(self, db: &'db dyn Db) -> impl Iterator<Item = &'db Name> {
+        let members = self.enum_class_literal(db).member_names(db);
+        self.exclusions(db)
+            .ranges
+            .iter()
+            .flat_map(|&(start, end)| start..end)
+            .map(move |index| &members[index])
+    }
+
+    pub(super) fn excludes_name(self, db: &'db dyn Db, name: &Name) -> bool {
+        self.enum_class_literal(db)
+            .member_names(db)
+            .get_index_of(name)
+            .is_some_and(|index| self.exclusions(db).contains(index))
+    }
+
+    /// Apply a single-member guard without reconstructing the previous exclusions as
+    /// an intersection. Other positive restrictions still need ordinary simplification.
+    pub(super) fn try_intersect(self, db: &'db dyn Db, other: Type<'db>) -> Option<Type<'db>> {
+        if !self.rest(db).is_empty() {
+            return None;
+        }
+        // A conjunction starts by intersecting the original type with `object`.
+        if other == Type::object() {
+            return Some(Type::EnumComplement(self));
+        }
+        let (member, negated) = match other {
+            Type::Intersection(ty) if ty.is_simple_negation(db) => {
+                (ty.iter_negative(db).next()?.as_enum_literal()?, true)
+            }
+            ty => (ty.as_enum_literal()?, false),
+        };
+        let class = self.enum_class_literal(db);
+        if class != member.enum_class_literal(db) || !class.aliases_are_known(db) {
+            return None;
+        }
+        let name = class.resolve_member(db, member.name(db))?;
+        let index = class.member_names(db).get_index_of(name)?;
+        let excluded = self.exclusions(db).contains(index);
+        if !negated {
+            return Some(if excluded { Type::Never } else { other });
+        }
+        if excluded {
+            return Some(Type::EnumComplement(self));
+        }
+        if self.remaining_member_count(db) == 1 {
+            return Some(Type::Never);
+        }
+        let mut exclusions = self.exclusions(db).clone();
+        exclusions.insert(index);
+        Some(Type::EnumComplement(Self::new(
+            db,
+            class,
+            exclusions,
+            self.rest(db),
+        )))
     }
 
     pub(crate) fn enum_class(self, db: &'db dyn Db) -> ClassLiteral<'db> {
@@ -792,12 +886,13 @@ impl<'db> EnumComplementType<'db> {
         self.enum_class_literal(db)
             .member_names(db)
             .iter()
-            .filter(move |name| !self.excluded_names(db).contains(*name))
+            .enumerate()
+            .filter_map(move |(index, name)| (!self.exclusions(db).contains(index)).then_some(name))
     }
 
     /// Count the canonical enum members still represented by this complement.
-    fn remaining_member_count(self, db: &'db dyn Db) -> usize {
-        self.enum_class_literal(db).member_count(db) - self.excluded_names(db).len()
+    pub(super) fn remaining_member_count(self, db: &'db dyn Db) -> usize {
+        self.enum_class_literal(db).member_count(db) - self.exclusions(db).len
     }
 
     /// Return `true` when this complement represents exactly one enum literal.
@@ -936,15 +1031,11 @@ impl<'db> EnumComplementType<'db> {
             "value" | "_value_" => {
                 let class = self.enum_class_literal(db);
                 let all_values = value_types(db, class)?;
-                let all_names = class.member_names(db);
-                debug_assert_eq!(all_names.len(), all_values.len());
-                let excluded = self.excluded_names(db);
-
-                let values = all_names
+                let excluded = self.exclusions(db);
+                let values = all_values
                     .iter()
-                    .zip(all_values)
-                    .filter(|(name, _)| !excluded.contains(*name))
-                    .map(|(_, value)| value);
+                    .enumerate()
+                    .filter_map(|(index, value)| (!excluded.contains(index)).then_some(value));
 
                 Some(UnionType::from_elements(db, env, values))
             }
@@ -973,7 +1064,7 @@ impl<'db> EnumComplementType<'db> {
             Type::EnumComplement(EnumComplementType::new(
                 db,
                 self.enum_class_literal(db),
-                self.excluded_names(db).clone(),
+                self.exclusions(db),
                 self.rest(db)
                     .iter()
                     .map(|ty| ty.apply_type_mapping_impl(db, type_mapping, tcx, visitor))
@@ -2256,4 +2347,32 @@ pub(crate) fn try_unwrap_nonmember_value<'db>(
 ) -> Option<Type<'db>> {
     (enum_marker_class(db, env, ty) == Some(KnownClass::Nonmember))
         .then(|| enum_wrapper_value(db, env, ty))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EnumExclusions;
+
+    #[test]
+    fn enum_exclusions_merge_in_declaration_order() {
+        let mut forward = EnumExclusions::default();
+        let mut reverse = EnumExclusions::default();
+        for i in 0..1024 {
+            forward.insert(i);
+            reverse.insert(1023 - i);
+            assert!(!forward.ranges.spilled());
+            assert!(!reverse.ranges.spilled());
+        }
+        assert_eq!(forward, reverse);
+        let mut gapped = EnumExclusions::default();
+        for i in (0..1024).step_by(2) {
+            gapped.insert(i);
+        }
+        for i in 0..1024 {
+            assert_eq!(gapped.contains(i), i % 2 == 0);
+            gapped.insert(i);
+        }
+        assert_eq!(forward, gapped);
+        assert!(!gapped.contains(1024));
+    }
 }

@@ -11,7 +11,7 @@ use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context::InferContext;
 use crate::types::cyclic::CycleDetector;
 use crate::types::equality::{
-    ComparisonSoundnessPolicy, ContainerElementEqualityEvaluator, equality_truthiness,
+    self, ComparisonSoundnessPolicy, ContainerElementEqualityEvaluator, equality_truthiness,
     inequality_truthiness,
 };
 use crate::types::iteration::extract_literal_container_element_types;
@@ -939,6 +939,12 @@ fn infer_binary_type_comparison_inner<'db>(
     {
         let truthiness = fixed_membership_truthiness(context, left, right_tuple.elements_slice())
             .negate_if(op.is_not_in());
+        return Ok(Type::from_truthiness(db, env, truthiness));
+    }
+
+    if let NonIdentityOperator::Rich(rich) = op
+        && let Some(truthiness) = equality::complement_member_truthiness(db, env, left, right, rich)
+    {
         return Ok(Type::from_truthiness(db, env, truthiness));
     }
 

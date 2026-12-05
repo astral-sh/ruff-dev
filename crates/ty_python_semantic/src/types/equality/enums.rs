@@ -4,6 +4,7 @@ use ruff_python_ast::name::Name;
 use rustc_hash::FxHashSet;
 use ty_python_core::Truthiness;
 
+use crate::types::infer::RichCompareOperator;
 use crate::types::literal::IntLiteralType;
 use crate::types::{
     EnumClassLiteral, EnumComplementType, EnumLiteralType, IntersectionBuilder, IntersectionType,
@@ -261,6 +262,32 @@ impl<'db> PartitionedEnumComparison<'db> {
 
         result
     }
+}
+
+/// A guard against a member of the same enum has a boolean result if we can
+/// model the comparison. Avoid inferring it on a union of all remaining members.
+pub(in crate::types) fn complement_member_truthiness<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+    op: RichCompareOperator,
+) -> Option<Truthiness> {
+    let operator = ComparisonOperator::from_rich(op)?;
+    let ((Type::EnumComplement(complement), member) | (member, Type::EnumComplement(complement))) =
+        (left, right)
+    else {
+        return None;
+    };
+    if member.as_enum_literal()?.enum_class_literal(db) != complement.enum_class_literal(db)
+        || !complement.rest(db).is_empty()
+    {
+        return None;
+    }
+    let mut seen = FxHashSet::default();
+    let left = EnumValueSet::from_type(db, env, left, &mut seen)?;
+    let right = EnumValueSet::from_type(db, env, right, &mut seen)?;
+    SameEnumComparison::new(db, left, right, operator).truthiness(db, operator)
 }
 
 /// Two non-empty value domains from the same enum and the semantics used to compare them.
@@ -553,9 +580,7 @@ impl<'db> EnumValueSet<'db> {
             EnumValueSetMembers::All => self.enum_class.member_count(db),
             EnumValueSetMembers::One { .. } => 1,
             EnumValueSetMembers::Included(names) => names.len(),
-            EnumValueSetMembers::AllExcept(complement) => {
-                self.enum_class.member_count(db) - complement.excluded_names(db).len()
-            }
+            EnumValueSetMembers::AllExcept(complement) => complement.remaining_member_count(db),
         }
     }
 
@@ -584,7 +609,7 @@ impl<'db> EnumValueSet<'db> {
             } => (*member == name).then_some(*promotable),
             EnumValueSetMembers::Included(members) => members.get(name).copied(),
             EnumValueSetMembers::AllExcept(complement) => {
-                (!complement.excluded_names(db).contains(name)).then_some(true)
+                (!complement.excludes_name(db, name)).then_some(true)
             }
         }
     }
@@ -611,20 +636,18 @@ impl<'db> EnumValueSet<'db> {
             }
             (EnumValueSetMembers::One { name, .. }, EnumValueSetMembers::AllExcept(complement))
             | (EnumValueSetMembers::AllExcept(complement), EnumValueSetMembers::One { name, .. }) => {
-                !complement.excluded_names(db).contains(*name)
+                !complement.excludes_name(db, name)
             }
             (EnumValueSetMembers::Included(names), EnumValueSetMembers::AllExcept(complement))
             | (EnumValueSetMembers::AllExcept(complement), EnumValueSetMembers::Included(names)) => {
-                names
-                    .keys()
-                    .any(|name| !complement.excluded_names(db).contains(*name))
+                names.keys().any(|name| !complement.excludes_name(db, name))
             }
             (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => {
-                let left = left.excluded_names(db);
-                let right = right.excluded_names(db);
-                let excluded =
-                    left.len() + right.iter().filter(|name| !left.contains(*name)).count();
-                excluded < self.enum_class.member_count(db)
+                let also_excluded = right
+                    .excluded_names(db)
+                    .filter(|name| !left.excludes_name(db, name))
+                    .count();
+                also_excluded < left.remaining_member_count(db)
             }
         }
     }
@@ -652,7 +675,7 @@ impl<'db> EnumValueSet<'db> {
                     Type::EnumComplement(EnumComplementType::new(
                         db,
                         self.enum_class,
-                        complement.excluded_names(db),
+                        complement.exclusions(db),
                         FxOrderSet::default(),
                     ))
                 }
@@ -679,7 +702,7 @@ impl<'db> EnumValueSet<'db> {
                 self.enum_class
                     .member_names(db)
                     .iter()
-                    .find(|name| !complement.excluded_names(db).contains(*name))?,
+                    .find(|name| !complement.excludes_name(db, name))?,
                 true,
             ),
         };
