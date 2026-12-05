@@ -16,7 +16,7 @@ use crate::types::{
     bound_super::walk_bound_super_type,
     callable::walk_callable_type,
     class::walk_generic_alias,
-    cyclic::{ActiveRecursionDetector, CycleDetector, TypeIdentity},
+    cyclic::{ActiveRecursionDetector, TypeIdentity},
     function::{FunctionType, walk_function_type},
     generics::walk_specialization_types,
     instance::{walk_nominal_instance_type, walk_protocol_instance_type},
@@ -1116,40 +1116,58 @@ pub(super) fn any_over_type_expanding_aliases<'db>(
     ty: Type<'db>,
     query: impl Fn(Type<'db>) -> bool,
 ) -> bool {
-    struct AliasSearch;
-    type AliasVisitor<'db> = CycleDetector<'db, AliasSearch, Type<'db>, bool, 1>;
-
     fn search<'db>(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         ty: Type<'db>,
         query: &impl Fn(Type<'db>) -> bool,
-        aliases: &AliasVisitor<'db>,
+        active: &ActiveRecursionDetector<TypeIdentity<'db>>,
+        seen: &TypeCollector<'db>,
     ) -> bool {
-        // Each expansion needs a fresh walk through stored types to detect cycles through
-        // containers. Share completed alias searches by specialization so that, for example,
-        // `type Pair[T] = tuple[T, T]` only expands its nested alias argument once.
         any_over_type(db, env, ty, false, |nested| {
-            query(nested)
-                || match nested {
-                    Type::TypeAlias(alias) => aliases.visit(db, nested, || {
-                        search(db, env, alias.value_type(db), query, aliases)
-                    }),
-                    Type::Recursive(recursive) => aliases.visit(db, nested, || {
-                        search(
-                            db,
-                            env,
-                            recursive.unfold(db, env).into_type(),
-                            query,
-                            aliases,
-                        )
-                    }),
-                    _ => false,
-                }
+            if query(nested) {
+                return true;
+            }
+            if !matches!(nested, Type::TypeAlias(_) | Type::Recursive(_)) {
+                return false;
+            }
+
+            let identity = nested.to_type_identity(db);
+            active.visit(
+                &identity,
+                || true,
+                || {
+                    // Active visits are caught above, and a match ends the search, so a
+                    // previously seen specialization must have completed without a match.
+                    if seen.type_was_already_seen(nested) {
+                        return false;
+                    }
+
+                    let expansion = match nested {
+                        Type::TypeAlias(alias) => alias.value_type(db),
+                        Type::Recursive(recursive) => recursive.unfold(db, env).into_type(),
+                        _ => unreachable!(),
+                    };
+                    // Under a growing definition, reaching a different specialization of it
+                    // now counts as a match. Share results only within this new context.
+                    if matches!(identity, TypeIdentity::Other(_)) {
+                        search(db, env, expansion, query, active, seen)
+                    } else {
+                        search(db, env, expansion, query, active, &TypeCollector::default())
+                    }
+                },
+            )
         })
     }
 
-    search(db, env, ty, &query, &AliasVisitor::new(true))
+    search(
+        db,
+        env,
+        ty,
+        &query,
+        &ActiveRecursionDetector::default(),
+        &TypeCollector::default(),
+    )
 }
 
 /// Recurse into a type and calls the passed-in closure on every nested type
@@ -1208,10 +1226,16 @@ mod tests {
 
             type Pair[T] = tuple[T, T]
             type Growing[T] = T | list[Growing[list[T]]]
+            type Identity[T] = T
+            type Branch[T, U] = U | tuple[Identity[Branch[list[T], object]]]
 
             shared: Pair[Pair[int]]
             different: tuple[Pair[int], Pair[Any]]
             recursive: list[Growing[int]]
+            simplified: Branch[list[int], object]
+            direct: tuple[Branch[list[int], object], Branch[int, int]]
+            indirect: tuple[Identity[Branch[list[int], object]], Branch[int, int]]
+            reversed_order: tuple[Branch[int, int], Identity[Branch[list[int], object]]]
             "#,
         )?;
         let env = db.program_environment();
@@ -1227,6 +1251,12 @@ mod tests {
         assert!(!contains_any("shared"));
         assert!(contains_any("different"));
         assert!(contains_any("recursive"));
+        // The specialization simplifies to object. Reusing its negative result (or
+        // Identity's) under Branch[int, int] would hide a repeated growing definition.
+        assert!(!contains_any("simplified"));
+        assert!(contains_any("direct"));
+        assert!(contains_any("indirect"));
+        assert!(contains_any("reversed_order"));
         Ok(())
     }
 
