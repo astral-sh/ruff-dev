@@ -16,7 +16,7 @@ use crate::{AnalysisSettings, Db, Program, ProgramEnvironment, place::PlaceAndQu
 use super::{
     CallArguments, EnumLiteralType, IntersectionBuilder, KnownBoundMethodType, KnownClass,
     LiteralValueType, LiteralValueTypeKind, MemberLookupPolicy, SubclassOfInner, Truthiness, Type,
-    TypeContext, TypeVarBoundOrConstraints, UnionBuilder, UnionType,
+    TypeContext, TypeVarBoundOrConstraints, UnionBuilder,
     bool::BoolError,
     cyclic::ActiveRecursionDetector,
     enums::{enum_member_literals, enum_metadata},
@@ -364,36 +364,10 @@ impl<'db> ContainerElementEqualityEvaluator<'db> {
     }
 }
 
-fn is_builtin_scalar<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
-    match ty {
-        Type::LiteralValue(literal) => literal.kind().known_class().is_some(),
-        Type::NominalInstance(instance) => matches!(
-            instance.known_class(db),
-            Some(
-                KnownClass::Int
-                    | KnownClass::Bool
-                    | KnownClass::Str
-                    | KnownClass::Bytes
-                    | KnownClass::NoneType
-            )
-        ),
-        _ => false,
-    }
-}
-
 fn has_builtin_scalar_equality<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
-    // Membership can compare the same union against every element in a container.
-    #[salsa::tracked(returns(copy))]
-    fn all_builtin_scalars<'db>(db: &'db dyn Db, union: UnionType<'db>) -> bool {
-        union
-            .elements(db)
-            .iter()
-            .all(|&ty| is_builtin_scalar(db, ty))
-    }
-
     match ty.resolve_type_alias(db) {
-        Type::Union(union) => all_builtin_scalars(db, union),
-        ty => is_builtin_scalar(db, ty),
+        Type::Union(union) => union.all_builtin_scalars(db),
+        ty => ty.is_builtin_scalar(db),
     }
 }
 

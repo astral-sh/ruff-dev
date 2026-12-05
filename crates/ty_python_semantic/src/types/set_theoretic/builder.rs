@@ -44,7 +44,7 @@ use std::hint::cold_path;
 use std::ops::ControlFlow;
 
 use super::generic_gradual_intersections::{GenericIntersection, generic_gradual_intersection};
-use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
+use super::{RecursivelyDefined, UnionElements, WIDE_UNION};
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
@@ -1116,16 +1116,10 @@ impl<'db> UnionBuilder<'db> {
         {
             return false;
         }
-        let input = OrderedUnionInput::new(
-            self.db,
-            self.env.program(self.db),
-            elements,
-            self.unpack_aliases,
-            RecursivelyDefined::No,
-        );
+        let input = UnionElements::new(self.db, elements, RecursivelyDefined::No);
         // Ask the query directly so a cycle can decline reuse and let the caller replay
         // the original members in its own inference context.
-        match input.try_normalize(self.db) {
+        match input.try_normalize(self.db, self.env.program(self.db), self.unpack_aliases) {
             Some(ty @ Type::NominalInstance(_)) => self.elements.push(UnionElement::Type(ty)),
             Some(Type::Union(union)) => {
                 let members = union.elements(self.db);
