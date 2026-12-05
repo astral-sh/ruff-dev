@@ -1,6 +1,7 @@
 //! Instance types: both nominal and structural.
 
 use crate::ProgramEnvironment;
+use ruff_python_ast::helpers::is_dunder;
 use ruff_python_ast::name::Name;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -183,6 +184,17 @@ impl<'db> Type<'db> {
                 db, env, members,
             )),
         ))
+    }
+
+    /// Name of an ordinary attribute tested by a synthesized `hasattr` protocol.
+    pub(super) fn tested_attribute_name(self, db: &'db dyn Db) -> Option<&'db str> {
+        let Protocol::Synthesized(protocol) = self.as_protocol_instance()?.inner else {
+            return None;
+        };
+        let name = protocol
+            .interface()
+            .single_readonly_member(db, Type::object())?;
+        (!is_dunder(name)).then_some(name)
     }
 
     /// Synthesize a protocol instance type with a given set of methods.

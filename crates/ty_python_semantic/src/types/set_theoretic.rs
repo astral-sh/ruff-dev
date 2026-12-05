@@ -18,16 +18,23 @@ use crate::types::{
 use crate::types::{TypeVarBoundOrConstraints, visitor};
 use crate::{Db, FxOrderSet, Program};
 
+mod attribute_product;
 pub(crate) mod builder;
 mod generic_gradual_intersections;
 
+pub(crate) use attribute_product::AttributeProduct;
 pub(crate) use builder::{IntersectionBuilder, UnionBuilder};
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub enum UnionStorage<'db> {
+    Elements(Box<[Type<'db>]>),
+    Attributes(AttributeProduct<'db>),
+}
+
+#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct UnionType<'db> {
-    /// The union type includes values in any of these types.
-    #[returns(deref)]
-    pub elements: Box<[Type<'db>]>,
+    #[returns(ref)]
+    storage: UnionStorage<'db>,
     /// Whether the value pointed to by this type is recursively defined.
     /// If `Yes`, union literal widening is performed early.
     #[returns(copy)]
@@ -117,6 +124,51 @@ impl get_size2::GetSize for UnionType<'_> {}
 
 #[salsa::tracked]
 impl<'db> UnionType<'db> {
+    pub(super) fn new(
+        db: &'db dyn Db,
+        elements: Box<[Type<'db>]>,
+        recursively_defined: RecursivelyDefined,
+    ) -> Self {
+        if !recursively_defined.is_yes()
+            && let Some(product) = AttributeProduct::from_elements(db, &elements)
+        {
+            return Self::from_attribute_product(db, product);
+        }
+        Self::new_internal(db, UnionStorage::Elements(elements), recursively_defined)
+    }
+
+    /// The union type includes values in any of these types.
+    pub fn elements(self, db: &'db dyn Db) -> &'db [Type<'db>] {
+        match self.storage(db) {
+            UnionStorage::Elements(elements) => elements,
+            UnionStorage::Attributes(product) => product.elements(db),
+        }
+    }
+
+    pub(crate) fn from_attribute_product(db: &'db dyn Db, product: AttributeProduct<'db>) -> Self {
+        Self::new_internal(
+            db,
+            UnionStorage::Attributes(product),
+            RecursivelyDefined::No,
+        )
+    }
+
+    pub(crate) fn attribute_product(self, db: &'db dyn Db) -> Option<AttributeProduct<'db>> {
+        match self.storage(db) {
+            UnionStorage::Attributes(product) => Some(*product),
+            UnionStorage::Elements(_) => None,
+        }
+    }
+
+    pub(super) fn has_independent_attributes(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> bool {
+        self.attribute_product(db)
+            .is_some_and(|product| product.is_independent(db, env.program(db)))
+    }
+
     /// Create a union from a list of elements
     /// (which may be eagerly simplified into a different variant of [`Type`] altogether).
     ///
@@ -167,6 +219,12 @@ impl<'db> UnionType<'db> {
         env: &ProgramEnvironment<'db>,
         types: &[Type<'db>],
     ) -> Type<'db> {
+        // Every arm of an independent attribute product is already normalized.
+        if let [Type::Union(union)] = types
+            && union.has_independent_attributes(db, env)
+        {
+            return Type::Union(*union);
+        }
         // Most reads see one binding. The builder still needs to expand aliases,
         // normalize literals and unions, and turn `Top[Divergent]` into plain `object`.
         if let [ty] = types

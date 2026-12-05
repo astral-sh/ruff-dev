@@ -96,3 +96,61 @@ def check(value: int | str | None, flag: bool):
     isinstance(value, str) and (flag or reveal_type(value))  # revealed: str
     reveal_type(value)  # revealed: int | str
 ```
+
+## Rechecking attributes after failed pairs
+
+Each early return rules out values with both attributes in the pair. The first pair makes the nested
+`hasattr` checks contradictory. The last pair rules out `int`, since integers have both `real` and
+`imag`.
+
+```py
+def check(value: object):
+    if hasattr(value, "x") and hasattr(value, "y"):
+        return
+    reveal_type(value)  # revealed: ~<Protocol with members 'x'> | ~<Protocol with members 'y'>
+    if hasattr(value, "width") and hasattr(value, "height"):
+        return
+    if hasattr(value, "real") and hasattr(value, "imag"):
+        return
+
+    if hasattr(value, "y"):
+        if hasattr(value, "x"):
+            reveal_type(value)  # revealed: Never
+    if isinstance(value, (int, str)):
+        reveal_type(value + "!")  # revealed: str
+```
+
+## Generic operands after failed attribute checks
+
+`None` already belongs to the narrowed type of `value`, so the conditional expression preserves that
+type. Both operands have the same specialization of `Box`, so only forward operator methods apply.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+class Box[T]:
+    def __init__(self, item: T): ...
+    def __add__(self, other: object) -> int:
+        return 1
+
+    def __radd__(self, other: object) -> str:
+        return ""
+
+    def __rsub__(self, other: object) -> str:
+        return ""
+
+def check(value: object, flag: bool) -> int | None:
+    if hasattr(value, "x") and hasattr(value, "y"):
+        return None
+    if hasattr(value, "width") and hasattr(value, "height"):
+        return None
+
+    maybe_value = value if flag else None
+    left = Box((value,))
+    right = Box((maybe_value,))
+    left - right  # error: [unsupported-operator]
+    return left + right  # ok
+```

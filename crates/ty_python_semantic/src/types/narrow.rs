@@ -13,6 +13,7 @@ use crate::types::function::KnownFunction;
 use crate::types::infer::{ExpressionInference, infer_same_file_expression_type};
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::match_pattern::PatternCacheKey;
+use crate::types::set_theoretic::AttributeProduct;
 use crate::types::special_form::TypeQualifier;
 use crate::types::tuple::{TupleElement, TupleLength, TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictSchema, TypedDictType};
@@ -1176,7 +1177,95 @@ impl<'db> NarrowingInput<'db> {
     }
 }
 
+/// Constraints on a projected path, ordered from the use back to its binding.
+#[derive(Clone, Default)]
+pub(crate) struct NarrowingPath<'db>(SmallVec<[NarrowingConstraint<'db>; 1]>);
+
+impl<'db> NarrowingPath<'db> {
+    pub(crate) fn with(mut self, constraint: Option<NarrowingConstraint<'db>>) -> Self {
+        if let Some(constraint) = constraint {
+            self.0.push(constraint);
+        }
+        self
+    }
+
+    /// Distribute the shared path's disjunctions once before branching.
+    pub(crate) fn for_branches(self) -> Self {
+        Self(self.merge().into_iter().collect())
+    }
+
+    fn merge(self) -> Option<NarrowingConstraint<'db>> {
+        self.0
+            .into_iter()
+            .reduce(|accumulated, earlier| earlier.merge_constraint_and(accumulated))
+    }
+
+    pub(crate) fn apply(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        base: Type<'db>,
+    ) -> Type<'db> {
+        if !self.0.is_empty()
+            && let Some(product) = self.attribute_product(db, env, base)
+        {
+            return Type::Union(UnionType::from_attribute_product(db, product));
+        }
+        let Some(combined) = self.merge() else {
+            return base;
+        };
+        NarrowingConstraint::intersection(base)
+            .merge_constraint_and(combined)
+            .evaluate_constraint_type(db, env)
+    }
+
+    /// Each failed pair of attribute tests on an object permits two alternatives.
+    /// When all names are distinct, every combination of these alternatives is
+    /// possible and contributes a distinct arm. Keep the factors until a consumer
+    /// needs to enumerate the union.
+    fn attribute_product(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        base: Type<'db>,
+    ) -> Option<AttributeProduct<'db>> {
+        let base = if base == Type::object() {
+            if !self
+                .0
+                .iter()
+                .any(|c| matches!(c.0, NarrowingConstraintKind::Combined(_)))
+            {
+                return None;
+            }
+            None
+        } else {
+            Some(base.as_union()?.attribute_product(db)?)
+        };
+        let groups = self
+            .0
+            .iter()
+            .rev()
+            .map(NarrowingConstraint::intersection_alternatives);
+        let product = AttributeProduct::from_groups(db, base, groups)?;
+        product
+            .is_independent(db, env.program(db))
+            .then_some(product)
+    }
+}
+
 impl<'db> NarrowingConstraint<'db> {
+    fn intersection_alternatives(&self) -> Option<Box<[Type<'db>]>> {
+        if self.disjuncts(false).next().is_some() {
+            return None;
+        }
+        self.disjuncts(true)
+            .map(|disjunct| match disjunct.conjuncts.as_slice() {
+                [NarrowingOperation::Intersection(ty)] => Some(*ty),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Create an "intersection" constraint: the previous type will be
     /// intersected with this constraint
     pub(crate) fn intersection(constraint: Type<'db>) -> Self {
