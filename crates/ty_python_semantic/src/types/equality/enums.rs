@@ -642,13 +642,9 @@ impl<'db> EnumValueSet<'db> {
             | (EnumValueSetMembers::AllExcept(complement), EnumValueSetMembers::Included(names)) => {
                 names.keys().any(|name| !complement.excludes_name(db, name))
             }
-            (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => {
-                let also_excluded = right
-                    .excluded_names(db)
-                    .filter(|name| !left.excludes_name(db, name))
-                    .count();
-                also_excluded < left.remaining_member_count(db)
-            }
+            (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => !left
+                .exclusions(db)
+                .covers_all_with(right.exclusions(db), self.enum_class.member_count(db)),
         }
     }
 
@@ -698,13 +694,9 @@ impl<'db> EnumValueSet<'db> {
                 let (name, promotable) = members.first()?;
                 (*name, *promotable)
             }
-            EnumValueSetMembers::AllExcept(complement) => (
-                self.enum_class
-                    .member_names(db)
-                    .iter()
-                    .find(|name| !complement.excludes_name(db, name))?,
-                true,
-            ),
+            EnumValueSetMembers::AllExcept(complement) => {
+                (complement.remaining_member_names(db).next()?, true)
+            }
         };
         Some(self.member_type(db, name, promotable))
     }

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use compact_str::ToCompactString;
+use itertools::Itertools;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::{Expr, ExprTuple, PythonVersion, helpers::is_sunder, name::Name};
 use ruff_text_size::Ranged;
@@ -732,6 +733,33 @@ pub struct EnumExclusions {
 }
 
 impl EnumExclusions {
+    /// Iterate the gaps before, between and after the excluded ranges.
+    fn remaining_indices(&self, member_count: usize) -> impl Iterator<Item = usize> + '_ {
+        let starts = std::iter::once(0).chain(self.ranges.iter().map(|&(_, end)| end));
+        let ends = self
+            .ranges
+            .iter()
+            .map(|&(start, _)| start)
+            .chain([member_count]);
+        starts.zip(ends).flat_map(|(start, end)| start..end)
+    }
+
+    /// Check whether the two sets together exclude every member.
+    pub(super) fn covers_all_with(&self, other: &Self, member_count: usize) -> bool {
+        if self.len + other.len < member_count {
+            return false;
+        }
+
+        let mut covered = 0;
+        for &(start, end) in self.ranges.iter().merge(&other.ranges) {
+            if start > covered {
+                return false;
+            }
+            covered = covered.max(end);
+        }
+        covered == member_count
+    }
+
     fn contains(&self, index: usize) -> bool {
         let next = self.ranges.partition_point(|&(_, end)| end <= index);
         self.ranges
@@ -882,12 +910,11 @@ impl<'db> EnumComplementType<'db> {
         self.enum_class_literal(db).class_literal(db)
     }
 
-    fn remaining_member_names(self, db: &'db dyn Db) -> impl Iterator<Item = &'db Name> {
-        self.enum_class_literal(db)
-            .member_names(db)
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, name)| (!self.exclusions(db).contains(index)).then_some(name))
+    pub(super) fn remaining_member_names(self, db: &'db dyn Db) -> impl Iterator<Item = &'db Name> {
+        let members = self.enum_class_literal(db).member_names(db);
+        self.exclusions(db)
+            .remaining_indices(members.len())
+            .map(move |index| &members[index])
     }
 
     /// Count the canonical enum members still represented by this complement.
@@ -1031,11 +1058,10 @@ impl<'db> EnumComplementType<'db> {
             "value" | "_value_" => {
                 let class = self.enum_class_literal(db);
                 let all_values = value_types(db, class)?;
-                let excluded = self.exclusions(db);
-                let values = all_values
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, value)| (!excluded.contains(index)).then_some(value));
+                let values = self
+                    .exclusions(db)
+                    .remaining_indices(all_values.len())
+                    .map(|index| all_values[index]);
 
                 Some(UnionType::from_elements(db, env, values))
             }
@@ -2374,5 +2400,32 @@ mod tests {
         }
         assert_eq!(forward, gapped);
         assert!(!gapped.contains(1024));
+    }
+
+    #[test]
+    fn enum_exclusions_match_explicit_member_sets() {
+        const MEMBER_COUNT: usize = 6;
+        let all = (1 << MEMBER_COUNT) - 1;
+        let sets: Vec<_> = (0..=all)
+            .map(|mask| {
+                let mut exclusions = EnumExclusions::default();
+                for member in 0..MEMBER_COUNT {
+                    if mask & (1 << member) != 0 {
+                        exclusions.insert(member);
+                    }
+                }
+                exclusions
+            })
+            .collect();
+        for (left_mask, left) in sets.iter().enumerate() {
+            let remaining = (0..MEMBER_COUNT).filter(|member| left_mask & (1 << member) == 0);
+            assert!(left.remaining_indices(MEMBER_COUNT).eq(remaining));
+            for (right_mask, right) in sets.iter().enumerate() {
+                assert_eq!(
+                    left.covers_all_with(right, MEMBER_COUNT),
+                    left_mask | right_mask == all
+                );
+            }
+        }
     }
 }
