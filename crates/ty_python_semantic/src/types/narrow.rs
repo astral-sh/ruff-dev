@@ -48,7 +48,6 @@ use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::is_identifier;
 
-use super::UnionType;
 use super::call::CallArguments;
 use super::constraints::{ConstraintSetBuilder, Solutions};
 use super::equality::{
@@ -57,6 +56,7 @@ use super::equality::{
 };
 use super::literal::{LiteralComparisonKind, WideLiteralComparison};
 use super::match_pattern::is_typed_dict_runtime_domain;
+use super::{NegativeIntersectionElements, UnionType};
 use itertools::{Either, Itertools};
 use ruff_python_ast as ast;
 use ruff_python_ast::{BoolOp, ExprBoolOp};
@@ -1138,14 +1138,31 @@ struct SharedGuard<'db> {
 
 impl<'db> SharedGuard<'db> {
     fn is_literal_exclusion(db: &'db dyn Db, ty: Type<'db>) -> bool {
+        // A TypeIs predicate can exclude a wide union of literals. Successive reads
+        // under the same guard can encounter that intersection for each binding.
+        #[salsa::tracked(returns(copy))]
+        fn excludes_only_literals<'db>(db: &'db dyn Db, exclusion: IntersectionType<'db>) -> bool {
+            !exclusion.negative(db).is_empty()
+                && exclusion
+                    .iter_negative(db)
+                    .all(|negative| matches!(negative, Type::LiteralValue(_)))
+        }
+
         let Type::Intersection(exclusion) = ty else {
             return false;
         };
-        exclusion.positive(db).is_empty()
-            && !exclusion.negative(db).is_empty()
-            && exclusion
-                .iter_negative(db)
-                .all(|negative| matches!(negative, Type::LiteralValue(_)))
+        if !exclusion.positive(db).is_empty() {
+            return false;
+        }
+        match exclusion.negative(db) {
+            NegativeIntersectionElements::Empty => false,
+            NegativeIntersectionElements::Single(negative) => {
+                matches!(negative, Type::LiteralValue(_))
+            }
+            NegativeIntersectionElements::Multiple(_) | NegativeIntersectionElements::Shared(_) => {
+                excludes_only_literals(db, exclusion)
+            }
+        }
     }
 
     // Keep recognition temporaries out of recursive boolean operand frames.
