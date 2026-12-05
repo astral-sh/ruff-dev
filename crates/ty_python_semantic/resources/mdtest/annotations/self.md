@@ -115,6 +115,131 @@ class NestedClassExplicitSelf:
                 reveal_type(self)  # revealed: Self@method_a
 ```
 
+## Inherited methods returning `Self` on a union of subclasses
+
+A call to an inherited method can preserve the union of its possible receivers. A second `Self`
+parameter can also contribute to the inferred type.
+
+```py
+from typing import Self
+
+class Base:
+    def clone(self) -> Self:
+        return self
+
+    @classmethod
+    def parse(cls, value: object) -> Self:
+        return cls()
+
+    def choose(self, other: Self) -> Self:
+        return other
+
+class Left(Base): ...
+class Right(Base): ...
+
+def clone(x: Left | Right) -> Left | Right:
+    return x.clone()
+
+def parse(cls: type[Left] | type[Right], value: object):
+    result: Left | Right | None = cls.parse(value)
+    reveal_type(result)  # revealed: Left | Right
+
+def choose(left: Left, right: Right):
+    result: Base = left.choose(right)
+    reveal_type(result)  # revealed: Left | Right
+```
+
+When the expected type and the receiver are mutually assignable, inference can prefer the expected
+type for `Self`. Here the expected element type is `Any`.
+
+```py
+from typing import Any, Sequence
+
+def collect(x: Left | Right):
+    values: Sequence[Any] = [x.clone()]
+    reveal_type(values)  # revealed: list[Any]
+```
+
+Inheriting from `Any` makes the base class and its subclasses mutually assignable as well.
+
+```py
+class Gradual(Base, Any): ...
+class First(Gradual): ...
+class Second(Gradual): ...
+
+def clone_gradual(x: First | Second):
+    result: Gradual | None = x.clone()
+    reveal_type(result)  # revealed: Gradual
+```
+
+## Variadic parameter captured from an enclosing function
+
+The receiver determines `Self` when the call omits variadic arguments whose types are bound by
+`outer`.
+
+```py
+from typing import Any, Self
+
+def outer[*Ts](*values: *Ts) -> None:
+    if values:
+        return
+
+    class Base:
+        def clone(self, *args: *Ts) -> Self:
+            return self
+
+        def configure(self, *args: *tuple[*Ts], flag: Any) -> Self:
+            return self
+
+    class A(Base): ...
+    class B(Base): ...
+
+    def clone(value: A | B) -> None:
+        result: A | B = value.clone()
+        reveal_type(result)  # revealed: A | B
+        configured: A | B = value.configure(flag=True)
+        reveal_type(configured)  # revealed: A | B
+```
+
+## Arguments carrying `Self` on a union of receivers
+
+The predicate passed to `Filter.configure` must accept a `Filter` and return a `bool`. Passing
+`Filter.configure` itself supplies a function that returns the filter. The default predicate stored
+on a `Filter` accepts that instance type through `Self` and returns a `bool`.
+
+```py
+from collections.abc import Callable
+from typing import Any, Self
+
+class Filter:
+    def matches(self, other: Self) -> bool:
+        return self is other
+
+    def configure(self, predicate: Callable[["Filter"], bool] | None = None, *, owner: Any = None) -> Self:
+        self.default = self.matches
+        self.predicate = predicate or self.default
+        return self
+
+class Disabled:
+    def configure(self, predicate: object = None, *, owner: Any = None) -> Self:
+        return self
+
+def configure(x: Filter | Disabled):
+    invalid: Filter | Disabled = x.configure(Filter.configure)  # error: [invalid-argument-type]
+    default = Filter().configure().default
+    valid: Filter | Disabled = x.configure(default)  # ok
+```
+
+The stored method currently retains `Self@configure` as its receiver. Passing that receiver to the
+`Any` parameter contributes `Any` to the inferred return type.
+
+```py
+def configure_owner(x: Filter | Disabled) -> Filter | Disabled:
+    owner = Filter().configure().default.__self__
+    reveal_type(owner)  # revealed: Self@configure
+    return reveal_type(x.configure(owner=owner))  # revealed: Filter | Any | Disabled
+```
+
 ## Type of (unannotated) `self` parameters
 
 In instance methods, the first parameter (regardless of its name) is assumed to have the type
@@ -554,6 +679,31 @@ class Mixin:
     def method(self) -> None:
         assert isinstance(self, Base)
         self.warn()
+```
+
+### Wrapping an instance method in `classmethod`
+
+`Left` and `Right` are instances of `Mixin` through their metaclass. Wrapping `Mixin.identity` in
+`classmethod` passes the class object as `self`, so the result is the class object.
+
+```py
+from typing import Self
+
+class Mixin:
+    def identity(self) -> Self:
+        return self
+
+class Meta(Mixin, type): ...
+
+class Base(metaclass=Meta):
+    get_class = classmethod(Mixin.identity)
+
+class Left(Base): ...
+class Right(Base): ...
+
+def get_class(x: Left | Right):
+    reveal_type(x.get_class())  # revealed: type[Left | Right]
+    instance: Left | Right = x.get_class()  # error: [invalid-assignment]
 ```
 
 ## Attributes

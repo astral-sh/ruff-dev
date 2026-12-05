@@ -2118,6 +2118,45 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
     .ok();
     benchmark_micro_case(criterion, "ty_micro[class_and_instance_union_256]", &mixed);
 
+    // Each receiver fixes the return type of the inherited method. Trying all expected
+    // union members for every receiver would retain a quadratic number of inference results.
+    let mut returns_self = String::from(
+        "from typing import Self, Union\nclass Base:\n    def clone(self) -> Self: return self\n",
+    );
+    for index in 0..NUM_CLASSES {
+        writeln!(returns_self, "class C{index}(Base): ...").ok();
+    }
+    writeln!(
+        returns_self,
+        "U = Union[{classes}]\ndef clone(x: U) -> U:\n    return x.clone()"
+    )
+    .ok();
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[inherited_self_return_256]",
+        &returns_self,
+    );
+
+    // Unpacking Changes gives clone hundreds of distinct optional parameter types.
+    // Both receivers can reuse the same parameter list across all the calls.
+    let mut wide_kwargs =
+        String::from("from typing import Any, Literal, Self, TypedDict, Unpack\n");
+    wide_kwargs.push_str("class Changes(TypedDict, total=False):\n    value: Any\n");
+    for index in 0..256 {
+        writeln!(wide_kwargs, "    field_{index}: Literal[{index}]").ok();
+    }
+    wide_kwargs.push_str(
+        "class Base:\n    def clone(self, **changes: Unpack[Changes]) -> Self: return self\n",
+    );
+    wide_kwargs.push_str("class A(Base): ...\nclass B(Base): ...\n");
+    wide_kwargs.push_str("def clone(x: A | B):\n    result: A | B\n");
+    wide_kwargs.push_str(&"    result = x.clone(value=0)\n".repeat(256));
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[inherited_self_return_wide_kwargs]",
+        &wide_kwargs,
+    );
+
     // Each assignment extends a previously inferred union by one literal. The final union is unused,
     // but rescanning the growing prefix at each assignment would still make construction quadratic.
     let mut split = String::from("from typing import Literal\nU1 = Literal[0] | Literal[1]\n");
