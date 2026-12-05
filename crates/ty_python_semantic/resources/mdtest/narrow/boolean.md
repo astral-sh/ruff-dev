@@ -96,3 +96,58 @@ def check(value: int | str | None, flag: bool):
     isinstance(value, str) and (flag or reveal_type(value))  # revealed: str
     reveal_type(value)  # revealed: int | str
 ```
+
+## Repeated guards
+
+If all three clauses fail, `x` can be `None` or a string that differs from each tested literal.
+
+```py
+def check(x: str | None):
+    first_pair = (x is not None and x == "a") or (x is not None and x == "b")
+    if first_pair or (x is not None and x == "c"):
+        reveal_type(x)  # revealed: Literal["a", "b", "c"]
+    else:
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
+        if x is not None:
+            reveal_type(x)  # revealed: str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"]
+```
+
+## Repeated guards on an unannotated parameter
+
+When both clauses fail, we can exclude the tested literals from `Unknown`.
+
+```py
+def check(x):
+    if (x is not None and x == "a") or (x is not None and x == "b"):
+        return
+    reveal_type(x)  # revealed: Unknown & ~Literal["a"] & ~Literal["b"]
+```
+
+## Repeated guards after excluding a literal
+
+After the early return excludes `"b"`, `matches` can only be true for `"a"`.
+
+```py
+def check(x: str | None):
+    matches = (x is not None and x == "a") or (x is not None and x == "b")
+    if x == "b":
+        return
+    if matches:
+        reveal_type(x)  # revealed: Literal["a"]
+    else:
+        reveal_type(x)  # revealed: None | (str & ~Literal["b"] & ~Literal["a"])
+```
+
+## Overlapping identity checks
+
+Both `left` and `right` have type `list[Any]`. When `right` is `numbers`, the checks `x is numbers`
+and `x is right` can both succeed, so the union also includes `list[int]`.
+
+```py
+from typing import Any
+
+def check(x: object, left: list[Any], right: list[Any], numbers: list[int]):
+    if (x is left or x is numbers) and (x is right or x is None):
+        reveal_type(x)  # revealed: list[Any] | list[int]
+        x.append("bad")  # error: [invalid-argument-type]
+```
