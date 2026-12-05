@@ -1175,18 +1175,31 @@ impl<'db> UnionBuilder<'db> {
         );
         // Ask the query directly so a cycle can decline reuse and let the caller replay
         // the original members in its own inference context.
-        match input.try_normalize(self.db) {
-            Some(ty @ Type::NominalInstance(_)) => self.elements.push(UnionElement::Type(ty)),
-            Some(Type::Union(union)) => {
-                let members = union.elements(self.db);
-                debug_assert!(!union.recursively_defined(self.db).is_yes());
-                debug_assert!(members.iter().all(|ty| ty.is_nominal_instance()));
-                self.elements
-                    .extend(members.iter().copied().map(UnionElement::Type));
-            }
-            _ => return false,
-        }
+        let Some(seed @ (Type::NominalInstance(_) | Type::Union(_))) = input.try_normalize(self.db)
+        else {
+            return false;
+        };
+        self.restore_prefix(seed);
         true
+    }
+
+    /// Restore the ordered survivors of an initial sequence of nominal and dynamic members.
+    pub(super) fn restore_prefix(&mut self, seed: Type<'db>) {
+        debug_assert!(self.elements.is_empty());
+        let members = match seed {
+            Type::Union(union) => {
+                debug_assert!(!union.recursively_defined(self.db).is_yes());
+                union.elements(self.db)
+            }
+            _ => std::slice::from_ref(&seed),
+        };
+        debug_assert!(
+            members
+                .iter()
+                .all(|ty| matches!(ty, Type::NominalInstance(_) | Type::Dynamic(_)))
+        );
+        self.elements
+            .extend(members.iter().copied().map(UnionElement::Type));
     }
 
     fn add_in_place_impl(&mut self, ty: Type<'db>, seen_aliases: &mut Vec<Type<'db>>) {
