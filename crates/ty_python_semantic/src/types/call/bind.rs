@@ -709,6 +709,10 @@ pub(crate) enum CheckTypesMode {
     /// evaluation.
     Finalize,
 
+    /// Finalize direct matches only. If a call needs argument expansion, its caller will
+    /// retry with the full set of argument inference contexts.
+    DirectMatchesOnly,
+
     /// Finalize the call with inferred parameter types for every arity-compatible overload.
     /// Signature help and keyword completion also display parameters from unmatched overloads.
     SignatureDetails,
@@ -3482,6 +3486,7 @@ impl<'db> From<Binding<'db>> for Bindings<'db> {
         let callable_binding = CallableBinding {
             callable_type,
             signature_type,
+            is_typed_dict_get_with_default: false,
             is_implicitly_invoked: false,
             dunder_call_is_possibly_unbound: false,
             bound_type: None,
@@ -3507,6 +3512,9 @@ impl<'db> From<Binding<'db>> for Bindings<'db> {
 pub(crate) struct CallableBinding<'db> {
     /// The type that is (hopefully) callable.
     pub(crate) callable_type: Type<'db>,
+
+    /// Whether this is a synthesized `TypedDict.get` called with a literal key and a default.
+    pub(in crate::types) is_typed_dict_get_with_default: bool,
 
     /// The type we'll use for error messages referring to details of the called signature. For
     /// calls to functions this will be the same as `callable_type`; for other callable instances
@@ -3838,6 +3846,7 @@ impl<'db> CallableBinding<'db> {
         Self {
             callable_type: signature_type,
             signature_type,
+            is_typed_dict_get_with_default: false,
             is_implicitly_invoked: false,
             dunder_call_is_possibly_unbound: false,
             bound_type: None,
@@ -4215,7 +4224,11 @@ impl<'db> CallableBinding<'db> {
         };
         // Signature details and provisional inference need the types of losing candidates too.
         // An expandable `*args` can also change which parameters the arguments match.
-        if mode == CheckTypesMode::Finalize && !should_retry_after_provisional_arity {
+        if matches!(
+            mode,
+            CheckTypesMode::Finalize | CheckTypesMode::DirectMatchesOnly
+        ) && !should_retry_after_provisional_arity
+        {
             self.check_overloads_deferring_literal_mismatches(
                 db,
                 call_arguments.as_ref(),
@@ -4251,6 +4264,10 @@ impl<'db> CallableBinding<'db> {
                     return;
                 }
             }
+        }
+
+        if mode == CheckTypesMode::DirectMatchesOnly {
+            return;
         }
 
         // Step 3: Perform "argument type expansion". Reference:

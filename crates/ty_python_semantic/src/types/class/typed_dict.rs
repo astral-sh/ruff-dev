@@ -24,9 +24,9 @@ use crate::types::typed_dict::{
 };
 use crate::types::{
     BoundMethodType, BoundTypeVarInstance, CallableType, ClassBase, ClassLiteral, ClassType,
-    IntersectionBuilder, KnownClass, LiteralValueType, MemberLookupPolicy, SelfTypeVarOrigin,
-    StringLiteralType, Type, TypeContext, TypeMapping, TypeVarVariance, TypedDictType,
-    TypingModule, UnionType, determine_self_class,
+    IntersectionBuilder, KnownClass, MemberLookupPolicy, SelfTypeVarOrigin, StringLiteralType,
+    Type, TypeContext, TypeMapping, TypeVarVariance, TypedDictType, TypingModule, UnionType,
+    determine_self_class,
 };
 use crate::{Db, FxIndexMap};
 use ty_python_core::definition::Definition;
@@ -375,7 +375,9 @@ fn synthesize_typed_dict_delitem<'db>(
 #[derive(Copy, Clone)]
 pub(in crate::types) enum TypedDictGetOverloads<'db> {
     Key(Option<StringLiteralType<'db>>),
-    WithDefault(Option<StringLiteralType<'db>>),
+    /// Even other keys can supply inference context for the default or affect
+    /// argument expansion when another member of a union is overloaded.
+    WithDefault,
 }
 
 impl<'db> TypedDictGetOverloads<'db> {
@@ -392,31 +394,37 @@ impl<'db> TypedDictGetOverloads<'db> {
                 == Some(Type::BoundMethod(method))
     }
 
-    pub(in crate::types) fn includes(self, db: &'db dyn Db, signature: &Signature<'db>) -> bool {
-        let ((Self::Key(key), [_, parameter]) | (Self::WithDefault(key), [_, parameter, _])) =
-            (self, signature.parameters().as_slice())
-        else {
-            return false;
-        };
-        let Some(key) = key else {
-            return true;
-        };
+    pub(in crate::types) fn includes(self, signature: &Signature<'db>) -> bool {
+        match (self, signature.parameters().as_slice()) {
+            (Self::Key(Some(key)), [_, parameter]) => {
+                // Non-literal parameters cover missing keys and the general string fallback.
+                parameter
+                    .annotated_type()
+                    .as_string_literal()
+                    .is_none_or(|expected| key == expected)
+            }
+            (Self::Key(None), [_, _]) | (Self::WithDefault, [_, _, _]) => true,
+            _ => false,
+        }
+    }
 
-        // The expected result can specialize the shared generic default differently
-        // for different fields. Preserve these inference contexts in their original order.
+    /// Can we defer inferring the default against this signature until direct matching fails?
+    pub(in crate::types) fn can_defer_default(
+        db: &'db dyn Db,
+        key: Type<'db>,
+        signature: &Signature<'db>,
+    ) -> bool {
+        // The expected result can specialize the shared generic default differently for
+        // different fields. Keep those contexts in their original order.
         if signature.generic_context.is_some() {
-            return true;
+            return false;
         }
 
-        match parameter.annotated_type() {
-            // Fields with the same value type and requiredness share a concrete
-            // default context. Check membership before inferring under that context.
-            Type::Union(group) if matches!(self, Self::WithDefault(_)) => {
-                group.contains_member(db, Type::LiteralValue(LiteralValueType::promotable(key)))
-            }
-            ty => ty
-                .as_string_literal()
-                .is_none_or(|expected| key == expected),
+        // Each concrete default signature describes one optional field or a group of
+        // optional fields of the same type. Their keys are exact string literals.
+        match signature.parameters()[1].annotated_type() {
+            Type::Union(group) => !group.contains_member(db, key),
+            ty => ty != key,
         }
     }
 }

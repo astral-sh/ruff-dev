@@ -3475,6 +3475,31 @@ def choose_parser(options: Options) -> Callable[[str], int]:
     return options.get("parser", lambda text: int(reveal_type(text), 16)) or int  # revealed: str
 ```
 
+## Defaults containing a `partial` of `get()`
+
+Both defaults should match a generic `get()` overload (TODO). The conditional default currently has
+different inferred types across overloads, preventing argument expansion. For the undeclared key,
+error recovery takes the lambda's parameter type from `callbacks`.
+
+```py
+from collections.abc import Callable, Sequence
+from functools import partial
+from typing import TypedDict
+
+Handler = Callable[[str], object]
+
+class Options(TypedDict, total=False):
+    callbacks: list[Handler]
+    handlers: Sequence[Handler]
+
+def defaults(options: Options, enabled: bool):
+    handler = partial(options.get)
+    # error: [no-matching-overload]
+    reveal_type(options.get("handlers", [handler] if enabled else None))  # revealed: Unknown
+    # error: [no-matching-overload]
+    options.get("other", [handler, lambda key: reveal_type(key)])  # revealed: str
+```
+
 ## `get()` with an overloaded method on another union member
 
 Both alternatives of the default are valid for `Row`. When checking `Other.get`, we expand the

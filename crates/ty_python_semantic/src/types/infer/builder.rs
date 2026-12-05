@@ -593,45 +593,31 @@ fn transparent_callable_decorator_result<'db>(
 }
 
 /// Method calls whose syntax can rule out overloads before argument inference.
-pub(in crate::types) struct MethodCall<'a> {
-    key: Option<&'a ast::ExprStringLiteral>,
-    file: File,
-    has_default: bool,
+pub(in crate::types) enum MethodCall<'a> {
+    Get {
+        key: &'a ast::ExprStringLiteral,
+        file: File,
+    },
+    GetWithDefault,
 }
 
 impl<'a> MethodCall<'a> {
-    fn from_expr<'db>(
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        callable: Type<'db>,
-        call: &'a ast::ExprCall,
-        file: File,
-    ) -> Option<Self> {
+    fn from_expr(call: &'a ast::ExprCall, file: File) -> Option<Self> {
         if call.func.as_attribute_expr()?.attr.id != "get" || !call.arguments.keywords.is_empty() {
             return None;
         }
 
-        let (key, has_default) = match call.arguments.args.as_ref() {
-            [ast::Expr::StringLiteral(key)] => (key, false),
-            [ast::Expr::StringLiteral(key), default] if !default.is_starred_expr() => (key, true),
-            _ => return None,
-        };
-        // Every synthesized `get` accepts an arbitrary default. A different method
-        // in a union may require argument expansion, which can use contexts from
-        // overloads for other keys. In that case only filter by arity.
-        let select_key = !has_default || callable.as_union().is_none_or(|union| {
-            union.elements(db).iter().all(|element| {
-                matches!(element, Type::BoundMethod(method) if TypedDictGetOverloads::applies_to(db, env, *method))
-            })
-        });
-        Some(Self {
-            key: select_key.then_some(key),
-            file,
-            has_default,
-        })
+        match call.arguments.args.as_ref() {
+            [ast::Expr::StringLiteral(key)] => Some(Self::Get { key, file }),
+            [ast::Expr::StringLiteral(_), default] if !default.is_starred_expr() => {
+                Some(Self::GetWithDefault)
+            }
+            _ => None,
+        }
     }
 
-    /// Unrelated methods keep all their overloads and don't depend on the file's open state.
+    /// Decide independently for each bound method in a union. Unrelated methods
+    /// keep all their overloads and don't depend on the file's open state.
     pub(in crate::types) fn overloads<'db>(
         &self,
         db: &'db dyn Db,
@@ -642,15 +628,17 @@ impl<'a> MethodCall<'a> {
             return None;
         }
 
-        // Keep all keys for completions or when inference widens the literal.
-        let key = self
-            .key
-            .filter(|_| !collects_expected_types(db, self.file))
-            .and_then(|key| TypeInferenceBuilder::string_literal_type(db, key).as_string_literal());
-        Some(if self.has_default {
-            TypedDictGetOverloads::WithDefault(key)
-        } else {
-            TypedDictGetOverloads::Key(key)
+        Some(match self {
+            Self::Get { key, file } => {
+                // Keep all keys for completions or when inference widens the literal.
+                let key = if collects_expected_types(db, *file) {
+                    None
+                } else {
+                    TypeInferenceBuilder::string_literal_type(db, key).as_string_literal()
+                };
+                TypedDictGetOverloads::Key(key)
+            }
+            Self::GetWithDefault => TypedDictGetOverloads::WithDefault,
         })
     }
 }
@@ -1102,17 +1090,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn bindings_for_call(
         &self,
         callable_type: Type<'db>,
-        call: Option<&ast::ExprCall>,
+        method_call: Option<MethodCall<'_>>,
     ) -> Bindings<'db> {
-        let method_call = call.and_then(|expr| {
-            MethodCall::from_expr(
-                self.db(),
-                self.program_environment(),
-                callable_type,
-                expr,
-                self.file(),
-            )
-        });
         callable_type
             .bindings_for_method_call(self.db(), self.program_environment(), method_call.as_ref())
             .with_call_site_scope(self.scope())
@@ -6213,6 +6192,31 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         Some(if can_skip_fixpoint { 0 } else { occurrences })
     }
 
+    fn key_for_deferring_get_defaults(
+        &self,
+        arguments: &ArgumentsIter<'_>,
+        bindings: &Bindings<'db>,
+    ) -> Option<Type<'db>> {
+        let db = self.db();
+        // Other callables in a union can use contexts from the synthesized overloads.
+        // Completions need the expected types for all keys and defaults.
+        if !bindings
+            .iter_flat()
+            .all(|binding| binding.is_typed_dict_get_with_default)
+            || collects_expected_types(db, self.file())
+        {
+            return None;
+        }
+        let literal = arguments.clone().next()?.value().as_string_literal_expr()?;
+        let key = Self::string_literal_type(db, literal);
+        key.as_string_literal()?;
+        bindings
+            .iter_flat()
+            .flat_map(CallableBinding::overloads)
+            .any(|overload| TypedDictGetOverloads::can_defer_default(db, key, &overload.signature))
+            .then_some(key)
+    }
+
     fn infer_and_check_argument_types<'args, 'call>(
         &mut self,
         ast_arguments: ArgumentsIter<'_>,
@@ -6233,6 +6237,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let mut fixpoint_iteration_limit = 0;
         let mut has_generic_context = false;
+        let mut has_concrete_get_default = false;
         let mut overload_candidates = OverloadSet::new();
 
         // Compute the upper bound on fixpoint iteration, based on the maximum number of inferable
@@ -6252,6 +6257,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 ) {
                     has_generic_context = true;
                     fixpoint_iteration_limit = fixpoint_iteration_limit.max(limit);
+                } else if binding.is_typed_dict_get_with_default {
+                    has_concrete_get_default = true;
                 }
             }
 
@@ -6364,6 +6371,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             false
         };
 
+        let get_key = if has_concrete_get_default && fixpoint_iteration_limit == 0 {
+            self.key_for_deferring_get_defaults(&ast_arguments, &bindings)
+        } else {
+            None
+        };
         let mut infer_and_check_argument_types =
             |builder: &mut Self,
              arguments: &mut CallArguments<'call, 'db>,
@@ -6379,6 +6391,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         &constraints,
                         tcx,
                         &overload_candidates,
+                        get_key,
                         narrowing,
                     )
                 } else {
@@ -6691,22 +6704,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
         candidates: &OverloadSet,
+        mut get_key: Option<Type<'db>>,
         narrowing: bool,
     ) -> Result<(), CallErrorKind> {
         let db = self.db();
         let env = self.program_environment();
-        let requires_overload_evaluation = requires_overload_evaluation(candidates);
-        let arguments_tcx = self.collect_call_arguments_type_context(
-            argument_types,
-            bindings,
-            requires_overload_evaluation.then_some(candidates),
-            constraints,
-            call_expression_tcx,
-        );
 
         // If we are not inferring against multiple overloads, we can infer the arguments
         // and check the binding directly.
-        if !requires_overload_evaluation {
+        if !requires_overload_evaluation(candidates) {
+            let arguments_tcx = self.collect_call_arguments_type_context(
+                argument_types,
+                bindings,
+                None,
+                constraints,
+                call_expression_tcx,
+                None,
+            );
             self.infer_all_argument_types(
                 ast_arguments,
                 argument_types,
@@ -6726,49 +6740,73 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             );
         }
 
-        // Otherwise, we first infer the argument types speculatively.
-        let mut speculative_builder = self.speculate();
-        let mut checked_argument_types = argument_types.clone();
-        speculative_builder.infer_all_argument_types(
-            ast_arguments.clone(),
-            &mut checked_argument_types,
-            &arguments_tcx,
-            infer_argument_ty,
-            // If there are multiple matching overloads, we will re-infer with the final set
-            // of matching overloads after overload evaluation, and so can avoid the default
-            // inference here.
-            CallArgumentInferenceMode::Speculate,
-        );
+        loop {
+            let arguments_tcx = self.collect_call_arguments_type_context(
+                argument_types,
+                bindings,
+                Some(candidates),
+                constraints,
+                call_expression_tcx,
+                get_key,
+            );
+            let mut speculative_builder = self.speculate();
+            let mut checked_argument_types = argument_types.clone();
+            speculative_builder.infer_all_argument_types(
+                ast_arguments.clone(),
+                &mut checked_argument_types,
+                &arguments_tcx,
+                infer_argument_ty,
+                // If there are multiple matching overloads, we will re-infer with the final set
+                // of matching overloads after overload evaluation, and so can avoid the default
+                // inference here.
+                CallArgumentInferenceMode::Speculate,
+            );
 
-        let result = bindings.check_types_impl(
-            db,
-            env,
-            constraints,
-            &checked_argument_types,
-            call_expression_tcx,
-            &self.dataclass_field_specifiers,
-            CheckTypesMode::Finalize,
-        );
+            let result = bindings.check_types_impl(
+                db,
+                env,
+                constraints,
+                &checked_argument_types,
+                call_expression_tcx,
+                &self.dataclass_field_specifiers,
+                if get_key.is_some() {
+                    CheckTypesMode::DirectMatchesOnly
+                } else {
+                    CheckTypesMode::Finalize
+                },
+            );
 
-        // And re-infer argument types after overload evaluation, ensuring that only
-        // inferred types and diagnostics from matching overloads are preserved.
-        let arguments_tcx = self.collect_call_arguments_type_context(
-            &checked_argument_types,
-            bindings,
-            None,
-            constraints,
-            call_expression_tcx,
-        );
-        self.infer_all_argument_types(
-            ast_arguments,
-            argument_types,
-            &arguments_tcx,
-            infer_argument_ty,
-            CallArgumentInferenceMode::Commit,
-        );
-        self.union_expected_types(&speculative_builder.expected_types);
+            // Expansion needs the inferred types from every context, and error recovery can
+            // use any signature. Restart this attempt with the full set of defaults if any
+            // receiver failed to find a direct match.
+            if result.is_err() && get_key.take().is_some() {
+                *bindings = self
+                    .bindings_for_call(bindings.callable_type(), Some(MethodCall::GetWithDefault))
+                    .match_parameters(db, env, argument_types);
+                continue;
+            }
 
-        result
+            // And re-infer argument types after overload evaluation, ensuring that only
+            // inferred types and diagnostics from matching overloads are preserved.
+            let arguments_tcx = self.collect_call_arguments_type_context(
+                &checked_argument_types,
+                bindings,
+                None,
+                constraints,
+                call_expression_tcx,
+                None,
+            );
+            self.infer_all_argument_types(
+                ast_arguments,
+                argument_types,
+                &arguments_tcx,
+                infer_argument_ty,
+                CallArgumentInferenceMode::Commit,
+            );
+            self.union_expected_types(&speculative_builder.expected_types);
+
+            return result;
+        }
     }
 
     /// Infer generic call arguments under fixpoint iteration, allowing arguments to contribute
@@ -6796,6 +6834,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             Some(candidates),
             constraints,
             call_expression_tcx,
+            None,
         );
 
         let mut iteration = 0;
@@ -6858,6 +6897,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 Some(candidates),
                 constraints,
                 call_expression_tcx,
+                None,
             );
 
             // If the argument constraints have converged, the inferred types will be identical,
@@ -6892,6 +6932,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 None,
                 constraints,
                 call_expression_tcx,
+                None,
             );
 
             self.infer_all_argument_types(
@@ -6921,6 +6962,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         candidates: Option<&'bindings OverloadSet>,
         constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
+        get_key: Option<Type<'db>>,
     ) -> SmallVec<[Option<MatchingArgumentTypeContext<'db>>; 2]> {
         let db = self.db();
         let env = self.program_environment();
@@ -6955,6 +6997,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .map(|argument_index| {
                 if argument_types.is_variadic(argument_index) {
                     return None;
+                }
+
+                // Infer the key against every signature so the binder can rule out
+                // disjoint literals. Only the default (the last argument) needs fewer contexts.
+                if argument_index == 1
+                    && let Some(key) = get_key
+                {
+                    overloads_with_binding.retain(|(overload, _, _)| {
+                        !TypedDictGetOverloads::can_defer_default(db, key, &overload.signature)
+                    });
                 }
 
                 let contexts = overloads_with_binding
@@ -10706,7 +10758,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         }
         let bindings = self
-            .bindings_for_call(callable_type, Some(call_expression))
+            .bindings_for_call(
+                callable_type,
+                MethodCall::from_expr(call_expression, self.file()),
+            )
             .match_parameters(db, env, &call_arguments);
 
         report_missing_implicit_constructor_call(

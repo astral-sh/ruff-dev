@@ -7509,13 +7509,15 @@ impl<'db> Type<'db> {
                 } else {
                     let selection = call.and_then(|call| call.overloads(db, env, bound_method));
                     let candidates = signature.iter().filter(|overload| {
-                        selection.is_none_or(|selection| selection.includes(db, overload))
+                        selection.is_none_or(|selection| selection.includes(overload))
                     });
 
                     // Solve exact receiver constraints before checking the other arguments, but
                     // retain the receiver itself for call inference and receiver diagnostics.
                     let mut binding =
                         CallableBinding::with_capacity(self, signature.overloads.len());
+                    binding.is_typed_dict_get_with_default =
+                        matches!(selection, Some(class::TypedDictGetOverloads::WithDefault));
                     for overload in candidates {
                         if overload.has_receiver_determined_method_typevar(db, env)
                             && let Some(specialized) = overload.specialize_for_bound_receiver(
