@@ -2,6 +2,7 @@ use crate::Db;
 use crate::FxOrderSet;
 use crate::place::PlaceAndQualifiers;
 use crate::types::class::{DynamicClassLiteral, metaclass_instance_type};
+use crate::types::class_base::ClassBase;
 use crate::types::constraints::ConstraintSet;
 use crate::types::relation::{
     DisjointnessChecker, TypeRelation, TypeRelationChecker, try_constraint,
@@ -485,11 +486,14 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 // would rebuild the union and repeat this comparison with another layer of `list`.
                 if matches!(self.relation, TypeRelation::Redundancy { pure: false })
                     && let ClassType::Generic(alias) = source
-                    && matches!(target, ClassType::NonGeneric(_))
+                    && let ClassType::NonGeneric(target_class) = target
                     && !target.is_object(db)
-                    && ClassLiteral::Static(alias.origin(db)) != target.class_literal(db)
+                    && source.class_literal(db) != target_class
                 {
-                    return self.when(alias.origin(db).is_subclass_of(db, target));
+                    let ancestors = alias.origin(db).try_mro_ancestors(db, None);
+                    return self.when(
+                        ancestors.is_ok_and(|bases| bases.contains(&ClassBase::Class(target))),
+                    );
                 }
                 self.check_class_pair(db, source, target)
             }
