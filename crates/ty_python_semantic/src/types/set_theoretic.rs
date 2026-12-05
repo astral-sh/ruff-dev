@@ -1367,9 +1367,7 @@ impl<'db> IntersectionType<'db> {
         )]
         fn intersection_from_two_elements<'db>(db: &'db dyn Db, types: TypePair<'db>) -> Type<'db> {
             let env = ProgramEnvironment::from_program(types.program(db));
-            IntersectionBuilder::new(db, &env)
-                .positive_elements([types.first(db), types.second(db)])
-                .build()
+            IntersectionBuilder::intersect(db, &env, types.first(db), types.second(db))
         }
 
         intersection_from_two_elements(db, TypePair::new(db, env.program(db), a, b))

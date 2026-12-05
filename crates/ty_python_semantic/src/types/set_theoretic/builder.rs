@@ -1853,6 +1853,65 @@ pub(crate) struct IntersectionBuilder<'db> {
 }
 
 impl<'db> IntersectionBuilder<'db> {
+    /// Intersect two types without memoizing the pair.
+    pub(crate) fn intersect(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        left: Type<'db>,
+        right: Type<'db>,
+    ) -> Type<'db> {
+        if let Type::Intersection(exclusions) = right
+            && exclusions.positive(db).is_empty()
+            && let Type::Union(union) = left.resolve_type_alias(db)
+            && let Some(result) = Self::subtract_literals(db, env, union, exclusions)
+        {
+            return result;
+        }
+
+        Self::new(db, env)
+            .add_positive(left)
+            .add_positive(right)
+            .build()
+    }
+
+    /// Distribute literal exclusions over a union of built-in literals without allocating
+    /// an intersection builder for every member. A literal either survives intact or becomes
+    /// `Never`. Only `bool` can narrow to a different value, so simplify it with the builder.
+    fn subtract_literals(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        union: UnionType<'db>,
+        exclusions: IntersectionType<'db>,
+    ) -> Option<Type<'db>> {
+        let members = union.elements(db);
+        if !members.iter().all(|ty| ty.is_builtin_literal_or_bool(db)) {
+            return None;
+        }
+
+        // As in `simplify_intersection_pair`, an exclusion compares literal values
+        // independently of promotion and recursion flags.
+        let excluded = exclusions
+            .iter_negative(db)
+            .map(|ty| {
+                let literal = ty.as_literal_value()?;
+                literal.is_concrete_builtin().then_some(literal.kind())
+            })
+            .collect::<Option<FxHashSet<_>>>()?;
+
+        // Structural substitutions can leave duplicate members. Like `extend_distributed`,
+        // deduplicate before narrowing so a duplicate cannot trigger literal widening.
+        let members: FxOrderSet<_> = members.iter().copied().collect();
+        let remaining = members.into_iter().map(|ty| match ty {
+            Type::LiteralValue(literal) if excluded.contains(&literal.kind()) => Type::Never,
+            Type::LiteralValue(_) => ty,
+            _ => Self::new(db, env)
+                .add_positive(ty)
+                .add_positive(Type::Intersection(exclusions))
+                .build(),
+        });
+        Some(UnionType::from_elements(db, env, remaining))
+    }
+
     pub(crate) fn new(db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Self {
         Self {
             db,
@@ -3991,6 +4050,72 @@ mod tests {
         assert!(matches!(negated, Type::Intersection(intersection)
             if intersection.is_simple_negation(&db) && intersection.iter_negative(&db).eq([alias])));
         assert_eq!(negated, alias.negate(&db, &env));
+    }
+
+    #[test]
+    fn literal_subtraction_matches_distribution() {
+        let db = setup_db();
+        let env = db.program_environment();
+
+        // A structural substitution can produce a union with unmerged literals.
+        // Excluding zero must remove both copies regardless of their flags. Excluding
+        // `False` separately narrows the `bool` member and leaves both zeroes to merge.
+        let zero = Type::int_literal(0);
+        let other_zero = Type::from(
+            LiteralValueType::unpromotable(0_i64).with_recursively_defined(RecursivelyDefined::Yes),
+        );
+        let members = [
+            zero,
+            KnownClass::Bool.to_instance(&db, &env),
+            other_zero,
+            Type::int_literal(1),
+        ];
+        let subject = Type::Union(UnionType::new(
+            &db,
+            members.as_slice(),
+            RecursivelyDefined::Yes,
+        ));
+        let false_literal = Type::bool_literal(false);
+        for exclusions in [
+            zero.negate(&db, &env),
+            false_literal.negate(&db, &env),
+            IntersectionBuilder::new(&db, &env)
+                .add_negative(zero)
+                .add_negative(false_literal)
+                .build(),
+            Type::int_literal(2).negate(&db, &env),
+        ] {
+            let expected = IntersectionBuilder::new(&db, &env)
+                .add_positive(subject)
+                .add_positive(exclusions)
+                .build();
+            assert_eq!(
+                IntersectionBuilder::intersect(&db, &env, subject, exclusions),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn literal_subtraction_deduplicates_before_widening() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let limit = i64::try_from(MAX_NON_RECURSIVE_UNION_LITERALS).unwrap();
+        let mut members: Vec<_> = (0..limit).map(Type::int_literal).collect();
+        let expected = UnionType::from_elements(&db, &env, members.iter().copied());
+
+        // Adding even a duplicate to a full literal group would widen it to `int`.
+        members.push(Type::int_literal(0));
+        let subject = Type::Union(UnionType::new(
+            &db,
+            members.into_boxed_slice(),
+            RecursivelyDefined::No,
+        ));
+        let exclusion = Type::int_literal(-1).negate(&db, &env);
+        assert_eq!(
+            IntersectionBuilder::intersect(&db, &env, subject, exclusion),
+            expected
+        );
     }
 
     #[test]
