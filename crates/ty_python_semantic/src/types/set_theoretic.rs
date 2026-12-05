@@ -42,15 +42,27 @@ pub struct UnionType<'db>(UnionElements<'db>);
 // For wide unions, memoizing whole inputs and indexing members in the builder
 // can avoid a quadratic number of pairwise comparisons.
 const WIDE_UNION: usize = 8;
+const MIN_NOMINAL_PREFIX: usize = WIDE_UNION;
 
 impl<'db> UnionElements<'db> {
     /// Distribution often leaves the same members with `Never` in different positions.
-    /// The builder ignores `Never`, so omit it from the key. Even a single survivor
-    /// still needs normalization, for example to expand an alias.
+    /// The builder ignores `Never`, so we can usually omit it from the key. Even
+    /// a single survivor still needs normalization, for example to expand an alias.
     fn from_elements(db: &'db dyn Db, elements: impl Iterator<Item = Type<'db>>) -> Self {
         // Collect before filtering to preserve the iterator's size hint and reuse owned buffers.
         let mut elements = elements.collect::<Vec<_>>();
-        elements.retain(|ty| *ty != Type::Never);
+
+        // Removing `Never` can expose a new nominal prefix or move an existing split
+        // point. Keep the original positions whenever `build` could cache a prefix.
+        let nominal_prefix_len = elements
+            .iter()
+            .filter(|ty| **ty != Type::Never)
+            .take(MIN_NOMINAL_PREFIX)
+            .take_while(|ty| ty.is_nominal_instance())
+            .count();
+        if nominal_prefix_len < MIN_NOMINAL_PREFIX {
+            elements.retain(|ty| *ty != Type::Never);
+        }
         Self::new(db, elements.into_boxed_slice(), RecursivelyDefined::No)
     }
 
@@ -88,7 +100,7 @@ impl<'db> UnionElements<'db> {
         let env = ProgramEnvironment::from_program(program);
         let mut builder = UnionBuilder::new(db, &env).unpack_aliases(unpack_aliases);
         let mut elements = self.elements(db);
-        if elements.len() > WIDE_UNION && !self.recursively_defined(db).is_yes() {
+        if elements.len() > MIN_NOMINAL_PREFIX && !self.recursively_defined(db).is_yes() {
             // A chain of dictionary merges often adds just one new member at each step.
             // Clear the lowest set bit to reuse a shorter input while bounding recursion
             // on a cache miss (e.g. 39 -> 38 -> 36 -> 32).
@@ -1802,6 +1814,10 @@ impl RecursivelyDefined {
 
 #[cfg(test)]
 mod tests {
+    use ruff_db::testing::{
+        assert_function_query_was_not_run_by_name, find_will_execute_event_by_name,
+    };
+
     use super::{RecursivelyDefined, UnionBuilder, UnionElements, UnionType, WIDE_UNION};
     use crate::db::tests::setup_db;
     use crate::types::{KnownClass, LiteralValueType, Type};
@@ -1823,6 +1839,54 @@ mod tests {
 
         let result = UnionType::from_elements(&db, &env, inputs).expect_union();
         assert_eq!(members, result.0);
+    }
+
+    #[test]
+    fn never_does_not_introduce_extra_nominal_prefixes() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let members: Vec<_> = (0..15)
+            .map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)]))
+            .collect();
+
+        // A 16-element input needs no cached prefixes. Dropping Never would
+        // retain separate lists of 14, 12, and 8 members.
+        let inputs = std::iter::once(Type::Never).chain(members.iter().copied());
+        let result = UnionType::from_elements(&db, &env, inputs);
+        assert_eq!(result.expect_union().elements(&db), members);
+
+        // Requesting the first 14 members should still be a cache miss.
+        events_db.clear_salsa_events();
+        UnionType::from_elements(&db, &env, members[..14].iter().copied());
+        let events = events_db.take_salsa_events();
+        assert!(find_will_execute_event_by_name(&db, "normalized", None, &events).is_some());
+    }
+
+    #[test]
+    fn never_preserves_a_reusable_nominal_prefix() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let prefix: Vec<_> = (0..8)
+            .map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)]))
+            .collect();
+
+        // The 12-element input splits after the nominal prefix. Dropping Never
+        // moves the split to 10, where the literals prevent caching the prefix.
+        let suffix = [
+            Type::int_literal(0),
+            Type::int_literal(1),
+            Type::int_literal(2),
+            Type::Never,
+        ];
+        UnionType::from_elements(&db, &env, prefix.iter().copied().chain(suffix));
+
+        events_db.clear_salsa_events();
+        let result = UnionType::from_elements(&db, &env, prefix.iter().copied());
+        assert_eq!(result.expect_union().elements(&db), prefix);
+        let events = events_db.take_salsa_events();
+        assert_function_query_was_not_run_by_name(&db, "normalized", None, &events);
     }
 
     #[test]

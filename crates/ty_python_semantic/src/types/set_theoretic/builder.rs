@@ -44,7 +44,7 @@ use std::hint::cold_path;
 use std::ops::ControlFlow;
 
 use super::generic_gradual_intersections::{GenericIntersection, generic_gradual_intersection};
-use super::{RecursivelyDefined, UnionElements, WIDE_UNION};
+use super::{MIN_NOMINAL_PREFIX, RecursivelyDefined, UnionElements, WIDE_UNION};
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
@@ -1107,7 +1107,7 @@ impl<'db> UnionBuilder<'db> {
     /// and neither complement reduction in `try_build` applies. The result therefore
     /// contains exactly the builder's ordered members, even if only one survived.
     pub(super) fn try_add_nominal_prefix(&mut self, elements: &[Type<'db>]) -> bool {
-        if elements.len() < WIDE_UNION
+        if elements.len() < MIN_NOMINAL_PREFIX
             || !self.elements.is_empty()
             || self.cycle_recovery
             || self.recursively_defined.is_yes()
