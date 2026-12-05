@@ -476,15 +476,36 @@ struct Evaluation<'a, 'db> {
 
     summaries: Outputs<'db>,
     /// Conditions under which a whole suffix leaves the current union unchanged.
-    cache: FxHashMap<(usize, Option<PathState<'db>>), CachedSuffix<'db>>,
+    cache: FxHashMap<(usize, Option<PathState<'db>>), CachedSuffixes<'db>>,
     /// Applications observed to leave the path type unchanged, independent of the union.
     unchanged: FxHashSet<(PathState<'db>, NarrowingOperation<'db>)>,
 }
 
 #[derive(Default)]
-struct CachedSuffix<'db> {
-    pending: Vec<usize>,
-    entries: Vec<Dependencies<'db>>,
+struct CachedSuffixes<'db> {
+    callers: FxHashMap<Vec<usize>, Vec<Dependencies<'db>>>,
+    size: usize,
+}
+
+impl<'db> CachedSuffixes<'db> {
+    fn remember(&mut self, pending: Vec<usize>, dependencies: Dependencies<'db>, limit: usize) {
+        // Different callers can alternate at the same step with the same narrowed type.
+        // Keep their remaining checks separately. A shared alias can have exponentially
+        // many callers, so bound the total number of stored steps for this entry state.
+        let cost = pending.len().max(1);
+        if self.size + cost > limit && !self.callers.contains_key(pending.as_slice()) {
+            self.callers.clear();
+            self.size = 0;
+        }
+        let entries = self.callers.entry(pending).or_insert_with(|| {
+            self.size += cost;
+            Vec::new()
+        });
+        if entries.len() >= limit {
+            entries.clear();
+        }
+        entries.push(dependencies);
+    }
 }
 
 impl<'a, 'db> Evaluation<'a, 'db> {
@@ -610,10 +631,9 @@ impl<'a, 'db> Evaluation<'a, 'db> {
         if let Some(hit) = self
             .cache
             .get(&(step, self.state))
-            .filter(|entry| entry.pending == self.pending)
-            .and_then(|entry| {
-                entry
-                    .entries
+            .and_then(|entry| entry.callers.get(self.pending.as_slice()))
+            .and_then(|entries| {
+                entries
                     .iter()
                     .rev()
                     .find(|deps| deps.matches(&self.operations))
@@ -698,14 +718,10 @@ impl<'a, 'db> Evaluation<'a, 'db> {
                 if let Some(parent) = self.forks.last_mut() {
                     parent.inherit(&fork.dependencies, &self.operations);
                 }
-                // Retain only the last continuation for each entry state. Storing
-                // every caller here could reproduce the entire expanded tree.
-                let entry = self.cache.entry((fork.step, fork.state)).or_default();
-                if entry.pending != fork.suffix || entry.entries.len() >= self.paths.steps.len() {
-                    entry.pending = fork.suffix;
-                    entry.entries.clear();
-                }
-                entry.entries.push(fork.dependencies);
+                self.cache
+                    .entry((fork.step, fork.state))
+                    .or_default()
+                    .remember(fork.suffix, fork.dependencies, self.paths.steps.len());
             }
         }
         false
@@ -871,6 +887,47 @@ mod tests {
     }
 
     #[test]
+    fn alternating_callers_reuse_their_own_remaining_checks() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let one = Type::int_literal(1);
+        let mut paths = Paths::default();
+        let mut check = |ty| paths.push(Step::Apply(NarrowingOperation::Intersection(ty)));
+        let a = check(one);
+        let b = check(Type::object());
+        let left = check(Type::none(db, &env).negate(db, &env));
+        let right = check(Type::int_literal(0).negate(db, &env));
+        let shared = paths.push(Step::Choose(vec![a, b]));
+        let first = paths.push(Step::Then(shared, left));
+        let second = paths.push(Step::Then(shared, right));
+        let root = paths.push(Step::Choose(vec![first, second, first, second]));
+
+        // All paths leave the union unchanged. Each caller has to check its own
+        // tail for both alternatives, but only on its first visit.
+        let mut evaluation = Evaluation::new(&paths, UnionBuilder::new(db, &env));
+        evaluation.apply(db, &env, NarrowingOperation::Intersection(one));
+        evaluation.add_result(one);
+        evaluation.pending.push(root);
+        let mut visits = Vec::new();
+        loop {
+            if let Some(step) = evaluation.pending.pop() {
+                if step == left || step == right {
+                    visits.push(step);
+                }
+                if evaluation.visit(db, &env, step) {
+                    continue;
+                }
+            } else {
+                evaluation.add_result(evaluation.state.unwrap().ty);
+            }
+            if !evaluation.advance(db, &env) {
+                break;
+            }
+        }
+        assert_eq!(visits, [left, left, right, right]);
+    }
+
+    #[test]
     fn duplicate_prefix_inside_a_later_choice() {
         let db = &setup_db();
         let env = db.program_environment();
@@ -925,10 +982,15 @@ mod tests {
             shared.merge_constraint_or(NarrowingConstraint::intersection(*ty));
         }
         shared.share_for_alias(db);
-        let mut either = shared.clone();
-        either.merge_constraint_or(shared);
+        // Nest the shared body so the evaluator caches its exits.
+        let mut wrapper = shared.clone();
+        wrapper.merge_constraint_or(shared);
+        wrapper.share_for_alias(db);
+        let mut either = wrapper.clone();
+        either.merge_constraint_or(wrapper);
         let mut paths = Paths::default();
         let root = paths.build(db, &either, Type::object()).unwrap();
+        assert_eq!(paths.shared.len(), 1);
         let union = UnionBuilder::new(db, &env)
             .cycle_recovery(true)
             .or_recursively_defined(RecursivelyDefined::Yes);

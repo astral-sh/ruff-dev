@@ -72,15 +72,26 @@ impl<'db> Paths<'db> {
 
         // Edges point to earlier steps. Propagate multiplicity once, even when there
         // are exponentially many ways to reach an operation through shared aliases.
-        let mut counts = vec![0u8; self.steps.len()];
-        counts[root] = 1;
+        let mut visits = vec![(0u8, false); self.steps.len()];
+        visits[root].0 = 1;
         let mut seen = FxHashSet::default();
         for (index, step) in self.steps.iter().enumerate().rev() {
-            let count = counts[index];
+            let (count, nested) = visits[index];
             if count == 0 {
                 continue;
             }
-            let mut visit = |child: usize| counts[child] = counts[child].saturating_add(count);
+            // Walk the outermost shared bodies directly so the evaluator can learn
+            // which repeated checks actually affect the narrowed type. Cache exits
+            // for nested sharing, where inlining could expand an exponential tree.
+            let shared = self.shared.contains(&index);
+            if shared && !nested {
+                self.shared.remove(&index);
+            }
+            let mut visit = |child: usize| {
+                let (uses, inside_shared) = &mut visits[child];
+                *uses = uses.saturating_add(count);
+                *inside_shared |= nested || shared;
+            };
             let op = match step {
                 Step::Then(left, right) => {
                     visit(*left);

@@ -2771,6 +2771,32 @@ fn benchmark_overlapping_boolean_prefixes(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[overlapping_boolean_prefixes]", &code);
 }
 
+/// Each override can use the same sequence of exclusions. Calls to `allowed`
+/// from different positions in the final conjunction need different remaining
+/// checks. Remembering only the most recent caller repeats the work for the others.
+fn benchmark_shared_boolean_callers(criterion: &mut Criterion) {
+    const CHECKS: Range<usize> = 0..10;
+
+    let mut code = String::from("def check(x: object, skip: list[bool], override: list[bool]):\n");
+    code.push_str("    valid = x != -1\n");
+    let mut allowed = String::from("valid");
+    for i in CHECKS.rev() {
+        allowed = format!("(skip[{i}] and valid or x != {i} and {allowed})");
+    }
+    writeln!(code, "    allowed = {allowed}").unwrap();
+    for i in CHECKS {
+        writeln!(code, "    ok{i} = allowed or (override[{i}] and x != -1)").unwrap();
+    }
+    let checks = CHECKS.map(|i| format!("ok{i}")).join(" and ");
+    writeln!(
+        code,
+        "    if isinstance(x, float) and {checks}:\n        return x"
+    )
+    .unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[shared_boolean_callers]", &code);
+}
+
 /// Both aliases at each level depend on the same two earlier aliases. Expanding each
 /// reference independently doubles the size of the narrowing constraints at every level.
 fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
@@ -2809,6 +2835,31 @@ fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
     benchmark_micro_case(
         criterion,
         "ty_micro[shared_boolean_aliases_type_guard]",
+        &code,
+    );
+
+    // The second use can revisit every alias while its first use is still active.
+    // Walking all of those bodies directly would expand the entire tree.
+    let mut code = String::from(
+        "def check(x: object):\n    a0 = x != 'a' or x != 'b'\n    b0 = x != 'a' or x != 'c'\n",
+    );
+    for level in 1..=16 {
+        let previous = level - 1;
+        writeln!(
+            code,
+            "    a{level} = a{previous} and b{previous} or x != 'a'"
+        )
+        .unwrap();
+        writeln!(
+            code,
+            "    b{level} = a{previous} and b{previous} or x != 'b'"
+        )
+        .unwrap();
+    }
+    code.push_str("    if isinstance(x, int) and a16 and a16:\n        return x\n");
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[repeated_nested_boolean_aliases]",
         &code,
     );
 }
@@ -3627,6 +3678,7 @@ criterion_group!(
     benchmark_nested_boolean_joins,
     benchmark_repeated_boolean_prefixes,
     benchmark_overlapping_boolean_prefixes,
+    benchmark_shared_boolean_callers,
     benchmark_shared_boolean_aliases,
     benchmark_single_use_boolean_aliases,
     benchmark_repeated_boolean_alias,
