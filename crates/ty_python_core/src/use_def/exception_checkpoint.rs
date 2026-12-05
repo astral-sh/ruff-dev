@@ -103,7 +103,7 @@ pub(crate) struct ExceptionCheckpoints {
     runs: Vec<CheckpointRun>,
     /// Highest pending-reachability ID observed by this handler.
     highest_tip: usize,
-    // Until the first update the run's initial snapshot is also its latest.
+    /// Materialized for comparing the third and subsequent checkpoints of a run.
     latest: Option<Box<FlowSnapshot>>,
 }
 
@@ -117,8 +117,8 @@ struct CheckpointRun {
 
 #[derive(Debug)]
 struct CheckpointUpdate {
-    /// The next checkpoint is on a sibling path and shares this update's predecessor.
-    save_predecessor: bool,
+    /// Coverage comes from the checkpoint before the preceding update.
+    is_sibling: bool,
     state: ExceptionCheckpointSnapshot,
     reachability: ScopedReachabilityConstraintId,
     checkpoint_flow: ScopedReachabilityConstraintId,
@@ -131,12 +131,10 @@ impl ExceptionCheckpoints {
         let highest_tip = self.highest_tip;
         self.highest_tip = highest_tip.max(builder.pending_reachability.current.index());
         if let Some(run) = self.runs.last_mut()
-            && let Some(update) = run.update(builder, self.latest.as_deref(), highest_tip)
+            && let Some(update) = run.update(builder, &mut self.latest, highest_tip)
         {
             if let Some(latest) = &mut self.latest {
                 latest.apply_update(&update);
-            } else {
-                self.latest = Some(Box::new(builder.snapshot()));
             }
             run.updates.push(update);
             return;
@@ -152,12 +150,11 @@ impl ExceptionCheckpoints {
 
 impl CheckpointRun {
     fn update(
-        &mut self,
+        &self,
         builder: &UseDefMapBuilder<'_>,
-        latest: Option<&FlowSnapshot>,
+        latest: &mut Option<Box<FlowSnapshot>>,
         highest_tip: usize,
     ) -> Option<CheckpointUpdate> {
-        let previous = latest.unwrap_or(&self.first);
         // Pending IDs are append-only. No earlier checkpoint in this handler has
         // a tip above `highest_tip`. Across all pushes we visit each new ID at most once.
         let pending = &builder.pending_reachability;
@@ -165,30 +162,43 @@ impl CheckpointRun {
         while ancestor.index() > highest_tip {
             ancestor = pending.constraints[ancestor].parent;
         }
-        if ancestor == previous.pending_reachability {
-            return CheckpointUpdate::between(previous, builder);
-        }
-
         // A guard like `if err: raise ValueError(err)` can contribute one checkpoint
         // on the failing arm. Its sibling continues at the fork. For more distant
         // ancestors, start a full run and let `checkpoint_coverage` find the ancestor.
-        let (arm, earlier) = self.updates.split_last_mut()?;
-        let before_arm = earlier
-            .last()
-            .map_or(self.first.pending_reachability, |update| {
-                update.pending_reachability
-            });
-        if ancestor != before_arm {
-            return None;
+        let tip = |updates: &[CheckpointUpdate]| {
+            updates
+                .last()
+                .map_or(self.first.pending_reachability, |update| {
+                    update.pending_reachability
+                })
+        };
+        let arm = if ancestor == tip(&self.updates) {
+            None
+        } else {
+            let (arm, earlier) = self.updates.split_last()?;
+            if ancestor != tip(earlier) {
+                return None;
+            }
+            Some(arm)
+        };
+
+        // The first snapshot and its update suffice for a two-checkpoint run.
+        // Reconstruct the second only if we need it to compute another update.
+        if let [second] = self.updates.as_slice() {
+            let mut snapshot = Box::new(self.first.clone());
+            snapshot.apply_update(second);
+            *latest = Some(snapshot);
         }
-        let update = CheckpointUpdate::between(previous, builder)?;
-        arm.save_predecessor = true;
-        Some(update)
+        CheckpointUpdate::between(latest.as_deref().unwrap_or(&self.first), builder, arm)
     }
 }
 
 impl CheckpointUpdate {
-    fn between(previous: &FlowSnapshot, current: &UseDefMapBuilder<'_>) -> Option<Self> {
+    fn between(
+        previous: &FlowSnapshot,
+        current: &UseDefMapBuilder<'_>,
+        arm: Option<&Self>,
+    ) -> Option<Self> {
         fn changed<'a, I: Idx + Into<ScopedPlaceId>>(
             previous: &IndexSlice<I, PendingPlaceState>,
             current: &'a IndexSlice<I, PendingPlaceState>,
@@ -218,14 +228,27 @@ impl CheckpointUpdate {
             &current.member_states,
             &mut changes,
         );
-        let count = current.symbol_states.len() + current.member_states.len();
-        if changes.len() * size_of::<(ScopedPlaceId, PendingPlaceState)>()
-            >= count * size_of::<PendingPlaceState>()
+        // A sibling can undo most of the preceding arm's writes. When starting
+        // a new run would release `latest`, two large deltas can cost more than
+        // the full snapshot they replace.
+        let (stored_changes, places) = if let Some(arm) = arm {
+            (
+                changes.len() + arm.places.len(),
+                previous.symbol_states.len() + previous.member_states.len(),
+            )
+        } else {
+            (
+                changes.len(),
+                current.symbol_states.len() + current.member_states.len(),
+            )
+        };
+        if stored_changes * size_of::<(ScopedPlaceId, PendingPlaceState)>()
+            >= places * size_of::<PendingPlaceState>()
         {
             return None;
         }
         Some(Self {
-            save_predecessor: false,
+            is_sibling: arm.is_some(),
             state: current.checkpoint_state.snapshot(),
             reachability: current.reachability,
             checkpoint_flow: current.checkpoint_flow,
@@ -298,27 +321,28 @@ impl UseDefMapBuilder<'_> {
                 }
                 normal_exit = Some(self.restore(snapshot.clone()));
             } else {
-                self.merge_checkpoint(&snapshot, covered.as_ref());
+                self.merge_checkpoint(&snapshot, covered.as_ref(), false);
             }
-            let mut fork = None;
-            for (offset, update) in run.updates.into_iter().enumerate() {
-                // Reconstruct in source order. A sibling needs the same coverage
-                // as a full checkpoint compared with the snapshot at its fork.
-                let parent = fork.take();
-                if update.save_predecessor && self.can_cover_checkpoints() {
-                    fork = Some(snapshot.clone());
-                }
-                snapshot.apply_update(&update);
+            let mut sibling_coverage = CheckpointCoverage::default();
+            let mut updates = run.updates.into_iter().enumerate().peekable();
+            while let Some((offset, update)) = updates.next() {
                 if self.can_cover_checkpoints() {
-                    if let Some(parent) = parent {
-                        covered = Some(CheckpointCoverage::between(&parent, &snapshot));
+                    let mask = covered.get_or_insert_default();
+                    if update.is_sibling {
+                        std::mem::swap(mask, &mut sibling_coverage);
                     } else {
-                        covered.get_or_insert_default().reset(&snapshot, &update);
+                        mask.reset(&snapshot, &update);
+                    }
+                    if let Some((_, next)) = updates.peek()
+                        && next.is_sibling
+                    {
+                        sibling_coverage.reset_for_sibling(&snapshot, &update, next);
                     }
                 } else {
                     covered = None;
                 }
-                self.merge_checkpoint(&snapshot, covered.as_ref());
+                snapshot.apply_update(&update);
+                self.merge_checkpoint(&snapshot, covered.as_ref(), index == 0 && offset == 0);
                 if self.can_cover_checkpoints() {
                     coverage.prepare(index, offset + 1, &snapshot, later);
                 }
@@ -327,8 +351,14 @@ impl UseDefMapBuilder<'_> {
         normal_exit
     }
 
-    fn merge_checkpoint(&mut self, snapshot: &FlowSnapshot, covered: Option<&CheckpointCoverage>) {
-        let branch = self.start_merge(snapshot);
+    fn merge_checkpoint(
+        &mut self,
+        snapshot: &FlowSnapshot,
+        covered: Option<&CheckpointCoverage>,
+        from_first_checkpoint: bool,
+    ) {
+        let mut branch = self.start_merge(snapshot);
+        branch.from_first_checkpoint = from_first_checkpoint;
         self.finish_merge(
             branch,
             snapshot.checkpoint_flow,
@@ -347,16 +377,48 @@ impl UseDefMapBuilder<'_> {
 
 impl CheckpointCoverage {
     /// The preceding checkpoint covers exactly the places omitted from the update.
-    fn reset(&mut self, snapshot: &FlowSnapshot, update: &CheckpointUpdate) {
-        self.symbols.resize(snapshot.symbol_states.len(), true);
+    fn reset(&mut self, previous: &FlowSnapshot, update: &CheckpointUpdate) {
+        self.symbols.resize(previous.symbol_states.len(), true);
         self.symbols.fill(true);
-        self.members.resize(snapshot.member_states.len(), true);
+        self.members.resize(previous.member_states.len(), true);
         self.members.fill(true);
         for (place, _) in &update.places {
-            match place {
-                ScopedPlaceId::Symbol(id) => self.symbols.set(id.index(), false),
-                ScopedPlaceId::Member(id) => self.members.set(id.index(), false),
-            }
+            self.set(*place, false);
+        }
+    }
+
+    /// Compute coverage while the snapshot at the fork is still available. The
+    /// arm's changes carry over unless the sibling updates the place again,
+    /// possibly restoring the exact state from the fork.
+    fn reset_for_sibling(
+        &mut self,
+        fork: &FlowSnapshot,
+        arm: &CheckpointUpdate,
+        sibling: &CheckpointUpdate,
+    ) {
+        self.reset(fork, arm);
+        for (place, state) in &sibling.places {
+            let previous = match *place {
+                ScopedPlaceId::Symbol(id) => fork.symbol_states.get(id),
+                ScopedPlaceId::Member(id) => fork.member_states.get(id),
+            };
+            self.set(
+                *place,
+                previous.is_some_and(|old| old.shares_state_with(state)),
+            );
+        }
+    }
+
+    fn set(&mut self, place: ScopedPlaceId, covered: bool) {
+        let (mask, index) = match place {
+            ScopedPlaceId::Symbol(id) => (&mut self.symbols, id.index()),
+            ScopedPlaceId::Member(id) => (&mut self.members, id.index()),
+        };
+        // Each update includes new places in table order.
+        if index == mask.len() {
+            mask.push(covered);
+        } else {
+            mask.set(index, covered);
         }
     }
 }

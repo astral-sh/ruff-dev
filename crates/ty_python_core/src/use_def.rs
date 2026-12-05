@@ -2533,6 +2533,7 @@ struct PendingBranch {
     tip: PendingReachabilityId,
     joined: PendingReachabilityId,
     last_fork: PendingReachabilityId,
+    from_first_checkpoint: bool,
 }
 
 impl PendingReachability {
@@ -2609,6 +2610,7 @@ impl PendingReachability {
             tip,
             joined,
             last_fork,
+            from_first_checkpoint: false,
         }
     }
 
@@ -2671,28 +2673,41 @@ impl PendingReachability {
         // A covered place either still shares its state or was already merged at this
         // tip, so there are no new gates to apply. If either arena fills, resume
         // visiting every place, including places missing from the incoming branch.
+        // For the first update, every covered place in the mask still shares
+        // the state just restored from the first checkpoint, even across tips.
         // Searching the mask only pays when we can skip most of the table.
         let mut remaining = covered.filter(|mask| {
-            branch.tip == branch.joined && mask.count_zeros() * 2 < current_states.len()
+            (branch.tip == branch.joined || branch.from_first_checkpoint)
+                && mask.count_zeros() * 2 < current_states.len()
         });
         let mut current_states = current_states.iter_mut().enumerate();
         loop {
-            let skip = if let Some(mask) = remaining
+            if let Some(mask) = remaining
                 && !reachability_constraints.is_saturated()
                 && !narrowing_constraints.is_saturated()
             {
-                let Some(skip) = mask.first_zero() else {
-                    break;
+                let skip = match mask.first_zero() {
+                    Some(skip) => {
+                        remaining = Some(&mask[skip + 1..]);
+                        skip
+                    }
+                    None if branch.tip == branch.joined => break,
+                    // Places discovered after both checkpoints have no incoming
+                    // state. They still need to resume at the new join.
+                    None => {
+                        remaining = None;
+                        mask.len()
+                    }
                 };
-                remaining = Some(&mask[skip + 1..]);
-                skip
-            } else {
-                0
-            };
-            let Some((index, current)) = current_states.nth(skip) else {
+                if skip > 0 {
+                    current_states.nth(skip - 1);
+                    branch_states.nth(skip - 1);
+                }
+            }
+            let Some((index, current)) = current_states.next() else {
                 break;
             };
-            let incoming = branch_states.nth(skip);
+            let incoming = branch_states.next();
 
             // Both paths lead to the same place. Its pending gates now
             // include the joined branch, so its state can remain shared.
