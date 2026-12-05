@@ -733,6 +733,18 @@ pub struct EnumExclusions {
 }
 
 impl EnumExclusions {
+    pub(super) fn names<'db>(
+        &self,
+        db: &'db dyn Db,
+        class: EnumClassLiteral<'db>,
+    ) -> impl Iterator<Item = &'db Name> {
+        let members = class.member_names(db);
+        self.ranges
+            .iter()
+            .flat_map(|&(start, end)| start..end)
+            .map(move |index| &members[index])
+    }
+
     /// Iterate the gaps before, between and after the excluded ranges.
     pub(super) fn remaining_indices(
         &self,
@@ -761,6 +773,26 @@ impl EnumExclusions {
             covered = covered.max(end);
         }
         covered == member_count
+    }
+
+    /// Intersect exclusions indexed in the same declaration order.
+    pub(super) fn intersection(&self, other: &Self) -> Self {
+        if self.ranges.is_empty() {
+            return Self::default();
+        }
+        let mut shared = Self::default();
+        let mut covered = 0;
+        for &(start, end) in self.ranges.iter().merge(&other.ranges) {
+            // Ranges from the same set never overlap, so any earlier range covering
+            // this start belongs to the other set.
+            if start < covered {
+                let shared_end = end.min(covered);
+                shared.ranges.push((start, shared_end));
+                shared.len += shared_end - start;
+            }
+            covered = covered.max(end);
+        }
+        shared
     }
 
     fn contains(&self, index: usize) -> bool {
@@ -849,15 +881,6 @@ impl<'db> EnumComplementType<'db> {
         }
         let rest: FxOrderSet<Type<'db>> = rest.into_iter().collect();
         Some(Self::new(db, enum_class_literal, exclusions, rest))
-    }
-
-    pub(super) fn excluded_names(self, db: &'db dyn Db) -> impl Iterator<Item = &'db Name> {
-        let members = self.enum_class_literal(db).member_names(db);
-        self.exclusions(db)
-            .ranges
-            .iter()
-            .flat_map(|&(start, end)| start..end)
-            .map(move |index| &members[index])
     }
 
     pub(super) fn excludes_name(self, db: &'db dyn Db, name: &Name) -> bool {
@@ -1116,7 +1139,7 @@ impl<'db> EnumComplementType<'db> {
         positive.extend(self.rest(db).iter().copied());
 
         let mut negative = NegativeIntersectionElements::default();
-        for name in self.excluded_names(db) {
+        for name in self.exclusions(db).names(db, self.enum_class_literal(db)) {
             negative.insert(Type::enum_literal(EnumLiteralType::new(
                 db,
                 self.enum_class_literal(db),
@@ -2424,6 +2447,7 @@ mod tests {
             let remaining = (0..MEMBER_COUNT).filter(|member| left_mask & (1 << member) == 0);
             assert!(left.remaining_indices(MEMBER_COUNT).eq(remaining));
             for (right_mask, right) in sets.iter().enumerate() {
+                assert_eq!(left.intersection(right), sets[left_mask & right_mask]);
                 assert_eq!(
                     left.covers_all_with(right, MEMBER_COUNT),
                     left_mask | right_mask == all
