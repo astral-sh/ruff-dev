@@ -48,15 +48,17 @@ use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
+use crate::types::typed_dict::SynthesizedTypedDictKind;
 use crate::types::visitor::any_over_type;
 use crate::types::{
     BytesLiteralType, ClassLiteral, ClassType, EnumLiteralType, IntersectionType,
     KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueType, LiteralValueTypeKind,
-    NegativeIntersectionElements, StringLiteralType, SubclassOfInner, SubclassOfType, Type,
-    TypePair, TypeVarBoundOrConstraints, UnionType,
+    NegativeIntersectionElements, SpecialFormType, StringLiteralType, SubclassOfInner,
+    SubclassOfType, Type, TypePair, TypeVarBoundOrConstraints, TypedDictType, UnionType,
 };
 use crate::{Db, FxIndexSet, FxOrderMap, FxOrderSet, ProgramEnvironment};
 use itertools::Itertools;
+use ruff_python_ast::name::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -2331,6 +2333,89 @@ enum IntersectionSimplification {
     Disjoint,
 }
 
+/// A required string literal field can distinguish this variant from other `TypedDict`s.
+/// Restrict this shortcut to direct subclasses so a nominal subtype check cannot take
+/// precedence over the field types. Track each class separately so that an edit to its tag
+/// invalidates the result and a cycle through its annotations falls back to the usual checks.
+#[salsa::tracked(returns(ref), cycle_result=|_, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+fn typed_dict_tag<'db>(
+    db: &'db dyn Db,
+    class: ClassType<'db>,
+) -> Option<(Name, StringLiteralType<'db>)> {
+    let ClassType::NonGeneric(ClassLiteral::Static(literal)) = class else {
+        return None;
+    };
+    let [Type::SpecialForm(SpecialFormType::TypedDict(_))] = literal.explicit_bases(db) else {
+        return None;
+    };
+    TypedDictType::Class(class)
+        .items(db)
+        .iter()
+        .find_map(|(name, field)| {
+            if !field.is_required() {
+                return None;
+            }
+            let tag = field.declared_ty.as_string_literal()?;
+            Some((name.clone(), tag))
+        })
+}
+
+/// Avoid caching a relation for every pair of variants when the tags alone decide it.
+fn simplify_tagged_intersection<'db>(
+    db: &'db dyn Db,
+    first: ClassType<'db>,
+    second: TypedDictType<'db>,
+    polarity: IntersectionPolarity,
+) -> Option<IntersectionSimplification> {
+    match second {
+        TypedDictType::Class(other) => {
+            if first == other {
+                return None;
+            }
+            let (name, tag) = typed_dict_tag(db, first).as_ref()?;
+            let (other_name, other_tag) = typed_dict_tag(db, other).as_ref()?;
+            if name != other_name || tag == other_tag {
+                return None;
+            }
+            Some(match polarity {
+                IntersectionPolarity::Positive => IntersectionSimplification::Disjoint,
+                IntersectionPolarity::Mixed => IntersectionSimplification::SecondRedundant,
+                IntersectionPolarity::Negative => IntersectionSimplification::Unchanged,
+            })
+        }
+        TypedDictType::Synthesized(constraint) => {
+            // A comparison like `event["kind"] == "start"` excludes a schema with just
+            // one optional read-only field. It accepts every other key and places no
+            // restrictions on mutability. A required tag either satisfies it or rules it out.
+            if !matches!(polarity, IntersectionPolarity::Mixed)
+                || constraint.kind(db) != SynthesizedTypedDictKind::Schema
+                || !constraint.openness(db).is_implicitly_open()
+                || constraint.items(db).len() != 1
+            {
+                return None;
+            }
+            let (name, tag) = typed_dict_tag(db, first).as_ref()?;
+            let field = constraint.items(db).get(name)?;
+            if field.is_required() || !field.is_read_only() {
+                return None;
+            }
+            let tags = match field.declared_ty {
+                Type::Union(union) => union.elements(db),
+                _ => std::slice::from_ref(&field.declared_ty),
+            };
+            let mut excluded = false;
+            for candidate in tags {
+                excluded |= candidate.as_string_literal()? == *tag;
+            }
+            Some(if excluded {
+                IntersectionSimplification::Disjoint
+            } else {
+                IntersectionSimplification::SecondRedundant
+            })
+        }
+    }
+}
+
 fn simplify_intersection_pair<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -2338,6 +2423,12 @@ fn simplify_intersection_pair<'db>(
     second: Type<'db>,
     polarity: IntersectionPolarity,
 ) -> IntersectionSimplification {
+    if let (Type::TypedDict(TypedDictType::Class(first)), Type::TypedDict(second)) = (first, second)
+        && let Some(result) = simplify_tagged_intersection(db, first, second, polarity)
+    {
+        return result;
+    }
+
     // Built-in literal values have no inference dependencies, so these simplifications cannot
     // participate in a cycle and do not need an interned pair or a tracked relation query.
     if let (Type::LiteralValue(first), Type::LiteralValue(second)) = (first, second)
@@ -3399,6 +3490,7 @@ mod tests {
     use crate::types::enums::enum_member_literals;
     use crate::types::tuple::TupleType;
     use crate::types::type_alias::TypeAliasType;
+    use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictSchema, TypedDictType};
     use crate::types::{
         BoundTypeVarInstance, BytesLiteralType, KnownClass, KnownInstanceType, LiteralValueType,
         LiteralValueTypeKind, Signature, StringLiteralType, Truthiness, TypePair,
@@ -4026,6 +4118,12 @@ mod tests {
 
         for &first in &literals {
             for &second in &literals {
+                assert_eq!(
+                    IntersectionType::from_two_elements(db, &env, first, second),
+                    IntersectionBuilder::new(db, &env)
+                        .positive_elements([first, second])
+                        .build(),
+                );
                 for polarity in [
                     IntersectionPolarity::Positive,
                     IntersectionPolarity::Negative,
@@ -4036,6 +4134,75 @@ mod tests {
                         simplify_intersection_pair_impl(
                             db,
                             TypePair::new(db, env.program(db), first, second),
+                            polarity,
+                        ),
+                        "{first:?}, {second:?}, {polarity:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tagged_intersection_simplification_matches_relations() {
+        let mut db = setup_db();
+        db.write_dedented(
+            "/src/a.py",
+            r#"
+            from typing import Literal, TypedDict
+            class Start(TypedDict):
+                kind: Literal["start"]
+                value: int
+            class Stop(TypedDict):
+                kind: Literal["stop"]
+                reason: str
+            class Optional(TypedDict, total=False):
+                kind: Literal["stop"]
+            start: Start
+            stop: Stop
+            optional: Optional
+            "#,
+        )
+        .unwrap();
+        let env = db.program_environment();
+        let file = ruff_db::files::system_path_to_file(&db, "/src/a.py").unwrap();
+        let module = ProgramFile::new(&db, file, env.program(&db));
+        let get = |name| global_symbol(&db, module, name).place.expect_type();
+        let start = get("start");
+        let stop = get("stop");
+        let optional = get("optional");
+        let has_tag = |name| {
+            get(name)
+                .as_typed_dict()
+                .and_then(TypedDictType::defining_class)
+                .is_some_and(|class| super::typed_dict_tag(&db, class).is_some())
+        };
+        assert!(has_tag("start"));
+        assert!(!has_tag("optional"));
+
+        // A subscript comparison excludes a synthesized schema with a single
+        // optional, read-only field. Check both a single excluded tag and a union.
+        let exclude = |ty| {
+            let field = TypedDictFieldBuilder::new(ty).read_only(true).build();
+            Type::TypedDict(TypedDictType::from_schema_items(
+                &db,
+                TypedDictSchema::from_iter([(Name::from("kind"), field)]),
+            ))
+        };
+        let tag = Type::string_literal(&db, "start");
+        let tags = UnionType::from_elements(&db, &env, [tag, Type::string_literal(&db, "pause")]);
+        for first in [start, stop, optional] {
+            for second in [start, stop, optional, exclude(tag), exclude(tags)] {
+                for polarity in [
+                    IntersectionPolarity::Positive,
+                    IntersectionPolarity::Negative,
+                    IntersectionPolarity::Mixed,
+                ] {
+                    assert_eq!(
+                        simplify_intersection_pair(&db, &env, first, second, polarity),
+                        simplify_intersection_pair_impl(
+                            &db,
+                            TypePair::new(&db, env.program(&db), first, second),
                             polarity,
                         ),
                         "{first:?}, {second:?}, {polarity:?}",

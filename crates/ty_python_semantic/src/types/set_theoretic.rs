@@ -1372,6 +1372,17 @@ impl<'db> IntersectionType<'db> {
                 .build()
         }
 
+        // Matching a literal pattern against each tag in a union of `TypedDict`s can
+        // otherwise intern a pair for every two distinct tags. Their intersection is
+        // empty regardless of promotability or which one came first.
+        if let (Type::LiteralValue(a), Type::LiteralValue(b)) = (a, b)
+            && a.is_concrete_builtin()
+            && b.is_concrete_builtin()
+            && a.kind() != b.kind()
+        {
+            return Type::Never;
+        }
+
         intersection_from_two_elements(db, TypePair::new(db, env.program(db), a, b))
     }
 
