@@ -2871,21 +2871,44 @@ fn benchmark_disjoint_membership_exclusions(criterion: &mut Criterion) {
 }
 
 /// Each clause can fail because `x` is `None` or because it differs from the literal.
-/// Distributing these alternatives gives 2^14 conjunctions at the final return.
 fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
-    let condition = (0..14)
-        .map(|i| format!(r#"(x is not None and x == "s{i}")"#))
-        .join(" or ");
+    let condition = |n| {
+        (0..n)
+            .map(|i| format!(r#"(x is not None and x == "s{i}")"#))
+            .join(" or ")
+    };
+
+    // Distributing these alternatives gives 2^14 conjunctions at the final return.
     let code = format!(
         "
         def select(x: str | None):
-            if {condition}:
+            if {}:
                 return x
             return x
-        "
+        ",
+        condition(14)
     );
-
     benchmark_micro_case(criterion, "ty_micro[repeated_boolean_guard]", &code);
+
+    // Each read at the final return combines the guarded comparisons with earlier exclusions.
+    let code = format!(
+        r#"
+        def flags(x: str | None):
+            reserved = x == "s0" or x == "s1" or x == "s2" or x == "s3"
+            known = {}
+            if reserved:
+                return
+            if known:
+                return
+            return x == "a", x == "b", x == "c", x == "d"
+        "#,
+        condition(12)
+    );
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[repeated_boolean_guard_composed]",
+        &code,
+    );
 }
 
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
