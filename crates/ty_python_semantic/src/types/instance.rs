@@ -415,6 +415,22 @@ impl<'db> NominalInstanceType<'db> {
         }
     }
 
+    /// The covariant return type of a native coroutine. Other awaitables can
+    /// define their own `__await__` and need the regular member lookup.
+    pub(super) fn coroutine_return_type(self, db: &'db dyn Db) -> Option<Type<'db>> {
+        let NominalInstanceInner::NonTuple(class) = self.0 else {
+            return None;
+        };
+        let class = class.class(db);
+        if !class.is_known(db, KnownClass::CoroutineType) {
+            return None;
+        }
+        let [_, _, return_type] = class.specialization(db)?.types(db) else {
+            return None;
+        };
+        Some(*return_type)
+    }
+
     /// If this is a specialized instance of `slice`, returns a [`SliceLiteral`] describing it.
     /// Otherwise returns `None`.
     ///

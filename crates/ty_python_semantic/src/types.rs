@@ -9110,6 +9110,17 @@ impl<'db> Type<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Result<Type<'db>, AwaitError<'db>> {
+        // For native coroutines, the generator returned by `__await__` has
+        // exactly the coroutine's return type. Project it before building
+        // unions of bound methods and specialized generators.
+        if let Type::Union(union) = self
+            && let Some(result) = union.try_map(db, env, |element| {
+                element.as_nominal_instance()?.coroutine_return_type(db)
+            })
+        {
+            return Ok(result);
+        }
+
         let await_result = self.try_call_dunder(
             db,
             env,

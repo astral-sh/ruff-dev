@@ -1676,6 +1676,18 @@ impl<'db> UnionBuilder<'db> {
                     continue;
                 }
 
+                // Async calls wrap every result in the same class. Its return
+                // type is covariant, so unrelated result classes also rule
+                // out redundancy between the coroutines.
+                if let (Type::NominalInstance(left), Type::NominalInstance(right)) =
+                    (ty, element_type)
+                    && let Some(Type::NominalInstance(left)) = left.coroutine_return_type(db)
+                    && let Some(Type::NominalInstance(right)) = right.coroutine_return_type(db)
+                    && left.has_unrelated_class(db, right)
+                {
+                    continue;
+                }
+
                 // Narrowing a union of classes can add the same exclusions to every
                 // alternative. Neither side can restore a shared exclusion. If each
                 // also requires a nominal bound the other lacks, neither subsumes the

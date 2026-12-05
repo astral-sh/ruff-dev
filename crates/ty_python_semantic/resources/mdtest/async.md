@@ -12,6 +12,30 @@ async def main():
     reveal_type(result)  # revealed: int
 ```
 
+## Async methods on a union of receivers
+
+```py
+from typing import Generator
+
+class A:
+    async def fetch(self) -> "A":
+        return self
+
+class B:
+    async def fetch(self) -> "B":
+        return self
+
+class Custom:
+    def __await__(self) -> Generator[int, None, str]:
+        yield 1
+        return "done"
+
+async def handle(item: A | B, flag: bool):
+    reveal_type(await item.fetch())  # revealed: A | B
+    mixed = item.fetch() if flag else Custom()
+    reveal_type(await mixed)  # revealed: A | B | str
+```
+
 ## Generic `async` functions
 
 ```py
