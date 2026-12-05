@@ -60,7 +60,18 @@ enum NarrowingConstraintKind<'db> {
     Intersection(NarrowingOperation<'db>),
     Replacement(Type<'db>),
     Combined(Box<CombinedNarrowingConstraint<'db>>),
-    Alias(AliasedConstraint<'db>),
+    Alias(AliasedConstraint<'db>, ConstraintForm),
+}
+
+/// Track these properties as we merge operands so we can simplify a constraint
+/// without walking its tree or expanding shared aliases.
+#[derive(Hash, PartialEq, Debug, Eq, Clone, Copy, get_size2::GetSize, salsa::SalsaValue)]
+enum ConstraintForm {
+    /// Only intersections joined by `and`.
+    PureConjunction,
+    /// Every path replaces the incoming type at least once.
+    ReplacesSubject,
+    Other,
 }
 
 /// If two aliases both refer to the previous pair of aliases, inlining their constraints
@@ -70,9 +81,6 @@ enum NarrowingConstraintKind<'db> {
 struct AliasedConstraint<'db> {
     #[returns(copy)]
     op: BoolOp,
-    /// Cache this so checking an enclosing alias never has to walk a shared subtree.
-    #[returns(copy)]
-    is_pure_conjunction: bool,
     #[returns(deref)]
     operands: Box<[NarrowingConstraint<'db>]>,
 }
@@ -82,6 +90,7 @@ impl get_size2::GetSize for AliasedConstraint<'_> {}
 #[derive(Hash, PartialEq, Debug, Eq, Clone, get_size2::GetSize, salsa::SalsaValue)]
 struct CombinedNarrowingConstraint<'db> {
     op: BoolOp,
+    form: ConstraintForm,
     operands: Vec<NarrowingConstraint<'db>>,
 }
 
@@ -108,36 +117,26 @@ impl<'db> NarrowingConstraint<'db> {
         Self(NarrowingConstraintKind::Replacement(ty))
     }
 
-    fn is_pure_conjunction(&self, db: &'db dyn Db) -> bool {
+    fn form(&self) -> ConstraintForm {
         match &self.0 {
-            NarrowingConstraintKind::Intersection(_) => true,
-            NarrowingConstraintKind::Replacement(_) => false,
-            NarrowingConstraintKind::Alias(alias) => alias.is_pure_conjunction(db),
-            NarrowingConstraintKind::Combined(combined) => {
-                combined.op == BoolOp::And
-                    && combined
-                        .operands
-                        .iter()
-                        .all(|operand| operand.is_pure_conjunction(db))
-            }
+            NarrowingConstraintKind::Intersection(_) => ConstraintForm::PureConjunction,
+            NarrowingConstraintKind::Replacement(_) => ConstraintForm::ReplacesSubject,
+            NarrowingConstraintKind::Alias(_, form) => *form,
+            NarrowingConstraintKind::Combined(combined) => combined.form,
         }
     }
 
     fn operands(&self, db: &'db dyn Db) -> &[Self] {
         match &self.0 {
-            NarrowingConstraintKind::Alias(alias) => alias.operands(db),
+            NarrowingConstraintKind::Alias(alias, _) => alias.operands(db),
             NarrowingConstraintKind::Combined(combined) => &combined.operands,
             _ => &[],
         }
     }
 
     pub(super) fn share_for_alias(&mut self, db: &'db dyn Db) {
-        if !matches!(self.0, NarrowingConstraintKind::Combined(_)) {
-            return;
-        }
-        let is_pure_conjunction = self.is_pure_conjunction(db);
         while let NarrowingConstraintKind::Combined(combined) = &mut self.0 {
-            if is_pure_conjunction {
+            if combined.form == ConstraintForm::PureConjunction {
                 // A conjunction applies each operation only on its first occurrence.
                 // Reuse A in A and A, and the larger operand in A and (A and B) or
                 // (A and B) and B. Alternatives and replacements can change how often
@@ -158,12 +157,12 @@ impl<'db> NarrowingConstraint<'db> {
                     continue;
                 }
             }
-            self.0 = NarrowingConstraintKind::Alias(AliasedConstraint::new(
+            let alias = AliasedConstraint::new(
                 db,
                 combined.op,
-                is_pure_conjunction,
                 std::mem::take(&mut combined.operands).into_boxed_slice(),
-            ));
+            );
+            self.0 = NarrowingConstraintKind::Alias(alias, combined.form);
         }
     }
 
@@ -173,11 +172,7 @@ impl<'db> NarrowingConstraint<'db> {
     }
 
     pub(super) fn and_assign(&mut self, other: Self) {
-        if matches!(other.0, NarrowingConstraintKind::Replacement(_)) {
-            *self = other;
-        } else {
-            self.merge(BoolOp::And, other);
-        }
+        self.merge(BoolOp::And, other);
     }
 
     pub(super) fn merge_constraint_or(&mut self, other: Self) {
@@ -187,6 +182,22 @@ impl<'db> NarrowingConstraint<'db> {
     /// Flatten left-associative runs so long conditions stay shallow. Keep the grouping
     /// of a nested right operand when it determines which replacement paths are distinct.
     fn merge(&mut self, op: BoolOp, mut other: Self) {
+        let form = match (op, self.form(), other.form()) {
+            (BoolOp::And, _, ConstraintForm::ReplacesSubject) => {
+                // A later replacement discards all earlier checks on this place.
+                *self = other;
+                return;
+            }
+            (BoolOp::And, ConstraintForm::PureConjunction, ConstraintForm::PureConjunction) => {
+                ConstraintForm::PureConjunction
+            }
+            (BoolOp::And, ConstraintForm::ReplacesSubject, _)
+            | (BoolOp::Or, ConstraintForm::ReplacesSubject, ConstraintForm::ReplacesSubject) => {
+                ConstraintForm::ReplacesSubject
+            }
+            _ => ConstraintForm::Other,
+        };
+
         // Repeating an intersection directly never changes an ordered conjunction.
         // Drop it here so successive reads can reuse the same narrowing input. Repeated
         // replacements, or intersections separated by a replacement, can still matter.
@@ -196,6 +207,7 @@ impl<'db> NarrowingConstraint<'db> {
             if !matches!(other.0, NarrowingConstraintKind::Intersection(_))
                 || left.operands.last() != Some(&other)
             {
+                left.form = form;
                 left.operands.push(other);
             }
             return;
@@ -210,6 +222,7 @@ impl<'db> NarrowingConstraint<'db> {
             {
                 // Prepending an intersection cannot introduce another replacement.
                 if right.operands.first() != Some(self) {
+                    right.form = form;
                     right.operands.insert(0, self.clone());
                 }
                 *self = other;
@@ -220,6 +233,7 @@ impl<'db> NarrowingConstraint<'db> {
         *self = Self(NarrowingConstraintKind::Combined(Box::new(
             CombinedNarrowingConstraint {
                 op,
+                form,
                 operands: vec![left, other],
             },
         )));
@@ -240,8 +254,24 @@ impl<'db> NarrowingConstraint<'db> {
             {
                 self.apply_uncached(db, env, subject)
             }
-            _ => NarrowingInput::new(db, env.program(db), subject, self).evaluate(db),
+            _ => self.input(db, env, subject).evaluate(db),
         }
+    }
+
+    fn input(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        subject: Type<'db>,
+    ) -> NarrowingInput<'db> {
+        // For example, `guard_a(x) or guard_b(x)` with two TypeGuards produces
+        // the same result for every incoming type. Use one cache key for them all.
+        let subject = if self.form() == ConstraintForm::ReplacesSubject {
+            Type::Never
+        } else {
+            subject
+        };
+        NarrowingInput::new(db, env.program(db), subject, self)
     }
 
     fn apply_uncached(
@@ -271,7 +301,7 @@ impl<'db> NarrowingConstraint<'db> {
 /// Successive reads under the same guard often evaluate the same conjunctions,
 /// including the type before narrowing. Memoize their complete ordered inputs
 /// to avoid interning every intermediate intersection and union comparison.
-#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
 struct NarrowingInput<'db> {
     #[returns(copy)]
     program: crate::Program<'db>,
@@ -935,6 +965,45 @@ mod tests {
     }
 
     #[test]
+    fn replacement_paths_share_inputs_across_subjects() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let one = Type::int_literal(1);
+        let none = Type::none(db, &env);
+        let mut either = NarrowingConstraint::replacement(one);
+        either.merge_constraint_or(NarrowingConstraint::replacement(none));
+        assert_eq!(
+            either.clone().input(db, &env, one),
+            either.clone().input(db, &env, none)
+        );
+
+        // Prepending an intersection to the same disjunction introduces a path
+        // that still depends on the subject.
+        let mut mixed = NarrowingConstraint::intersection(Type::object());
+        mixed.merge_constraint_or(either.clone());
+        assert_eq!(
+            mixed.clone().apply_to(db, &env, Type::object()),
+            Type::object()
+        );
+        assert_eq!(
+            mixed.apply_to(db, &env, Type::Never),
+            UnionType::from_two_elements(db, &env, one, none)
+        );
+
+        // An aliased replacement still discards earlier checks, and later
+        // intersections apply to the replacement.
+        either.share_for_alias(db);
+        let filtered = either.merge_constraint_and(NarrowingConstraint::intersection(one));
+        let prefixed =
+            NarrowingConstraint::intersection(none).merge_constraint_and(filtered.clone());
+        assert_eq!(
+            prefixed.input(db, &env, none),
+            filtered.clone().input(db, &env, one)
+        );
+        assert_eq!(filtered.apply_to(db, &env, none), one);
+    }
+
+    #[test]
     fn repeated_alternatives_share_the_remaining_checks() {
         let db = setup_db();
         let env = db.program_environment();
@@ -995,11 +1064,11 @@ mod tests {
         reversed.share_for_alias(db);
         assert_ne!(reversed, ab);
 
-        let replacement =
-            NarrowingConstraint::replacement(Type::object()).merge_constraint_and(a.clone());
+        let mut mixed = NarrowingConstraint::replacement(Type::object());
+        mixed.merge_constraint_or(a.clone());
         let mut either = a;
         either.merge_constraint_or(b);
-        for mut constraint in [either, replacement] {
+        for mut constraint in [either, mixed] {
             constraint.share_for_alias(db);
             let mut repeated = constraint.clone().merge_constraint_and(constraint.clone());
             repeated.share_for_alias(db);

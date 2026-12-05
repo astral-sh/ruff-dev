@@ -144,7 +144,7 @@ impl<'db> Paths<'db> {
             NarrowingConstraintKind::Combined(combined) => {
                 self.combine(db, combined.op, &combined.operands)
             }
-            NarrowingConstraintKind::Alias(alias) => {
+            NarrowingConstraintKind::Alias(alias, _) => {
                 if let Some(&branches) = self.aliases.get(alias) {
                     self.shared.extend(branches.intersections);
                     self.shared.extend(branches.replacements);
