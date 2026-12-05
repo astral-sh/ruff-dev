@@ -48,10 +48,10 @@ impl<'db> UnionElements<'db> {
     /// The builder ignores `Never`, so omit it from the key. Even a single survivor
     /// still needs normalization, for example to expand an alias.
     fn from_elements(db: &'db dyn Db, elements: impl Iterator<Item = Type<'db>>) -> Self {
-        let elements = elements
-            .filter(|ty| *ty != Type::Never)
-            .collect::<Box<[_]>>();
-        Self::new(db, elements, RecursivelyDefined::No)
+        // Collect before filtering to preserve the iterator's size hint and reuse owned buffers.
+        let mut elements = elements.collect::<Vec<_>>();
+        elements.retain(|ty| *ty != Type::Never);
+        Self::new(db, elements.into_boxed_slice(), RecursivelyDefined::No)
     }
 
     fn normalize(self, db: &'db dyn Db, program: Program<'db>, unpack_aliases: bool) -> Type<'db> {
