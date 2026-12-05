@@ -56,7 +56,7 @@ use crate::types::attribute_write::{
 };
 use crate::types::call::bind::{
     ArgumentContextCache, ArgumentTypeContext, CallableDescription, CheckTypesMode, OverloadSet,
-    inferable_typevar_occurrences, requires_overload_evaluation,
+    argument_can_constrain_typevars, inferable_typevar_occurrences, requires_overload_evaluation,
 };
 use crate::types::call::{Binding, Bindings, CallArguments, CallError, CallErrorKind};
 use crate::types::callable::CallableTypeKind;
@@ -6325,22 +6325,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             })
             .unwrap_or_default();
 
-        // Inferred contexts can accept a full-union result from multiple single-target attempts.
-        if !call_expression_tcx.is_inferred()
-            && bindings.specialize_matching_self_returns(db, env, &narrow_targets)
-        {
-            narrow_targets = Cow::Borrowed(&[]);
-        }
-
-        let is_concrete_literal = |ty: &Type<'db>| {
-            ty.as_literal_value()
-                .is_some_and(|value| !value.is_literal_string())
-        };
-
-        let literal_targets = narrow_targets.iter().copied().filter(is_concrete_literal);
-        let literal_count = literal_targets.clone().count();
-        let should_group_literals = literal_count > MAX_LITERAL_NARROWING_TARGETS;
-
         // Enable the expression cache if we are going to perform multi-inference.
         let teardown_expression_cache = if fixpoint_iteration_limit > 0
             || requires_overload_evaluation(&overload_candidates)
@@ -6350,6 +6334,38 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         } else {
             false
         };
+
+        // Inferred contexts can accept a full-union result from multiple single-target attempts.
+        if !call_expression_tcx.is_inferred()
+            && bindings.specialize_matching_self_returns(db, env, &narrow_targets, |parameter| {
+                // Even with a fixed parameter context, a supplied argument can carry
+                // the method's own `Self`. Only specialize when the solver would
+                // discard every argument relation except the receiver's.
+                let context = TypeContext::preference(Some(parameter));
+                let mut speculative = None;
+                for (index, arg) in ast_arguments.clone().enumerate() {
+                    if arg.is_variadic() {
+                        return false;
+                    }
+                    let builder = speculative.get_or_insert_with(|| self.speculate());
+                    let argument = infer_argument_ty(builder, (index, arg.value(), context));
+                    if argument_can_constrain_typevars(parameter, argument) {
+                        return false;
+                    }
+                }
+                true
+            })
+        {
+            narrow_targets = Cow::Borrowed(&[]);
+        }
+
+        let is_concrete_literal = |ty: &Type<'db>| {
+            ty.as_literal_value()
+                .is_some_and(|value| !value.is_literal_string())
+        };
+        let literal_targets = narrow_targets.iter().copied().filter(is_concrete_literal);
+        let literal_count = literal_targets.clone().count();
+        let should_group_literals = literal_count > MAX_LITERAL_NARROWING_TARGETS;
 
         let mut infer_and_check_argument_types =
             |builder: &mut Self,

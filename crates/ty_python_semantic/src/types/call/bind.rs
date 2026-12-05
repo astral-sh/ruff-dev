@@ -1202,12 +1202,14 @@ impl<'db> Bindings<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         targets: &[Type<'db>],
+        arguments_are_independent: impl FnOnce(Type<'db>) -> bool,
     ) -> bool {
         if self.elements.len() < 2 || self.elements.len() > targets.len() {
             return false;
         }
 
-        let mut remaining = targets.iter().copied().collect::<FxHashSet<_>>();
+        let parameter_type = Type::any();
+        let mut remaining = targets.iter().copied().collect::<FxOrderSet<_>>();
         let mut specialized = Vec::with_capacity(self.elements.len());
         for element in &mut self.elements {
             let [CallableItem::Regular(binding)] = element.items.as_mut_slice() else {
@@ -1221,13 +1223,24 @@ impl<'db> Bindings<'db> {
             if !overload.errors.is_empty() {
                 return false;
             }
-            let Some(signature) = overload.signature.specialize_self_return(db, env, receiver)
+            // Require one fixed argument context across all receivers and targets.
+            // The caller checks the actual types inferred in this context below.
+            for matched in overload.argument_matches.iter().skip(1) {
+                let [parameter] = matched.parameters.as_slice() else {
+                    return false;
+                };
+                let ty = overload.signature.parameters()[parameter.index].annotated_type();
+                if ty != parameter_type || parameter.expected_type.is_some() {
+                    return false;
+                }
+            }
+            let Some(signature) = overload
+                .signature
+                .specialize_self_return(db, env, receiver, &remaining)
             else {
                 return false;
             };
-            if !remaining.remove(&signature.return_ty) {
-                return false;
-            }
+            remaining.swap_remove(&signature.return_ty);
             specialized.push((overload, signature));
         }
 
@@ -1247,6 +1260,10 @@ impl<'db> Bindings<'db> {
             {
                 return false;
             }
+        }
+
+        if !arguments_are_independent(parameter_type) {
+            return false;
         }
 
         for (overload, signature) in specialized {
@@ -6124,6 +6141,21 @@ struct ArgumentRelation<'db> {
     has_starred_annotation: bool,
 }
 
+/// Equal types need no inference and assignability is reflexive in recovery.
+/// Concrete values passed to an untyped parameter cannot constrain a variable.
+/// Keep type variables, aliases and compound types, which can add evidence.
+pub(crate) fn argument_can_constrain_typevars<'db>(
+    parameter: Type<'db>,
+    argument: Type<'db>,
+) -> bool {
+    parameter != argument
+        && !(matches!(parameter, Type::Dynamic(_))
+            && matches!(
+                argument,
+                Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)
+            ))
+}
+
 impl<'db> ArgumentRelation<'db> {
     fn new(
         argument_index: usize,
@@ -7470,19 +7502,9 @@ impl<'db> CallInference<'_, 'db> {
                 .variadic()
                 .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
         {
-            // Equal types need no inference and assignability is reflexive in recovery.
-            // Concrete values passed to an untyped parameter cannot constrain a variable.
-            // Keep type variables, aliases and compound types, which can add evidence.
             let relations: SmallVec<[_; 4]> = self
                 .argument_relations()
-                .filter(|r| {
-                    r.declared_type != r.argument_type
-                        && !(matches!(r.declared_type, Type::Dynamic(_))
-                            && matches!(
-                                r.argument_type,
-                                Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)
-                            ))
-                })
+                .filter(|r| argument_can_constrain_typevars(r.declared_type, r.argument_type))
                 .map(|r| (r.declared_type, r.argument_type))
                 .collect();
             let context = self.call_expression_tcx;

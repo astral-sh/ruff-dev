@@ -10,7 +10,7 @@
 //! argument types and return types. For each callable type in the union, the call expression's
 //! arguments must match _at least one_ overload.
 
-use crate::ProgramEnvironment;
+use crate::{Program, ProgramEnvironment};
 use std::cell::LazyCell;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -1973,54 +1973,74 @@ impl<'db> Signature<'db> {
             .is_some_and(|parameter| parameter.is_positional() && parameter.inferred_annotation)
     }
 
-    /// Returns the receiver's `Self` type variable if it is unused in the rest of the signature.
-    fn unused_self_typevar(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-    ) -> Option<BoundTypeVarInstance<'db>> {
-        let (receiver, parameters) = self.parameters.as_slice().split_first()?;
+    fn receiver_self_typevar(&self, db: &'db dyn Db) -> Option<BoundTypeVarInstance<'db>> {
+        let receiver = self.parameters.get(0)?;
         let typevar = match receiver.annotated_type() {
             Type::TypeVar(typevar) => typevar,
             Type::SubclassOf(subclass) => subclass.into_type_var()?,
             _ => return None,
         };
-        (receiver.is_positional()
-            && typevar.typevar(db).is_self(db)
-            && !self.needs_self_mapping(db, env, parameters))
-        .then_some(typevar)
+        (receiver.is_positional() && typevar.typevar(db).is_self(db)).then_some(typevar)
     }
 
-    /// Specialize a bare `Self` using the declared receiver parameter. The caller
-    /// must ensure the instance is concrete and agrees with contextual inference.
+    /// Return the implicit receiver's `Self` if it is the only variable bound by this signature.
+    fn sole_implicit_self(&self, db: &'db dyn Db) -> Option<BoundTypeVarInstance<'db>> {
+        let context = self.generic_context?;
+        if context.len(db) != 1 || !self.has_implicit_positional_receiver_annotation() {
+            return None;
+        }
+        let variable = self.receiver_self_typevar(db)?;
+        context
+            .contains(db, variable.identity(db))
+            .then_some(variable)
+    }
+
+    /// Specialize a bare `Self` return if the bound receiver supplies one of the targets.
+    /// The caller checks that the other arguments and the expected union admit this solution.
     pub(super) fn specialize_self_return(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         receiver: Type<'db>,
+        targets: &FxOrderSet<Type<'db>>,
     ) -> Option<Self> {
         let variable = self.return_ty.as_typevar()?;
-        let first = self.parameters.get(0)?;
-        let instance = match (first.annotated_type(), receiver) {
-            (Type::TypeVar(var), _) if var == variable => receiver,
-            (Type::SubclassOf(subclass), Type::ClassLiteral(_) | Type::SubclassOf(_))
-                if subclass.into_type_var() == Some(variable) =>
-            {
+        if self.sole_implicit_self(db)? != variable {
+            return None;
+        }
+        let instance = match (self.parameters[0].annotated_type(), receiver) {
+            (Type::TypeVar(_), _) => receiver,
+            (Type::SubclassOf(_), Type::ClassLiteral(_) | Type::SubclassOf(_)) => {
                 receiver.to_instance_approximation(db, env)?
             }
             _ => return None,
         };
-        instance.as_nominal_instance()?;
-
-        let signature = Self {
-            return_ty: instance,
-            ..self.clone()
+        if !instance.is_nominal_instance() || !targets.contains(&instance) {
+            return None;
         }
-        .with_unused_self_upper_bound(db, env)?;
-        let required_receiver = signature.parameters.get(0)?.annotated_type();
-        receiver
-            .is_subtype_of(db, env, required_receiver)
-            .then_some(signature)
+
+        // A large annotation on an omitted parameter can be shared by many
+        // receivers and call sites, even when their signatures are freshened.
+        #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _| true, heap_size=ruff_memory_usage::heap_size)]
+        fn parameter_contains_self<'db>(
+            db: &'db dyn Db,
+            program: Program<'db>,
+            ty: Type<'db>,
+        ) -> bool {
+            ty.contains_self(db, &ProgramEnvironment::from_program(program))
+        }
+
+        if self.parameters.iter().skip(1).any(|parameter| {
+            parameter_contains_self(db, env.program(db), parameter.annotated_type())
+        }) {
+            return None;
+        }
+        let mut signature = self.with_self_upper_bound(db, env, variable)?;
+        if !receiver.is_subtype_of(db, env, signature.parameters[0].annotated_type()) {
+            return None;
+        }
+        signature.return_ty = instance;
+        Some(signature)
     }
 
     /// Replaces an unused implicit `Self` receiver with its upper bound.
@@ -2029,15 +2049,19 @@ impl<'db> Signature<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<Self> {
-        let context = self.generic_context?;
-        if context.len(db) != 1 || !self.has_implicit_positional_receiver_annotation() {
+        let self_typevar = self.sole_implicit_self(db)?;
+        if self.needs_self_mapping(db, env, &self.parameters.as_slice()[1..]) {
             return None;
         }
-        let self_typevar = self.unused_self_typevar(db, env)?;
-        if !context.contains(db, self_typevar.identity(db)) {
-            return None;
-        }
+        self.with_self_upper_bound(db, env, self_typevar)
+    }
 
+    fn with_self_upper_bound(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        self_typevar: BoundTypeVarInstance<'db>,
+    ) -> Option<Self> {
         let bound = self_typevar.typevar(db).upper_bound(db, env)?;
         let mut signature = self.clone();
         let receiver = Arc::make_mut(&mut signature.parameters.data)
@@ -2062,7 +2086,10 @@ impl<'db> Signature<'db> {
         self_type: Type<'db>,
     ) -> Option<Self> {
         let context = self.generic_context?;
-        let self_typevar = self.unused_self_typevar(db, env)?;
+        let self_typevar = self.receiver_self_typevar(db)?;
+        if self.needs_self_mapping(db, env, &self.parameters.as_slice()[1..]) {
+            return None;
+        }
 
         // Also ensure that the receiver satisfies the upper bound of `Self`.
         let bound = self_typevar.typevar(db).upper_bound(db, env)?;

@@ -172,6 +172,45 @@ def clone_gradual(x: First | Second):
     reveal_type(result)  # revealed: Gradual
 ```
 
+## Arguments carrying `Self` on a union of receivers
+
+The predicate passed to `Filter.configure` must accept a `Filter` and return a `bool`. Passing
+`Filter.configure` itself supplies a function that returns the filter. The default predicate stored
+on a `Filter` accepts that instance type through `Self` and returns a `bool`.
+
+```py
+from collections.abc import Callable
+from typing import Any, Self
+
+class Filter:
+    def matches(self, other: Self) -> bool:
+        return self is other
+
+    def configure(self, predicate: Callable[["Filter"], bool] | None = None, *, owner: Any = None) -> Self:
+        self.default = self.matches
+        self.predicate = predicate or self.default
+        return self
+
+class Disabled:
+    def configure(self, predicate: object = None, *, owner: Any = None) -> Self:
+        return self
+
+def configure(x: Filter | Disabled):
+    invalid: Filter | Disabled = x.configure(Filter.configure)  # error: [invalid-argument-type]
+    default = Filter().configure().default
+    valid: Filter | Disabled = x.configure(default)  # ok
+```
+
+The stored method currently retains `Self@configure` as its receiver. Passing that receiver to the
+`Any` parameter contributes `Any` to the inferred return type.
+
+```py
+def configure_owner(x: Filter | Disabled) -> Filter | Disabled:
+    owner = Filter().configure().default.__self__
+    reveal_type(owner)  # revealed: Self@configure
+    return reveal_type(x.configure(owner=owner))  # revealed: Filter | Any | Disabled
+```
+
 ## Type of (unannotated) `self` parameters
 
 In instance methods, the first parameter (regardless of its name) is assumed to have the type
