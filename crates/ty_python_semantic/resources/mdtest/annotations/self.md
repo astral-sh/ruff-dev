@@ -115,6 +115,40 @@ class NestedClassExplicitSelf:
                 reveal_type(self)  # revealed: Self@method_a
 ```
 
+## Inherited methods returning `Self` on a union of subclasses
+
+When the receiver is the only parameter annotated with `Self`, each subclass supplies its
+own return type. A second `Self` parameter can also contribute to the inferred type.
+
+```py
+from typing import Self
+
+class Base:
+    def clone(self) -> Self:
+        return self
+
+    @classmethod
+    def parse(cls, value: object) -> Self:
+        return cls()
+
+    def choose(self, other: Self) -> Self:
+        return other
+
+class Left(Base): ...
+class Right(Base): ...
+
+def clone(x: Left | Right) -> Left | Right:
+    return x.clone()
+
+def parse(cls: type[Left] | type[Right], value: object):
+    result: Left | Right | None = cls.parse(value)
+    reveal_type(result)  # revealed: Left | Right
+
+def choose(left: Left, right: Right):
+    result: Base = left.choose(right)
+    reveal_type(result)  # revealed: Left | Right
+```
+
 ## Type of (unannotated) `self` parameters
 
 In instance methods, the first parameter (regardless of its name) is assumed to have the type

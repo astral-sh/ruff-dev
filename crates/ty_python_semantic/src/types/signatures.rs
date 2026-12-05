@@ -41,11 +41,12 @@ use crate::types::tuple::{Tuple, TupleType, VariableSegment};
 use crate::types::typed_dict::unpacked_typed_dict_from_kwargs_annotation;
 use crate::types::typevar::{TypeVarFreshening, TypeVarInstance, TypeVarSet, freshening_delta};
 use crate::types::{
-    ApplyTypeMappingVisitor, BindingContext, BoundTypeVarIdentity, BoundTypeVarInstance,
-    CallableType, ClassLiteral, ErrorContext, ErrorContextTree, FindLegacyTypeVarsVisitor,
-    MaterializationKind, ParamSpecAttrKind, ParamSpecValue, ParameterDescription, SelfBinding,
-    SelfTypeVarOrigin, TypeContext, TypeMapping, TypeVarBoundOrConstraints, TypedDictType,
-    UnionBuilder, VarianceInferable, VarianceTerm, infer_complete_scope_types, todo_type,
+    ApplyTypeMappingVisitor, BindingContext, BoundMethodType, BoundTypeVarIdentity,
+    BoundTypeVarInstance, CallableType, ClassLiteral, ErrorContext, ErrorContextTree,
+    FindLegacyTypeVarsVisitor, MaterializationKind, ParamSpecAttrKind, ParamSpecValue,
+    ParameterDescription, SelfBinding, SelfTypeVarOrigin, TypeContext, TypeMapping,
+    TypeVarBoundOrConstraints, TypedDictType, UnionBuilder, VarianceInferable, VarianceTerm,
+    infer_complete_scope_types, todo_type,
 };
 use crate::{Db, FxOrderSet};
 use ruff_db::parsed::parsed_module;
@@ -1973,8 +1974,8 @@ impl<'db> Signature<'db> {
             .is_some_and(|parameter| parameter.is_positional() && parameter.inferred_annotation)
     }
 
-    /// Returns the receiver's `Self` type variable if it is unused in the rest of the signature.
-    fn unused_self_typevar(
+    /// Returns the receiver's `Self` if no other parameter can constrain it.
+    fn independent_self_typevar(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -1987,27 +1988,47 @@ impl<'db> Signature<'db> {
         };
         (receiver.is_positional()
             && typevar.typevar(db).is_self(db)
-            && !self.needs_self_mapping(db, env, parameters))
+            && !parameters
+                .iter()
+                .any(|parameter| parameter.annotated_type().contains_self(db, env)))
         .then_some(typevar)
     }
 
-    /// Replaces an unused implicit `Self` receiver with its upper bound.
-    pub(super) fn with_unused_self_upper_bound(
+    /// Specialize a bound method when the receiver alone determines `Self`.
+    /// Keep the upper bound as the receiver annotation for ordinary argument checking.
+    pub(super) fn specialize_implicit_self(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        method: BoundMethodType<'db>,
     ) -> Option<Self> {
         let context = self.generic_context?;
         if context.len(db) != 1 || !self.has_implicit_positional_receiver_annotation() {
             return None;
         }
-        let self_typevar = self.unused_self_typevar(db, env)?;
+        let self_typevar = self.independent_self_typevar(db, env)?;
         if !context.contains(db, self_typevar.identity(db)) {
             return None;
         }
 
+        let return_ty = if self.return_ty == Type::TypeVar(self_typevar) {
+            // A concrete receiver fixes a bare `-> Self`. In particular, returning a
+            // call on a union of subclasses need not try every expected type for each
+            // subclass. Leave generic and gradual receivers to contextual inference.
+            let self_ty = method.typing_self_type(db);
+            if self_ty.as_nominal_instance()?.class(db, env).is_generic() {
+                return None;
+            }
+            self_ty
+        } else if self.return_ty.contains_self(db, env) {
+            return None;
+        } else {
+            self.return_ty
+        };
+
         let bound = self_typevar.typevar(db).upper_bound(db, env)?;
         let mut signature = self.clone();
+        signature.return_ty = return_ty;
         let receiver = Arc::make_mut(&mut signature.parameters.data)
             .value
             .first_mut()?;
@@ -2030,7 +2051,10 @@ impl<'db> Signature<'db> {
         self_type: Type<'db>,
     ) -> Option<Self> {
         let context = self.generic_context?;
-        let self_typevar = self.unused_self_typevar(db, env)?;
+        if self.return_ty.contains_self(db, env) {
+            return None;
+        }
+        let self_typevar = self.independent_self_typevar(db, env)?;
 
         // Also ensure that the receiver satisfies the upper bound of `Self`.
         let bound = self_typevar.typevar(db).upper_bound(db, env)?;
