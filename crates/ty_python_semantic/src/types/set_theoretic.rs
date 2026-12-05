@@ -134,9 +134,13 @@ fn normalize_in_blocks<'db>(
     let mut result = OrderedUnionInput::new(db, program, first, false, RecursivelyDefined::No)
         .try_normalize(db)?;
     while !rest.is_empty() {
-        // Group adjacent insertions so even a long chain needs only logarithmically
-        // many reads. For example, thirteen appended members use batches of 8, 4, 1.
-        let (block, tail) = rest.split_at(1 << rest.len().ilog2());
+        // Reserve the final member for its own block so branches that append
+        // different types share every earlier block. Grouping four blocks at a
+        // time limits how often we repeat their comparisons as the union grows,
+        // with logarithmically many reads (e.g. 21 members use 16, 4, 1).
+        let shared = rest.len() - 1;
+        let block_len = 4_usize.pow(shared.max(1).ilog(4));
+        let (block, tail) = rest.split_at(block_len);
         result = extend_mapping(db, UnionExtension::new(db, program, result, block))?;
         rest = tail;
     }
@@ -707,17 +711,20 @@ impl<'db> UnionType<'db> {
         base: usize,
     ) -> Type<'db> {
         let program = env.program(db);
-        let Some(result) = normalize_in_blocks(db, program, &elements, base) else {
-            // A comparison participated in a cycle. Normalize the original input
-            // so each comparison can recover in the enclosing inference context.
-            return OrderedUnionInput::new(db, program, elements, false, RecursivelyDefined::No)
-                .normalize(db);
-        };
         let (&last, prefix) = elements.split_last().unwrap();
-        if matches!(last, Type::NominalInstance(_) | Type::Dynamic(_)) {
-            Self::record_base(db, program, result, prefix, last, base);
+        // A wide argument can be expensive to flatten. Share its comparisons
+        // with annotations that normalize the same sequence. For a small
+        // argument such as T | None, keep sharing the accumulated prefix.
+        if !matches!(last, Type::Union(union) if union.elements(db).len() >= WIDE_UNION)
+            && let Some(result) = normalize_in_blocks(db, program, &elements, base)
+        {
+            if matches!(last, Type::NominalInstance(_) | Type::Dynamic(_)) {
+                Self::record_base(db, program, result, prefix, last, base);
+            }
+            return result;
         }
-        result
+        // This also handles cycles, where comparisons need to recover in the caller.
+        OrderedUnionInput::new(db, program, elements, false, RecursivelyDefined::No).normalize(db)
     }
 
     /// Return the first changed index and the mapped sequence when a member changes.
@@ -1969,7 +1976,7 @@ impl RecursivelyDefined {
 
 #[cfg(test)]
 mod tests {
-    use super::{UnionBuilder, UnionType, WIDE_UNION};
+    use super::{UnionBuilder, UnionExtension, UnionType, WIDE_UNION};
     use crate::db::tests::{TestDb, setup_db};
     use crate::types::{BoundTypeVarInstance, KnownClass, Type, TypeVarVariance};
     use ruff_python_ast::name::Name;
@@ -2005,6 +2012,17 @@ mod tests {
             .build()
     }
 
+    fn interned_union_inputs(db: &mut TestDb) -> usize {
+        db.take_salsa_events()
+            .iter()
+            .filter(|event| {
+                matches!(event.kind, salsa::EventKind::DidInternValue { key, .. }
+                    if matches!(db.ingredient_debug_name(key.ingredient_index()).as_ref(),
+                        "OrderedUnionInput" | "UnionExtension"))
+            })
+            .count()
+    }
+
     #[test]
     fn successive_substitutions_reuse_a_mixed_union_and_preserve_reductions() {
         let db = setup_db();
@@ -2035,6 +2053,34 @@ mod tests {
             reduced.expect_union().previous_base(&db, env.program(&db)),
             None
         );
+
+        // Both `int` and `int | None` should share all thirteen preceding
+        // additions. Probe their singleton insertion keys after substitution.
+        let optional =
+            UnionType::from_two_elements_leave_aliases(&db, &env, int, Type::none(&db, &env));
+        specialize_pair(&db, prefix, optional);
+        let mut events = db.clone();
+        events.clear_salsa_events();
+        UnionExtension::new(&db, env.program(&db), prefix, [int].as_slice());
+        UnionExtension::new(&db, env.program(&db), prefix, [optional].as_slice());
+        assert_eq!(interned_union_inputs(&mut events), 0);
+
+        // At the wide-union threshold, other mappings can share the ordinary
+        // normalization of the same prefix and suffix.
+        let suffix = replay(&db, &members[..WIDE_UNION]);
+        let expanded = specialize_pair(&db, prefix, suffix);
+        let input = prefix
+            .expect_union()
+            .elements(&db)
+            .iter()
+            .copied()
+            .chain([suffix]);
+        events.clear_salsa_events();
+        assert_eq!(
+            UnionType::from_elements_leave_aliases(&db, &env, input),
+            expanded
+        );
+        assert_eq!(interned_union_inputs(&mut events), 0);
     }
 
     #[test]
@@ -2053,16 +2099,7 @@ mod tests {
         let mut db = setup_db();
         db.clear_salsa_events();
         normalize(&db, 10);
-        let inputs = db
-            .take_salsa_events()
-            .iter()
-            .filter(|event| {
-                matches!(event.kind, salsa::EventKind::DidInternValue { key, .. }
-                    if matches!(db.ingredient_debug_name(key.ingredient_index()).as_ref(),
-                        "OrderedUnionInput" | "UnionExtension"))
-            })
-            .count();
-        assert_eq!(inputs, 1);
+        assert_eq!(interned_union_inputs(&mut db), 1);
 
         // Width 10 is now cached. Depending on it at width 11 would add a frame
         // during validation after an edit, which can overflow the stack in a
