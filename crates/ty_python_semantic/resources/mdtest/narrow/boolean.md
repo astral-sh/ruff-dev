@@ -103,10 +103,13 @@ If all three clauses fail, `x` can be `None` or a string that differs from each 
 
 ```py
 def check(x: str | None):
-    if (x is not None and x == "a") or (x is not None and x == "b") or (x is not None and x == "c"):
+    first_pair = (x is not None and x == "a") or (x is not None and x == "b")
+    if first_pair or (x is not None and x == "c"):
         reveal_type(x)  # revealed: Literal["a", "b", "c"]
     else:
         reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
+        if x is not None:
+            reveal_type(x)  # revealed: str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"]
 ```
 
 ## Repeated guards on an unannotated parameter

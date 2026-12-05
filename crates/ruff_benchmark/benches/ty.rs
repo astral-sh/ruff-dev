@@ -2872,21 +2872,23 @@ fn benchmark_disjoint_membership_exclusions(criterion: &mut Criterion) {
 
 /// Each clause can fail because `x` is `None` or because it differs from the literal.
 fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
-    let condition = |n| {
-        (0..n)
+    let condition = |indices: Range<usize>| {
+        indices
             .map(|i| format!(r#"(x is not None and x == "s{i}")"#))
             .join(" or ")
     };
 
-    // Distributing these alternatives gives 2^14 conjunctions at the final return.
+    // Reads in the second group inherit the constraints from the first group.
+    // At the final return, distributing the alternatives for x gives 2^14 conjunctions.
     let code = format!(
         "
-        def select(x: str | None):
-            if {}:
+        def select(x: str | None, flag: bool):
+            if ({}) or (flag or {}):
                 return x
             return x
         ",
-        condition(14)
+        condition(0..7),
+        condition(7..14)
     );
     benchmark_micro_case(criterion, "ty_micro[repeated_boolean_guard]", &code);
 
@@ -2902,7 +2904,7 @@ fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
                 return
             return x == "a", x == "b", x == "c", x == "d"
         "#,
-        condition(12)
+        condition(0..12)
     );
     benchmark_micro_case(
         criterion,
