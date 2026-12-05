@@ -44,7 +44,7 @@ use std::hint::cold_path;
 use std::ops::ControlFlow;
 
 use super::generic_gradual_intersections::{GenericIntersection, generic_gradual_intersection};
-use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION, can_reuse_in_prefix};
+use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
@@ -1153,41 +1153,53 @@ impl<'db> UnionBuilder<'db> {
     /// Resume from the normalized prefix, including any removals or replacements.
     ///
     /// In general, finishing a union loses information needed to extend it (e.g. literal
-    /// groups). Nominal instances and dynamic types are stored individually, and neither
-    /// complement reduction in `try_build` applies to them. The result preserves the
-    /// builder's ordered members, including any merged dynamic types.
-    pub(super) fn try_add_normalized_prefix(&mut self, elements: &[Type<'db>]) -> bool {
+    /// groups). For nominal instances, adding members can only leave nominal instances,
+    /// and neither complement reduction in `try_build` applies. The result therefore
+    /// contains exactly the builder's ordered members, even if only one survived.
+    pub(super) fn try_add_nominal_prefix(&mut self, elements: &[Type<'db>]) -> bool {
         if elements.len() < WIDE_UNION
             || !self.elements.is_empty()
             || self.cycle_recovery
             || self.recursively_defined.is_yes()
             || self.checks.is_some()
-            || !elements.iter().all(can_reuse_in_prefix)
+            || !elements.iter().all(|ty| ty.is_nominal_instance())
         {
             return false;
         }
-        let Some(input) = OrderedUnionInput::for_prefix(
+        let input = OrderedUnionInput::new(
             self.db,
             self.env.program(self.db),
             elements,
             self.unpack_aliases,
-        ) else {
-            return false;
-        };
+            RecursivelyDefined::No,
+        );
         // Ask the query directly so a cycle can decline reuse and let the caller replay
         // the original members in its own inference context.
-        match input.try_normalize(self.db) {
-            Some(ty) if can_reuse_in_prefix(&ty) => self.elements.push(UnionElement::Type(ty)),
-            Some(Type::Union(union)) => {
-                let members = union.elements(self.db);
-                debug_assert!(!union.recursively_defined(self.db).is_yes());
-                debug_assert!(members.iter().all(can_reuse_in_prefix));
-                self.elements
-                    .extend(members.iter().copied().map(UnionElement::Type));
-            }
-            _ => return false,
-        }
+        let Some(seed @ (Type::NominalInstance(_) | Type::Union(_))) = input.try_normalize(self.db)
+        else {
+            return false;
+        };
+        self.restore_prefix(seed);
         true
+    }
+
+    /// Restore the ordered survivors of an initial sequence of nominal and dynamic members.
+    pub(super) fn restore_prefix(&mut self, seed: Type<'db>) {
+        debug_assert!(self.elements.is_empty());
+        let members = match seed {
+            Type::Union(union) => {
+                debug_assert!(!union.recursively_defined(self.db).is_yes());
+                union.elements(self.db)
+            }
+            _ => std::slice::from_ref(&seed),
+        };
+        debug_assert!(
+            members
+                .iter()
+                .all(|ty| matches!(ty, Type::NominalInstance(_) | Type::Dynamic(_)))
+        );
+        self.elements
+            .extend(members.iter().copied().map(UnionElement::Type));
     }
 
     fn add_in_place_impl(&mut self, ty: Type<'db>, seen_aliases: &mut Vec<Type<'db>>) {
@@ -1206,7 +1218,7 @@ impl<'db> UnionBuilder<'db> {
                 let recursive = union.recursively_defined(db);
                 if seen_aliases.is_empty()
                     && !recursive.is_yes()
-                    && self.try_add_normalized_prefix(new_elements)
+                    && self.try_add_nominal_prefix(new_elements)
                 {
                     return;
                 }
@@ -3460,6 +3472,7 @@ mod tests {
         simplify_intersection_pair, simplify_intersection_pair_impl,
     };
 
+    use crate::FxOrderSet;
     use crate::db::tests::{TestDb, setup_db};
     use crate::place::{global_symbol, known_module_symbol};
     use crate::types::enums::enum_member_literals;
@@ -3470,14 +3483,11 @@ mod tests {
         LiteralValueTypeKind, Signature, StringLiteralType, Truthiness, TypePair,
         TypeVarBoundOrConstraints, TypeVarVariance,
     };
-    use crate::{FxOrderSet, Program, ProgramEnvironment};
 
     use ruff_db::system::DbWithWritableSystem as _;
-    use ruff_python_ast::PythonVersion;
     use ruff_python_ast::name::Name;
-    use salsa::Database as _;
     use ty_module_resolver::KnownModule;
-    use ty_python_core::{ProgramFile, TestProgramDb as _};
+    use ty_python_core::ProgramFile;
 
     #[test]
     fn build_union_no_elements() {
@@ -3670,89 +3680,6 @@ mod tests {
                 assert!(union.elements(db).contains(&right));
             }
         }
-    }
-
-    fn prefix_with_unknown(db: &TestDb) -> [Type<'_>; 8] {
-        let env = db.program_environment();
-        [
-            Type::none(db, &env),
-            Type::unknown(),
-            KnownClass::Bool.to_instance(db, &env),
-            KnownClass::Str.to_instance(db, &env),
-            KnownClass::Range.to_instance(db, &env),
-            KnownClass::Bytes.to_instance(db, &env),
-            KnownClass::Slice.to_instance(db, &env),
-            KnownClass::Memoryview.to_instance(db, &env),
-        ]
-    }
-
-    #[test]
-    fn extend_normalized_prefix_with_unknown() {
-        let db = setup_db();
-        let env = db.program_environment();
-        let prefix = prefix_with_unknown(&db);
-        let mut resumed = UnionBuilder::new(&db, &env);
-        assert!(!resumed.try_add_normalized_prefix(&prefix));
-        UnionType::from_elements(&db, &env, prefix);
-        assert!(resumed.try_add_normalized_prefix(&prefix));
-
-        // Both builders should drop `bool` when we add `int` and keep just one `Unknown`.
-        let int = KnownClass::Int.to_instance(&db, &env);
-        let replayed = prefix
-            .into_iter()
-            .fold(UnionBuilder::new(&db, &env), UnionBuilder::add);
-        assert_eq!(
-            resumed.add(int).add(Type::unknown()).build(),
-            replayed.add(int).add(Type::unknown()).build(),
-        );
-    }
-
-    #[test]
-    fn mixed_prefix_reuse_requires_the_same_program_mode_and_revision() {
-        let mut db = setup_db();
-        let env = db.program_environment();
-        let prefix = prefix_with_unknown(&db);
-        UnionType::from_elements(&db, &env, prefix);
-
-        let mut preserving_aliases = UnionBuilder::new(&db, &env).unpack_aliases(false);
-        assert!(!preserving_aliases.try_add_normalized_prefix(&prefix));
-
-        let mut settings = db.program_settings().clone();
-        settings.python_version.version = PythonVersion::PY39;
-        let other = ProgramEnvironment::from_program(Program::from_settings(&db, &settings));
-        assert!(!UnionBuilder::new(&db, &other).try_add_normalized_prefix(&prefix));
-
-        db.synthetic_write(salsa::Durability::LOW);
-        let env = db.program_environment();
-        let prefix = prefix_with_unknown(&db);
-        let mut resumed = UnionBuilder::new(&db, &env);
-        assert!(!resumed.try_add_normalized_prefix(&prefix));
-        UnionType::from_elements(&db, &env, prefix);
-        assert!(resumed.try_add_normalized_prefix(&prefix));
-    }
-
-    #[test]
-    fn normalizing_a_mixed_union_does_not_intern_unrequested_prefixes() {
-        let db = setup_db();
-        let mut events_db = db.clone();
-        let env = db.program_environment();
-        let mut members = vec![Type::unknown()];
-        members
-            .extend((0..10).map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)])));
-
-        events_db.clear_salsa_events();
-        UnionType::from_elements(&db, &env, members);
-        let inputs = events_db
-            .take_salsa_events()
-            .iter()
-            .filter(|event| {
-                matches!(event.kind, salsa::EventKind::DidInternValue { key, .. }
-                if db.ingredient_debug_name(key.ingredient_index()) == "OrderedUnionInput")
-            })
-            .count();
-        // Only the full eleven-member input was requested. Neither the ten- nor
-        // the eight-member prefix has a normalization to reuse.
-        assert_eq!(inputs, 1);
     }
 
     #[test]

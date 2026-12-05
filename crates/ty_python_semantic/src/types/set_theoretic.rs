@@ -1,11 +1,10 @@
 use crate::ProgramEnvironment;
 use itertools::{Either, Itertools};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
-use salsa::plumbing::{AsId, current_revision};
+use rustc_hash::FxHashSet;
+use salsa::plumbing::current_revision;
 use smallvec::SmallVec;
 
 use std::convert::Infallible;
-use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
 
 use crate::place::{
@@ -40,27 +39,98 @@ pub struct UnionType<'db> {
 // can avoid a quadratic number of pairwise comparisons.
 const WIDE_UNION: usize = 8;
 
-/// Members whose normalized union preserves the state needed to extend it.
-/// See [`UnionBuilder::try_add_normalized_prefix`].
-fn can_reuse_in_prefix(ty: &Type<'_>) -> bool {
-    matches!(ty, Type::NominalInstance(_) | Type::Dynamic(_))
-}
-
-/// Index actual normalization requests so that probing a prefix containing a dynamic
-/// member doesn't intern a new input and recursively normalize it on a miss.
+/// Width of the first full normalization in a sequence of substitutions that append
+/// one member at a time. Keeping this hint on the union lets later substitutions
+/// reuse earlier work without partitioning inputs that are only requested once.
+///
+/// The hint selects a partition. Type information always comes from tracked
+/// queries on the actual members. After an edit, start with a fresh full input
+/// so an old hint cannot initiate work for prefixes that are no longer used.
 #[derive(Default, get_size2::GetSize)]
-struct NormalizedInputs {
+struct MappingBase {
     #[get_size(ignore)]
-    revision: Option<salsa::Revision>,
-    ids: FxHashMap<u64, u64>,
+    hint: Option<(salsa::Revision, usize)>,
 }
 
-/// Share the index across workers checking the same program. Its contents only select
-/// between two equivalent ways to build a union. A hit still reads the tracked query
-/// for the exact input, including its cycle fallback.
 #[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size)]
-fn normalized_inputs<'db>(_db: &'db dyn Db, _program: Program<'db>) -> Mutex<NormalizedInputs> {
+fn mapping_base<'db>(
+    _db: &'db dyn Db,
+    _program: Program<'db>,
+    _union: UnionType<'db>,
+) -> Mutex<MappingBase> {
     Mutex::default()
+}
+
+impl<'db> UnionType<'db> {
+    fn previous_base(self, db: &'db dyn Db, program: Program<'db>) -> Option<usize> {
+        let (revision, len) = mapping_base(db, program, self).lock().unwrap().hint?;
+        (revision == current_revision(db)).then_some(len)
+    }
+
+    /// Remember the partition only if all the mapped members survived in order.
+    fn record_base(
+        db: &'db dyn Db,
+        program: Program<'db>,
+        result: Type<'db>,
+        elements: &[Type<'db>],
+        last: Type<'db>,
+        len: usize,
+    ) {
+        if let Type::Union(union) = result
+            && union.elements(db).split_last() == Some((&last, elements))
+            && !union.recursively_defined(db).is_yes()
+        {
+            let hint = Some((current_revision(db), len));
+            mapping_base(db, program, union).lock().unwrap().hint = hint;
+        }
+    }
+}
+
+/// Finishing a builder preserves the ordered survivors for these members, including
+/// merged widening markers. Literal groups require additional builder state.
+fn is_mixed_prefix(elements: &[Type<'_>]) -> bool {
+    elements
+        .iter()
+        .all(|ty| matches!(ty, Type::NominalInstance(_) | Type::Dynamic(_)))
+        && elements.iter().any(Type::is_dynamic)
+}
+
+/// Read the initial normalization and each extension as siblings. A query that reads a
+/// preceding extension itself adds another stack frame when Salsa validates dependencies.
+fn normalize_in_blocks<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    elements: &[Type<'db>],
+    base: usize,
+) -> Option<Type<'db>> {
+    #[salsa::tracked(returns(copy), cycle_result=|_, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+    fn extend_mapping<'db>(db: &'db dyn Db, input: OrderedUnionInput<'db>) -> Option<Type<'db>> {
+        let env = ProgramEnvironment::from_program(input.program(db));
+        let (&seed, tail) = input.elements(db).split_first()?;
+        let mut builder = UnionBuilder::new(db, &env).unpack_aliases(false);
+        builder.restore_prefix(seed);
+        for &item in tail {
+            builder.add_in_place(item);
+        }
+        Some(builder.build())
+    }
+
+    debug_assert!(base >= WIDE_UNION);
+    let (first, mut rest) = elements.split_at(base);
+    let mut result = OrderedUnionInput::new(db, program, first, false, RecursivelyDefined::No)
+        .try_normalize(db)?;
+    while !rest.is_empty() {
+        // Group adjacent insertions so even a long chain needs only logarithmically
+        // many reads. For example, thirteen appended members use batches of 8, 4, 1.
+        let (block, tail) = rest.split_at(1 << rest.len().ilog2());
+        let input = std::iter::once(result)
+            .chain(block.iter().copied())
+            .collect::<Box<[_]>>();
+        let stage = OrderedUnionInput::new(db, program, input, false, RecursivelyDefined::No);
+        result = extend_mapping(db, stage)?;
+        rest = tail;
+    }
+    Some(result)
 }
 
 #[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
@@ -79,61 +149,7 @@ impl<'db> OrderedUnionInput<'db> {
     fn normalize(self, db: &'db dyn Db) -> Type<'db> {
         // A provisional redundancy check can drop a union member on one iteration and retain it
         // on the next. Build the union in the caller when normalization participates in a cycle.
-        let Some(result) = self.try_normalize(db) else {
-            return self.build(db);
-        };
-        self.record_normalization(db);
-        result
-    }
-
-    fn record_normalization(self, db: &'db dyn Db) {
-        let elements = self.elements(db);
-        if elements.len() < WIDE_UNION
-            || self.recursively_defined(db).is_yes()
-            || !elements.iter().all(can_reuse_in_prefix)
-            || !elements.iter().any(Type::is_dynamic)
-        {
-            return;
-        }
-
-        let hash = FxBuildHasher.hash_one((self.unpack_aliases(db), elements));
-        let revision = current_revision(db);
-        let mut index = normalized_inputs(db, self.program(db)).lock().unwrap();
-        if index.revision != Some(revision) {
-            index.revision = Some(revision);
-            index.ids = FxHashMap::default();
-        }
-        index.ids.insert(hash, self.as_id().as_bits());
-    }
-
-    fn for_prefix(
-        db: &'db dyn Db,
-        program: Program<'db>,
-        elements: &[Type<'db>],
-        unpack_aliases: bool,
-    ) -> Option<Self> {
-        let expected = if elements.iter().any(Type::is_dynamic) {
-            let hash = FxBuildHasher.hash_one((unpack_aliases, elements));
-            let revision = current_revision(db);
-            let index = normalized_inputs(db, program).lock().unwrap();
-            if index.revision != Some(revision) {
-                return None;
-            }
-            Some(*index.ids.get(&hash)?)
-        } else {
-            None
-        };
-        let input = Self::new(
-            db,
-            program,
-            elements,
-            unpack_aliases,
-            RecursivelyDefined::No,
-        );
-        // Different inputs can have the same hash. Only use a memo with the recorded identity.
-        expected
-            .is_none_or(|id| id == input.as_id().as_bits())
-            .then_some(input)
+        self.try_normalize(db).unwrap_or_else(|| self.build(db))
     }
 
     #[expect(
@@ -162,13 +178,13 @@ impl<'db> OrderedUnionInput<'db> {
             // Iterating a large tuple can repeat the same few types thousands of times.
             // Avoid interning overlapping copies of those inputs. Each prefix owns its
             // entire slice, even when all the prefixes simplify to the same type.
-            let reusable = {
+            let distinct_nominals = {
                 let mut seen = FxHashSet::default();
                 prefix
                     .iter()
-                    .all(|ty| can_reuse_in_prefix(ty) && seen.insert(ty))
+                    .all(|ty| ty.is_nominal_instance() && seen.insert(ty))
             };
-            if reusable && builder.try_add_normalized_prefix(prefix) {
+            if distinct_nominals && builder.try_add_nominal_prefix(prefix) {
                 elements = suffix;
             }
         }
@@ -571,7 +587,7 @@ impl<'db> UnionType<'db> {
         }
         let (mapped, expanded) = visitor.track_alias_expansion(|| {
             self.map_changed_elements(db, map)
-                .map(|mapped| mapped.collect::<Box<[_]>>())
+                .map(|(_, mapped)| mapped.collect::<Box<[_]>>())
         });
         let Some(mapped) = mapped else {
             return Type::Union(self);
@@ -605,25 +621,111 @@ impl<'db> UnionType<'db> {
         env: &ProgramEnvironment<'db>,
         transform_fn: impl FnMut(&Type<'db>) -> Type<'db>,
     ) -> Type<'db> {
-        let Some(mapped) = self.map_changed_elements(db, transform_fn) else {
+        let Some((index, mut mapped)) = self.map_changed_elements(db, transform_fn) else {
             return Type::Union(self);
         };
-        Self::normalize_leave_aliases(db, env, mapped, self.recursively_defined(db))
+        let elements = self.elements(db);
+        let recursive = self.recursively_defined(db);
+        // Binding the receiver of dict.__or__ substitutes T in T | U. Binding the
+        // argument then substitutes U in the flattened union. Both substitutions
+        // would replay all earlier pairwise comparisons in a long merge chain.
+        if !recursive.is_yes() && matches!(elements.last(), Some(Type::TypeVar(_))) {
+            if index == 0 && matches!(elements, [Type::TypeVar(_), _]) {
+                return Self::map_variable_pair(db, env, &mut mapped);
+            }
+            if index + 1 == elements.len()
+                && elements.len() >= WIDE_UNION
+                && is_mixed_prefix(&elements[..index])
+                && let Some(base) = self.previous_base(db, env.program(db))
+            {
+                return Self::map_trailing_variable(db, env, mapped.by_ref().collect(), base);
+            }
+        }
+        Self::normalize_leave_aliases(db, env, &mut mapped, recursive)
     }
 
-    /// Return the mapped elements only if at least one element changed.
+    /// Start a chain when the first variable expands to a mixed union and the
+    /// second remains a variable. The next substitution requests the full input
+    /// at this width and can use it as the base of subsequent extensions.
+    fn map_variable_pair(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        mapped: &mut impl Iterator<Item = Type<'db>>,
+    ) -> Type<'db> {
+        let first = mapped.next().unwrap();
+        let mut builder = UnionBuilder::new(db, env).unpack_aliases(false);
+        let prefix = match first {
+            Type::Union(union)
+                if !union.recursively_defined(db).is_yes()
+                    && union.elements(db).len() + 1 >= WIDE_UNION
+                    && is_mixed_prefix(union.elements(db)) =>
+            {
+                union
+            }
+            _ => {
+                builder.add_in_place(first);
+                builder.add_in_place(mapped.next().unwrap());
+                return builder.build();
+            }
+        };
+        let program = env.program(db);
+        let members = prefix.elements(db);
+        let base = if let Some(base) = prefix.previous_base(db, program)
+            && let Some(seed) = normalize_in_blocks(db, program, members, base)
+        {
+            builder.restore_prefix(seed);
+            base
+        } else {
+            builder.add_in_place(first);
+            members.len() + 1
+        };
+        // Add the second operand in the caller, preserving the query depth and
+        // the order of comparisons relative to its substitution.
+        let last = mapped.next().unwrap();
+        builder.add_in_place(last);
+        let result = builder.build();
+        if matches!(last, Type::TypeVar(_)) {
+            Self::record_base(db, program, result, members, last, base);
+        }
+        result
+    }
+
+    fn map_trailing_variable(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        elements: Box<[Type<'db>]>,
+        base: usize,
+    ) -> Type<'db> {
+        let program = env.program(db);
+        let Some(result) = normalize_in_blocks(db, program, &elements, base) else {
+            // A comparison participated in a cycle. Normalize the original input
+            // so each comparison can recover in the enclosing inference context.
+            return OrderedUnionInput::new(db, program, elements, false, RecursivelyDefined::No)
+                .normalize(db);
+        };
+        let (&last, prefix) = elements.split_last().unwrap();
+        if matches!(last, Type::NominalInstance(_) | Type::Dynamic(_)) {
+            Self::record_base(db, program, result, prefix, last, base);
+        }
+        result
+    }
+
+    /// Return the first changed index and the mapped sequence when a member changes.
     fn map_changed_elements(
         self,
         db: &'db dyn Db,
         map: impl FnMut(&Type<'db>) -> Type<'db>,
-    ) -> Option<impl Iterator<Item = Type<'db>>> {
+    ) -> Option<(usize, impl Iterator<Item = Type<'db>>)> {
         let elements = self.elements(db);
         let mut mapped = elements.iter().map(map);
         let (i, changed) = mapped
             .by_ref()
             .enumerate()
             .find(|(i, ty)| *ty != elements[*i])?;
-        Some(elements[..i].iter().copied().chain([changed]).chain(mapped))
+        Some((
+            i,
+            elements[..i].iter().copied().chain([changed]).chain(mapped),
+        ))
     }
 
     /// A fallible version of [`UnionType::map`].
@@ -1852,5 +1954,98 @@ impl RecursivelyDefined {
             (RecursivelyDefined::Yes, _) | (_, RecursivelyDefined::Yes) => RecursivelyDefined::Yes,
             _ => RecursivelyDefined::No,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UnionBuilder, UnionType, WIDE_UNION};
+    use crate::db::tests::{TestDb, setup_db};
+    use crate::types::{BoundTypeVarInstance, KnownClass, Type, TypeVarVariance};
+    use ruff_python_ast::name::Name;
+    use salsa::Database as _;
+
+    /// Specialize the two variables of `T | U` separately, as in the return type of
+    /// `dict.__or__` after binding the receiver and then the argument.
+    fn specialize_pair<'db>(db: &'db TestDb, prefix: Type<'db>, last: Type<'db>) -> Type<'db> {
+        let env = db.program_environment();
+        let [t, u] = ["T", "U"].map(|name| {
+            Type::TypeVar(BoundTypeVarInstance::synthetic(
+                db,
+                &env,
+                Name::new_static(name),
+                TypeVarVariance::Invariant,
+            ))
+        });
+        UnionType::from_two_elements_leave_aliases(db, &env, t, u)
+            .expect_union()
+            .map_leave_aliases(db, &env, |&ty| if ty == t { prefix } else { ty })
+            .expect_union()
+            .map_leave_aliases(db, &env, |&ty| if ty == u { last } else { ty })
+    }
+
+    fn replay<'db>(db: &'db TestDb, members: &[Type<'db>]) -> Type<'db> {
+        members
+            .iter()
+            .copied()
+            .fold(
+                UnionBuilder::new(db, &db.program_environment()).unpack_aliases(false),
+                UnionBuilder::add,
+            )
+            .build()
+    }
+
+    #[test]
+    fn successive_substitutions_reuse_a_mixed_union_and_preserve_reductions() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let mut members = vec![Type::unknown(), KnownClass::Bool.to_instance(&db, &env)];
+        let mut prefix = replay(&db, &members);
+
+        // Cross the first wide mapping and append thirteen more members, exercising
+        // multiple blocks when the next substitution normalizes the prefix.
+        for i in (0..).take(WIDE_UNION + 13 - members.len()) {
+            let last = Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)]);
+            prefix = specialize_pair(&db, prefix, last);
+            members.push(last);
+            assert_eq!(prefix, replay(&db, &members));
+        }
+        assert_eq!(
+            prefix.expect_union().previous_base(&db, env.program(&db)),
+            Some(WIDE_UNION)
+        );
+
+        // The incoming `int` removes `bool` from the initial block. Check the order
+        // of all surviving members and discard the partition after the reduction.
+        let int = KnownClass::Int.to_instance(&db, &env);
+        let reduced = specialize_pair(&db, prefix, int);
+        members.push(int);
+        assert_eq!(reduced, replay(&db, &members));
+        assert_eq!(
+            reduced.expect_union().previous_base(&db, env.program(&db)),
+            None
+        );
+    }
+
+    #[test]
+    fn normalizing_mixed_tuple_elements_only_interns_the_requested_input() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let mut members = vec![Type::unknown()];
+        members
+            .extend((0..10).map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)])));
+
+        events_db.clear_salsa_events();
+        UnionType::from_elements_leave_aliases(&db, &env, members);
+        let inputs = events_db
+            .take_salsa_events()
+            .iter()
+            .filter(|event| {
+                matches!(event.kind, salsa::EventKind::DidInternValue { key, .. }
+                    if db.ingredient_debug_name(key.ingredient_index()) == "OrderedUnionInput")
+            })
+            .count();
+        assert_eq!(inputs, 1);
     }
 }
