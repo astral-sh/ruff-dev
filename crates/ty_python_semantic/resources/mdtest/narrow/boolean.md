@@ -96,3 +96,26 @@ def check(value: int | str | None, flag: bool):
     isinstance(value, str) and (flag or reveal_type(value))  # revealed: str
     reveal_type(value)  # revealed: int | str
 ```
+
+## Rechecking attributes after failed pairs
+
+Each early return rules out values with both attributes in the pair. The first pair makes the nested
+`hasattr` checks contradictory. The last pair rules out `int`, since integers have both `real` and
+`imag`.
+
+```py
+def check(value: object):
+    if hasattr(value, "x") and hasattr(value, "y"):
+        return
+    reveal_type(value)  # revealed: ~<Protocol with members 'x'> | ~<Protocol with members 'y'>
+    if hasattr(value, "width") and hasattr(value, "height"):
+        return
+    if hasattr(value, "real") and hasattr(value, "imag"):
+        return
+
+    if hasattr(value, "y"):
+        if hasattr(value, "x"):
+            reveal_type(value)  # revealed: Never
+    if isinstance(value, (int, str)):
+        reveal_type(value + "!")  # revealed: str
+```

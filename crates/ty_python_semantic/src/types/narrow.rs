@@ -13,6 +13,7 @@ use crate::types::function::KnownFunction;
 use crate::types::infer::{ExpressionInference, infer_same_file_expression_type};
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::match_pattern::PatternCacheKey;
+use crate::types::set_theoretic::AttributeProduct;
 use crate::types::special_form::TypeQualifier;
 use crate::types::tuple::{TupleElement, TupleLength, TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictSchema, TypedDictType};
@@ -1177,6 +1178,90 @@ impl<'db> NarrowingInput<'db> {
 }
 
 impl<'db> NarrowingConstraint<'db> {
+    /// Apply a path of constraints, ordered from the use back to its binding.
+    pub(crate) fn apply_path(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        base: Type<'db>,
+        path: &[&Self],
+    ) -> Type<'db> {
+        let Some((&first, rest)) = path.split_first() else {
+            return base;
+        };
+        if let Some(product) = Self::attribute_product(db, env, base, path) {
+            return Type::Union(UnionType::from_attribute_product(db, product));
+        }
+        let combined = rest
+            .iter()
+            .fold(first.clone(), |acc, item| item.merge_constraint_and(acc));
+        Self::intersection(base)
+            .merge_constraint_and(combined)
+            .evaluate_constraint_type(db, env)
+    }
+
+    /// Each failed pair of attribute tests on an object permits two alternatives.
+    /// When all names are distinct, every combination of these alternatives is
+    /// possible and contributes a distinct arm. Keep the factors until a consumer
+    /// needs to enumerate the union.
+    fn attribute_product(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        base: Type<'db>,
+        path: &[&Self],
+    ) -> Option<AttributeProduct<'db>> {
+        let base = if base == Type::object() {
+            if !path
+                .iter()
+                .any(|c| matches!(c.0, NarrowingConstraintKind::Combined(_)))
+            {
+                return None;
+            }
+            None
+        } else {
+            Some(base.as_union()?.attribute_product(db)?)
+        };
+        let mut seen = FxHashSet::default();
+        let groups: Box<[_]> = path
+            .iter()
+            .rev()
+            .map(|constraint| constraint.independent_attributes(db, env, &mut seen))
+            .collect::<Option<_>>()?;
+        let mut next = base;
+        while let Some(previous) = next {
+            for group in previous.groups(db) {
+                for ty in group {
+                    if seen.contains(ty.attribute_test(db, env)?) {
+                        return None;
+                    }
+                }
+            }
+            next = previous.base(db);
+        }
+        Some(AttributeProduct::new(db, env.program(db), base, groups))
+    }
+
+    fn independent_attributes(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        seen: &mut FxHashSet<&'db str>,
+    ) -> Option<Box<[Type<'db>]>> {
+        if self.disjuncts(false).next().is_some() {
+            return None;
+        }
+        let group: Box<[_]> = self
+            .disjuncts(true)
+            .map(|disjunct| {
+                let [NarrowingOperation::Intersection(ty)] = disjunct.conjuncts.as_slice() else {
+                    return None;
+                };
+                seen.insert(ty.attribute_test(db, env)?).then_some(*ty)
+            })
+            .collect::<Option<_>>()?;
+        (!group.is_empty() && (group.len() == 1 || group.iter().all(|ty| ty.is_intersection())))
+            .then_some(group)
+    }
+
     /// Create an "intersection" constraint: the previous type will be
     /// intersected with this constraint
     pub(crate) fn intersection(constraint: Type<'db>) -> Self {

@@ -1237,6 +1237,9 @@ impl<'db> Type<'db> {
     /// A `true` result still needs a relation check. For example, an alias may expand to `Never`.
     fn might_be_equivalent_to_never(self, db: &'db dyn Db) -> bool {
         match self {
+            // An object can have exactly the required attributes and omit
+            // the others, since their names are independent.
+            Type::Union(union) if union.attribute_product(db).is_some() => false,
             Type::NominalInstance(_)
             | Type::LiteralValue(_)
             | Type::Dynamic(_)

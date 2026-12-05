@@ -23,11 +23,61 @@ mod generic_gradual_intersections;
 
 pub(crate) use builder::{IntersectionBuilder, UnionBuilder};
 
+/// Cartesian product of independent attribute tests on an `object`.
+/// Each term requires or excludes a single read-only attribute of type
+/// `object`. The names are distinct and absent from `object`, so all
+/// combinations are possible and no resulting arm subsumes another.
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
-pub struct UnionType<'db> {
-    /// The union type includes values in any of these types.
+pub struct AttributeProduct<'db> {
+    #[returns(copy)]
+    program: Program<'db>,
+    #[returns(copy)]
+    pub(crate) base: Option<AttributeProduct<'db>>,
     #[returns(deref)]
-    pub elements: Box<[Type<'db>]>,
+    pub(crate) groups: Box<[Box<[Type<'db>]>]>,
+}
+
+impl get_size2::GetSize for AttributeProduct<'_> {}
+
+#[salsa::tracked]
+impl<'db> AttributeProduct<'db> {
+    #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+    fn elements(self, db: &'db dyn Db) -> Box<[Type<'db>]> {
+        let env = ProgramEnvironment::from_program(self.program(db));
+        let initial = [Type::object()];
+        let base = self.base(db).map_or(&initial[..], |base| base.elements(db));
+        let mut elements = Vec::new();
+        for terms in self
+            .groups(db)
+            .iter()
+            .map(|group| group.iter().copied())
+            .multi_cartesian_product()
+        {
+            // Narrowing distributes each conjunction over the previous union.
+            // Its arms vary fastest, but their terms come first.
+            for &arm in base {
+                elements.push(
+                    IntersectionBuilder::new(db, &env)
+                        .add_positive(arm)
+                        .positive_elements(terms.iter().copied())
+                        .build(),
+                );
+            }
+        }
+        elements.into_boxed_slice()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub enum UnionStorage<'db> {
+    Elements(Box<[Type<'db>]>),
+    Attributes(AttributeProduct<'db>),
+}
+
+#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
+pub struct UnionType<'db> {
+    #[returns(ref)]
+    storage: UnionStorage<'db>,
     /// Whether the value pointed to by this type is recursively defined.
     /// If `Yes`, union literal widening is performed early.
     #[returns(copy)]
@@ -117,6 +167,37 @@ impl get_size2::GetSize for UnionType<'_> {}
 
 #[salsa::tracked]
 impl<'db> UnionType<'db> {
+    pub fn new(
+        db: &'db dyn Db,
+        elements: Box<[Type<'db>]>,
+        recursively_defined: RecursivelyDefined,
+    ) -> Self {
+        Self::new_internal(db, UnionStorage::Elements(elements), recursively_defined)
+    }
+
+    /// The union type includes values in any of these types.
+    pub fn elements(self, db: &'db dyn Db) -> &'db [Type<'db>] {
+        match self.storage(db) {
+            UnionStorage::Elements(elements) => elements,
+            UnionStorage::Attributes(product) => product.elements(db),
+        }
+    }
+
+    pub(crate) fn from_attribute_product(db: &'db dyn Db, product: AttributeProduct<'db>) -> Self {
+        Self::new_internal(
+            db,
+            UnionStorage::Attributes(product),
+            RecursivelyDefined::No,
+        )
+    }
+
+    pub(crate) fn attribute_product(self, db: &'db dyn Db) -> Option<AttributeProduct<'db>> {
+        match self.storage(db) {
+            UnionStorage::Attributes(product) => Some(*product),
+            UnionStorage::Elements(_) => None,
+        }
+    }
+
     /// Create a union from a list of elements
     /// (which may be eagerly simplified into a different variant of [`Type`] altogether).
     ///
@@ -167,6 +248,12 @@ impl<'db> UnionType<'db> {
         env: &ProgramEnvironment<'db>,
         types: &[Type<'db>],
     ) -> Type<'db> {
+        // Every arm of an independent attribute product is already normalized.
+        if let [Type::Union(union)] = types
+            && union.attribute_product(db).is_some()
+        {
+            return Type::Union(*union);
+        }
         // Most reads see one binding. The builder still needs to expand aliases,
         // normalize literals and unions, and turn `Top[Divergent]` into plain `object`.
         if let [ty] = types
