@@ -8,6 +8,7 @@ use std::debug_assert_matches;
 use std::marker::PhantomData;
 
 use itertools::Itertools;
+use salsa::plumbing::AsId;
 
 use super::class::ClassInstanceFlags;
 use super::protocol_class::{ProtocolInterface, ProtocolInterfaceView, StructuralMemberPriority};
@@ -248,13 +249,37 @@ fn excludes_ancestor<'db>(
     source: super::StaticClassLiteral<'db>,
     target: super::StaticClassLiteral<'db>,
 ) -> bool {
-    source.try_mro_ancestors(db, None).is_ok_and(|bases| {
-        bases.iter().all(|base| match base {
-            ClassBase::Class(class) => class.class_literal(db) != ClassLiteral::Static(target),
-            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => false,
-            ClassBase::Generic | ClassBase::Protocol | ClassBase::TypedDict(_) => true,
-        })
+    static_ancestors(db, source).is_some_and(|ancestors| {
+        ancestors
+            .binary_search_by_key(&target.as_id(), AsId::as_id)
+            .is_err()
     })
+}
+
+/// Return the static classes among `source`'s proper ancestors if its MRO is complete.
+///
+/// Wide unions compare each class with many others. Resolve generic bases to their
+/// origins once per source class, and sort the ancestors by Salsa ID for binary search.
+#[salsa::tracked(returns(as_deref), cycle_initial=|_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+fn static_ancestors<'db>(
+    db: &'db dyn Db,
+    source: super::StaticClassLiteral<'db>,
+) -> Option<Box<[super::StaticClassLiteral<'db>]>> {
+    let bases = source.try_mro_ancestors(db, None).ok()?;
+    let mut ancestors = Vec::with_capacity(bases.len());
+    for base in bases {
+        match base {
+            ClassBase::Class(class) => {
+                if let Some(literal) = class.static_class_literal(db) {
+                    ancestors.push(literal);
+                }
+            }
+            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => return None,
+            ClassBase::Generic | ClassBase::Protocol | ClassBase::TypedDict(_) => {}
+        }
+    }
+    ancestors.sort_unstable_by_key(AsId::as_id);
+    Some(ancestors.into_boxed_slice())
 }
 
 impl<'db> NominalInstanceType<'db> {
