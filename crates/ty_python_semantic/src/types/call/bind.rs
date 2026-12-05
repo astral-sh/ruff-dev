@@ -1209,8 +1209,7 @@ impl<'db> Bindings<'db> {
         }
 
         let parameter_type = Type::any();
-        let mut remaining = targets.iter().copied().collect::<FxOrderSet<_>>();
-        let mut specialized = Vec::with_capacity(self.elements.len());
+        let mut specialized = SmallVec::<[_; 2]>::new();
         for element in &mut self.elements {
             let [CallableItem::Regular(binding)] = element.items.as_mut_slice() else {
                 return false;
@@ -1234,14 +1233,20 @@ impl<'db> Bindings<'db> {
                     return false;
                 }
             }
-            let Some(signature) = overload
-                .signature
-                .specialize_self_return(db, env, receiver, &remaining)
-            else {
+            let Some(instance) = overload.signature.self_return_instance(db, env, receiver) else {
                 return false;
             };
-            remaining.swap_remove(&signature.return_ty);
-            specialized.push((overload, signature));
+            specialized.push((overload, instance));
+        }
+
+        if !targets.iter().all(|target| target.is_nominal_instance()) {
+            return false;
+        }
+        let mut remaining = targets.iter().copied().collect::<FxOrderSet<_>>();
+        for (_, instance) in &specialized {
+            if !remaining.swap_remove(instance) {
+                return false;
+            }
         }
 
         for target in targets {
@@ -1256,7 +1261,7 @@ impl<'db> Bindings<'db> {
         for target in remaining {
             if specialized
                 .iter()
-                .all(|(_, signature)| signature.return_ty.is_assignable_to(db, env, target))
+                .all(|(_, instance)| instance.is_assignable_to(db, env, target))
             {
                 return false;
             }
@@ -1266,9 +1271,19 @@ impl<'db> Bindings<'db> {
             return false;
         }
 
-        for (overload, signature) in specialized {
-            overload.return_ty = signature.return_ty;
-            overload.signature = signature;
+        for (overload, instance) in specialized {
+            let context = overload
+                .signature
+                .generic_context
+                .expect("implicit Self context");
+            overload.inference = Some(TypeVarInference::new(
+                db,
+                context,
+                [Some(instance)].as_slice(),
+                TypeVarInferenceSolutions::Single,
+            ));
+            overload.return_ty = instance;
+            overload.inference_state = InferenceState::Prepared;
         }
         true
     }
@@ -4970,14 +4985,15 @@ impl<'db> CallableBinding<'db> {
                     .matching_overloads
                     .iter()
                     .any(|(index, binding)| {
-                        binding.ignored_declared_constraints
+                        binding.inference_state == InferenceState::RetriedWithoutDeclaredConstraints
                             && case.selected_overloads.contains(index)
                     })
             });
         }
 
-        self.selected_overloads()
-            .any(|(_, overload)| overload.ignored_declared_constraints)
+        self.selected_overloads().any(|(_, overload)| {
+            overload.inference_state == InferenceState::RetriedWithoutDeclaredConstraints
+        })
     }
 
     /// Returns the deprecated implementation, taking precedence over any deprecated overloads.
@@ -7474,21 +7490,26 @@ impl<'db> CallInference<'_, 'db> {
             == Some(false)
     }
 
+    /// Prepare an already determined return type for ordinary argument validation.
+    fn known_result(&self, inference: Option<TypeVarInference<'db>>) -> InferredCall<'db> {
+        InferredCall {
+            inferable_typevars: self.inferable_typevars,
+            inference,
+            return_ty: self.return_ty,
+            arguments_validated: false,
+            ignored_declared_constraints: false,
+            errors: Vec::new(),
+            constraint_set_errors: vec![false; self.arguments.len()],
+        }
+    }
+
     fn infer(&self, constraints: &ConstraintSetBuilder<'db>) -> InferredCall<'db> {
         let db = self.db;
-        let mut constraint_set_errors = vec![false; self.arguments.len()];
         let Some(generic_context) = self.signature.generic_context else {
-            return InferredCall {
-                inferable_typevars: self.inferable_typevars,
-                inference: None,
-                return_ty: self.return_ty,
-                arguments_validated: false,
-                ignored_declared_constraints: false,
-                errors: Vec::new(),
-                constraint_set_errors,
-            };
+            return self.known_result(None);
         };
 
+        let mut constraint_set_errors = vec![false; self.arguments.len()];
         if uses_legacy_inference(db, generic_context) {
             return self.infer_legacy(constraints, generic_context, constraint_set_errors);
         }
@@ -7496,11 +7517,7 @@ impl<'db> CallInference<'_, 'db> {
         // A starred parameter annotation depends on the complete argument list. Other calls
         // can share the solver result while validating each call's own arguments.
         if generic_context.program(db) == self.env.program(db)
-            && self
-                .signature
-                .parameters()
-                .variadic()
-                .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
+            && self.signature.parameters().starred_variadic().is_none()
         {
             let relations: SmallVec<[_; 4]> = self
                 .argument_relations()
@@ -9371,6 +9388,18 @@ pub(crate) fn inferable_typevar_occurrences<'db>(
     visitor.count.get()
 }
 
+/// The stage reached by an overload's type-variable inference.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+enum InferenceState {
+    Unchecked,
+    /// The receiver determines the solution in `Binding::inference`. The
+    /// arguments still need validation against the specialized signature.
+    Prepared,
+    Checked,
+    /// The solver obtained the checked result after discarding the declared type.
+    RetriedWithoutDeclaredConstraints,
+}
+
 /// Binding information for one of the overloads of a callable.
 #[derive(Debug, Clone, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct Binding<'db> {
@@ -9409,8 +9438,7 @@ pub(crate) struct Binding<'db> {
     /// The type-variable inference result for this binding, if the callable is generic.
     inference: Option<TypeVarInference<'db>>,
 
-    /// Whether the solver retried without the declared type.
-    ignored_declared_constraints: bool,
+    inference_state: InferenceState,
 
     /// Whether these arguments construct a partial instead of completing a call.
     is_partial_application: bool,
@@ -9525,7 +9553,7 @@ impl<'db> Binding<'db> {
             constructor_context: None,
             inferable_typevars: TypeVarSet::None,
             inference: None,
-            ignored_declared_constraints: false,
+            inference_state: InferenceState::Unchecked,
             is_partial_application: false,
             argument_matches: Box::from([]),
             variadic_argument_matched_to_variadic_parameter: false,
@@ -9775,7 +9803,9 @@ impl<'db> Binding<'db> {
         let mut tcx_kind = TypeContextKind::preference();
 
         // If this is a generic call, specialize the parameter type using the computed constraints.
-        if let Some(generic_context) = self.signature.generic_context {
+        if let Some(generic_context) = self.signature.generic_context
+            && self.inference_state != InferenceState::Prepared
+        {
             let ordinary_context = || {
                 cache.ordinary.get_or_init(|| {
                     self.argument_type_context_specialization(
@@ -10368,10 +10398,17 @@ impl<'db> Binding<'db> {
         }
 
         let call = CallInference::new(db, env, self, arguments, call_expression_tcx);
-        let inferred = call
-            .infer_structured(constraints)
-            .unwrap_or_else(|| call.infer(constraints));
-        self.ignored_declared_constraints = inferred.ignored_declared_constraints;
+        let inferred = if self.inference_state == InferenceState::Prepared {
+            call.known_result(self.inference)
+        } else {
+            call.infer_structured(constraints)
+                .unwrap_or_else(|| call.infer(constraints))
+        };
+        self.inference_state = if inferred.ignored_declared_constraints {
+            InferenceState::RetriedWithoutDeclaredConstraints
+        } else {
+            InferenceState::Checked
+        };
 
         let mut checker = ArgumentTypeChecker::new(
             db,
@@ -10684,7 +10721,7 @@ impl<'db> Binding<'db> {
             return_ty: self.return_ty,
             inferable_typevars: self.inferable_typevars,
             inference: self.inference,
-            ignored_declared_constraints: self.ignored_declared_constraints,
+            inference_state: self.inference_state,
             argument_matches: self.argument_matches.clone(),
             parameter_tys: self.parameter_tys.clone(),
             errors: self.errors.clone(),
@@ -10696,7 +10733,7 @@ impl<'db> Binding<'db> {
             return_ty,
             inferable_typevars,
             inference,
-            ignored_declared_constraints,
+            inference_state,
             argument_matches,
             parameter_tys,
             errors,
@@ -10705,7 +10742,7 @@ impl<'db> Binding<'db> {
         self.return_ty = return_ty;
         self.inferable_typevars = inferable_typevars;
         self.inference = inference;
-        self.ignored_declared_constraints = ignored_declared_constraints;
+        self.inference_state = inference_state;
         self.argument_matches = argument_matches;
         self.parameter_tys = parameter_tys;
         self.errors = errors;
@@ -10749,7 +10786,7 @@ impl<'db> Binding<'db> {
         self.return_ty = self.initial_return_type(db);
         self.inferable_typevars = TypeVarSet::None;
         self.inference = None;
-        self.ignored_declared_constraints = false;
+        self.inference_state = InferenceState::Unchecked;
         self.argument_matches = Box::from([]);
         self.parameter_tys = Box::from([]);
         self.errors.clear();
@@ -10761,7 +10798,7 @@ struct BindingSnapshot<'db> {
     return_ty: Type<'db>,
     inferable_typevars: TypeVarSet<'db>,
     inference: Option<TypeVarInference<'db>>,
-    ignored_declared_constraints: bool,
+    inference_state: InferenceState,
     argument_matches: Box<[MatchedArgument<'db>]>,
     parameter_tys: Box<[Option<Type<'db>>]>,
     errors: Vec<BindingError<'db>>,
@@ -10802,7 +10839,7 @@ impl CallableBindingSnapshot<'_> {
                 snapshot.return_ty = binding.return_ty;
                 snapshot.inferable_typevars = binding.inferable_typevars;
                 snapshot.inference = binding.inference;
-                snapshot.ignored_declared_constraints = binding.ignored_declared_constraints;
+                snapshot.inference_state = binding.inference_state;
                 snapshot
                     .argument_matches
                     .clone_from(&binding.argument_matches);

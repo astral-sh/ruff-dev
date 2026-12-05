@@ -10,7 +10,7 @@
 //! argument types and return types. For each callable type in the union, the call expression's
 //! arguments must match _at least one_ overload.
 
-use crate::{Program, ProgramEnvironment};
+use crate::ProgramEnvironment;
 use std::cell::LazyCell;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -1995,17 +1995,18 @@ impl<'db> Signature<'db> {
             .then_some(variable)
     }
 
-    /// Specialize a bare `Self` return if the bound receiver supplies one of the targets.
-    /// The caller checks that the other arguments and the expected union admit this solution.
-    pub(super) fn specialize_self_return(
+    /// Return the solution for a bare `Self` determined by the receiver alone.
+    /// The caller checks the supplied arguments and the expected return type.
+    pub(super) fn self_return_instance(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         receiver: Type<'db>,
-        targets: &FxOrderSet<Type<'db>>,
-    ) -> Option<Self> {
+    ) -> Option<Type<'db>> {
         let variable = self.return_ty.as_typevar()?;
-        if self.sole_implicit_self(db)? != variable {
+        if self.sole_implicit_self(db)? != variable
+            || self.generic_context?.program(db) != env.program(db)
+        {
             return None;
         }
         let instance = match (self.parameters[0].annotated_type(), receiver) {
@@ -2015,32 +2016,19 @@ impl<'db> Signature<'db> {
             }
             _ => return None,
         };
-        if !instance.is_nominal_instance() || !targets.contains(&instance) {
+        let bound = variable.typevar(db).upper_bound(db, env)?;
+        // All supplied arguments after the receiver match `Any`, so a captured
+        // TypeVarTuple can only be matched against an empty tuple. Keep the
+        // general solver if the bound of `Self` could depend on that pack.
+        if bound
+            .as_nominal_instance()
+            .is_none_or(|instance| instance.class(db, env).is_generic())
+            && self.parameters.starred_variadic().is_some()
+        {
             return None;
         }
-
-        // A large annotation on an omitted parameter can be shared by many
-        // receivers and call sites, even when their signatures are freshened.
-        #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _| true, heap_size=ruff_memory_usage::heap_size)]
-        fn parameter_contains_self<'db>(
-            db: &'db dyn Db,
-            program: Program<'db>,
-            ty: Type<'db>,
-        ) -> bool {
-            ty.contains_self(db, &ProgramEnvironment::from_program(program))
-        }
-
-        if self.parameters.iter().skip(1).any(|parameter| {
-            parameter_contains_self(db, env.program(db), parameter.annotated_type())
-        }) {
-            return None;
-        }
-        let mut signature = self.with_self_upper_bound(db, env, variable)?;
-        if !receiver.is_subtype_of(db, env, signature.parameters[0].annotated_type()) {
-            return None;
-        }
-        signature.return_ty = instance;
-        Some(signature)
+        (instance.is_nominal_instance() && instance.is_subtype_of(db, env, bound))
+            .then_some(instance)
     }
 
     /// Replaces an unused implicit `Self` receiver with its upper bound.
@@ -2053,15 +2041,7 @@ impl<'db> Signature<'db> {
         if self.needs_self_mapping(db, env, &self.parameters.as_slice()[1..]) {
             return None;
         }
-        self.with_self_upper_bound(db, env, self_typevar)
-    }
 
-    fn with_self_upper_bound(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        self_typevar: BoundTypeVarInstance<'db>,
-    ) -> Option<Self> {
         let bound = self_typevar.typevar(db).upper_bound(db, env)?;
         let mut signature = self.clone();
         let receiver = Arc::make_mut(&mut signature.parameters.data)
@@ -5893,6 +5873,11 @@ impl<'db> Parameters<'db> {
         self.iter()
             .enumerate()
             .find(|(_, parameter)| parameter.is_variadic())
+    }
+
+    pub(super) fn starred_variadic(&self) -> Option<&Parameter<'db>> {
+        let (_, parameter) = self.variadic()?;
+        parameter.has_starred_annotation().then_some(parameter)
     }
 
     /// Return parameter (with index) for given name, or `None` if no such parameter.

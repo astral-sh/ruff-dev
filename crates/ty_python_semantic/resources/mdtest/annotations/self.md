@@ -172,6 +172,35 @@ def clone_gradual(x: First | Second):
     reveal_type(result)  # revealed: Gradual
 ```
 
+## Variadic parameter captured from an enclosing function
+
+The receiver determines `Self` when the call omits variadic arguments whose types are bound by
+`outer`.
+
+```py
+from typing import Any, Self
+
+def outer[*Ts](*values: *Ts) -> None:
+    if values:
+        return
+
+    class Base:
+        def clone(self, *args: *Ts) -> Self:
+            return self
+
+        def configure(self, *args: *tuple[*Ts], flag: Any) -> Self:
+            return self
+
+    class A(Base): ...
+    class B(Base): ...
+
+    def clone(value: A | B) -> None:
+        result: A | B = value.clone()
+        reveal_type(result)  # revealed: A | B
+        configured: A | B = value.configure(flag=True)
+        reveal_type(configured)  # revealed: A | B
+```
+
 ## Arguments carrying `Self` on a union of receivers
 
 The predicate passed to `Filter.configure` must accept a `Filter` and return a `bool`. Passing
