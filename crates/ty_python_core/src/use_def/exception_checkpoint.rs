@@ -182,14 +182,34 @@ impl CheckpointRun {
             Some(arm)
         };
 
-        // The first snapshot and its update suffice for a two-checkpoint run.
-        // Reconstruct the second only if we need it to compute another update.
-        if let [second] = self.updates.as_slice() {
+        // Materializing `latest` for the third checkpoint leaves the first and
+        // third tables in full. Both updates must fit in the space saved on the
+        // second table. Also count both updates when a sibling can undo an arm's writes.
+        let prior_update = if let [second] = self.updates.as_slice() {
             let mut snapshot = Box::new(self.first.clone());
             snapshot.apply_update(second);
             *latest = Some(snapshot);
-        }
-        CheckpointUpdate::between(latest.as_deref().unwrap_or(&self.first), builder, arm)
+            Some(second)
+        } else {
+            arm
+        };
+
+        // The first update replaces the incoming table. Once `latest` advances
+        // to the incoming checkpoint, its update replaces the preceding table.
+        let (previous, places) = match latest.as_deref() {
+            Some(previous) => (
+                previous,
+                previous.symbol_states.len() + previous.member_states.len(),
+            ),
+            None => (
+                &self.first,
+                builder.symbol_states.len() + builder.member_states.len(),
+            ),
+        };
+        let table_bytes = places * size_of::<PendingPlaceState>();
+        let prior_bytes = prior_update.map_or(0, |update| size_of_val(update.places.as_ref()));
+        let budget = table_bytes.saturating_sub(prior_bytes);
+        CheckpointUpdate::between(previous, builder, arm.is_some(), budget)
     }
 }
 
@@ -197,7 +217,8 @@ impl CheckpointUpdate {
     fn between(
         previous: &FlowSnapshot,
         current: &UseDefMapBuilder<'_>,
-        arm: Option<&Self>,
+        is_sibling: bool,
+        budget: usize,
     ) -> Option<Self> {
         fn changed<'a, I: Idx + Into<ScopedPlaceId>>(
             previous: &IndexSlice<I, PendingPlaceState>,
@@ -228,27 +249,11 @@ impl CheckpointUpdate {
             &current.member_states,
             &mut changes,
         );
-        // A sibling can undo most of the preceding arm's writes. When starting
-        // a new run would release `latest`, two large deltas can cost more than
-        // the full snapshot they replace.
-        let (stored_changes, places) = if let Some(arm) = arm {
-            (
-                changes.len() + arm.places.len(),
-                previous.symbol_states.len() + previous.member_states.len(),
-            )
-        } else {
-            (
-                changes.len(),
-                current.symbol_states.len() + current.member_states.len(),
-            )
-        };
-        if stored_changes * size_of::<(ScopedPlaceId, PendingPlaceState)>()
-            >= places * size_of::<PendingPlaceState>()
-        {
+        if changes.len() * size_of::<(ScopedPlaceId, PendingPlaceState)>() >= budget {
             return None;
         }
         Some(Self {
-            is_sibling: arm.is_some(),
+            is_sibling,
             state: current.checkpoint_state.snapshot(),
             reachability: current.reachability,
             checkpoint_flow: current.checkpoint_flow,
@@ -532,9 +537,26 @@ fn covered_places<I: Idx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scope::ScopeKind;
+    use crate::symbol::ScopedSymbolId;
 
     const FLOW: Option<ScopedReachabilityConstraintId> =
         Some(ScopedReachabilityConstraintId::AMBIGUOUS);
+
+    #[test]
+    fn third_checkpoint_counts_both_updates_against_the_middle_table() {
+        let mut builder = UseDefMapBuilder::new(ScopeKind::Function);
+        let mut checkpoints = ExceptionCheckpoints::default();
+        for index in 0..3 {
+            builder.add_place(ScopedSymbolId::from_usize(index).into());
+            checkpoints.push(&builder);
+        }
+
+        // One indexed change fits in the two-place middle table. Two indexed
+        // changes exceed its size, so the third checkpoint starts a new run.
+        assert_eq!(checkpoints.runs.len(), 2);
+        assert_eq!(checkpoints.runs[0].updates.len(), 1);
+    }
 
     #[test]
     fn unchanged_branches_preserve_binding_identity() {
