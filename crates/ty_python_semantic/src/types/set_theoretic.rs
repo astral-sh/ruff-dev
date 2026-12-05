@@ -3,6 +3,7 @@ use itertools::{Either, Itertools};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -23,27 +24,71 @@ mod generic_gradual_intersections;
 
 pub(crate) use builder::{IntersectionBuilder, UnionBuilder};
 
+/// The ordered members of a union, before or after normalization. Order matters
+/// for display and widening. Interning both here lets the normalization query
+/// and its result share the member list whenever the builder leaves it unchanged.
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
-pub struct UnionType<'db> {
-    /// The union type includes values in any of these types.
+struct UnionElements<'db> {
     #[returns(deref)]
-    pub elements: Box<[Type<'db>]>,
-    /// Whether the value pointed to by this type is recursively defined.
-    /// If `Yes`, union literal widening is performed early.
+    elements: Box<[Type<'db>]>,
     #[returns(copy)]
-    pub(crate) recursively_defined: RecursivelyDefined,
+    recursively_defined: RecursivelyDefined,
 }
+
+// The Salsa heap is tracked separately.
+impl get_size2::GetSize for UnionElements<'_> {}
+
+/// A union that can be used as a type. Raw normalization inputs can contain
+/// duplicates, nested unions, or even no members at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub struct UnionType<'db>(UnionElements<'db>);
 
 // For wide unions, memoizing whole inputs and indexing members in the builder
 // can avoid a quadratic number of pairwise comparisons.
 const WIDE_UNION: usize = 8;
 
-#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+/// Tuple iteration repeatedly joins pairs of field types. Keeping up to two
+/// members in the normalization key makes each cache hit a single interner
+/// lookup. Longer inputs can share their members with the resulting union.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+enum UnionInputMembers<'db> {
+    Empty,
+    Single(Type<'db>),
+    Pair([Type<'db>; 2]),
+    Shared {
+        members: UnionElements<'db>,
+        prefix_len: usize,
+    },
+}
+
+impl<'db> UnionInputMembers<'db> {
+    fn pair(left: Type<'db>, right: Type<'db>) -> Self {
+        match (left, right) {
+            (Type::Never, Type::Never) => Self::Empty,
+            (Type::Never, ty) | (ty, Type::Never) => Self::Single(ty),
+            _ => Self::Pair([left, right]),
+        }
+    }
+
+    fn elements_and_prefix_len(&self, db: &'db dyn Db) -> (&[Type<'db>], usize) {
+        match self {
+            Self::Empty => (&[], 0),
+            Self::Single(ty) => (std::slice::from_ref(ty), 0),
+            Self::Pair(pair) => (pair, 0),
+            Self::Shared {
+                members,
+                prefix_len,
+            } => (members.elements(db), *prefix_len),
+        }
+    }
+}
+
+#[salsa::interned(constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 struct OrderedUnionInput<'db> {
     #[returns(copy)]
     program: Program<'db>,
-    #[returns(deref)]
-    elements: Box<[Type<'db>]>,
+    #[returns(ref)]
+    members: UnionInputMembers<'db>,
     #[returns(copy)]
     unpack_aliases: bool,
     #[returns(copy)]
@@ -51,6 +96,54 @@ struct OrderedUnionInput<'db> {
 }
 
 impl<'db> OrderedUnionInput<'db> {
+    fn new<'a>(
+        db: &'db dyn Db,
+        program: Program<'db>,
+        elements: impl Into<Cow<'a, [Type<'db>]>>,
+        unpack_aliases: bool,
+        recursively_defined: RecursivelyDefined,
+    ) -> Self
+    where
+        'db: 'a,
+    {
+        let mut elements = elements.into();
+        // The builder ignores `Never`, but the original length determines which
+        // prefix to try. Every member of that prefix survives compaction.
+        let prefix_len = Self::nominal_prefix_len(&elements, recursively_defined);
+        if elements.len() > 2 && elements[prefix_len..].contains(&Type::Never) {
+            elements.to_mut().retain(|ty| *ty != Type::Never);
+        }
+        let members = match *elements {
+            [] | [Type::Never] => UnionInputMembers::Empty,
+            [ty] => UnionInputMembers::Single(ty),
+            [left, right] => UnionInputMembers::pair(left, right),
+            _ => UnionInputMembers::Shared {
+                members: UnionElements::new(db, elements, recursively_defined),
+                prefix_len,
+            },
+        };
+        Self::new_internal(db, program, members, unpack_aliases, recursively_defined)
+    }
+
+    fn nominal_prefix_len(
+        elements: &[Type<'db>],
+        recursively_defined: RecursivelyDefined,
+    ) -> usize {
+        let len = elements.len();
+        if len <= WIDE_UNION || recursively_defined.is_yes() {
+            return 0;
+        }
+        // A chain of dictionary merges often adds just one new member at each step.
+        // Clear the lowest set bit to reuse a shorter input while bounding recursion
+        // on a cache miss (e.g. 39 -> 38 -> 36 -> 32).
+        let split = len & (len - 1);
+        if elements[..split].iter().all(|ty| ty.is_nominal_instance()) {
+            split
+        } else {
+            0
+        }
+    }
+
     fn normalize(self, db: &'db dyn Db) -> Type<'db> {
         // A provisional redundancy check can drop a union member on one iteration and retain it
         // on the next. Build the union in the caller when normalization participates in a cycle.
@@ -73,23 +166,18 @@ impl<'db> OrderedUnionInput<'db> {
     fn build(self, db: &'db dyn Db) -> Type<'db> {
         let env = ProgramEnvironment::from_program(self.program(db));
         let mut builder = UnionBuilder::new(db, &env).unpack_aliases(self.unpack_aliases(db));
-        let mut elements = self.elements(db);
-        if elements.len() > WIDE_UNION && !self.recursively_defined(db).is_yes() {
-            // A chain of dictionary merges often adds just one new member at each step.
-            // Clear the lowest set bit to reuse a shorter input while bounding recursion
-            // on a cache miss (e.g. 39 -> 38 -> 36 -> 32).
-            let (prefix, suffix) = elements.split_at(elements.len() & (elements.len() - 1));
+        let (mut elements, prefix_len) = self.members(db).elements_and_prefix_len(db);
+        if prefix_len > 0 {
+            let (prefix, suffix) = elements.split_at(prefix_len);
 
             // Iterating a large tuple can repeat the same few types thousands of times.
             // Avoid interning overlapping copies of those inputs. Each prefix owns its
             // entire slice, even when all the prefixes simplify to the same type.
-            let distinct_nominals = {
+            let distinct = {
                 let mut seen = FxHashSet::default();
-                prefix
-                    .iter()
-                    .all(|ty| ty.is_nominal_instance() && seen.insert(ty))
+                prefix.iter().all(|ty| seen.insert(ty))
             };
-            if distinct_nominals && builder.try_add_nominal_prefix(prefix) {
+            if distinct && builder.try_add_nominal_prefix(prefix) {
                 elements = suffix;
             }
         }
@@ -112,11 +200,26 @@ pub(crate) fn walk_union<'db, V: visitor::TypeVisitor<'db> + ?Sized>(
     }
 }
 
-// The Salsa heap is tracked separately.
-impl get_size2::GetSize for UnionType<'_> {}
-
 #[salsa::tracked]
 impl<'db> UnionType<'db> {
+    pub(crate) fn new(
+        db: &'db dyn Db,
+        elements: Box<[Type<'db>]>,
+        recursively_defined: RecursivelyDefined,
+    ) -> Self {
+        Self(UnionElements::new(db, elements, recursively_defined))
+    }
+
+    /// The union includes values in any of these types.
+    pub fn elements(self, db: &'db dyn Db) -> &'db [Type<'db>] {
+        self.0.elements(db)
+    }
+
+    /// Recursively defined unions widen literals earlier during cycle recovery.
+    pub(crate) fn recursively_defined(self, db: &'db dyn Db) -> RecursivelyDefined {
+        self.0.recursively_defined(db)
+    }
+
     /// Create a union from a list of elements
     /// (which may be eagerly simplified into a different variant of [`Type`] altogether).
     ///
@@ -133,7 +236,7 @@ impl<'db> UnionType<'db> {
     {
         let mut iter_elements = elements.into_iter();
         if iter_elements.size_hint().0 >= WIDE_UNION {
-            let elements = iter_elements.map(Into::into).collect::<Box<[_]>>();
+            let elements = iter_elements.map(Into::into).collect::<Vec<_>>();
             return OrderedUnionInput::new(
                 db,
                 env.program(db),
@@ -238,10 +341,10 @@ impl<'db> UnionType<'db> {
         left: Type<'db>,
         right: Type<'db>,
     ) -> Type<'db> {
-        OrderedUnionInput::new(
+        OrderedUnionInput::new_internal(
             db,
             env.program(db),
-            [left, right].as_slice(),
+            UnionInputMembers::pair(left, right),
             false,
             RecursivelyDefined::No,
         )
@@ -280,7 +383,7 @@ impl<'db> UnionType<'db> {
             || (max == Some(1)
                 && matches!(elements.peek(), Some(Type::Union(union)) if union.elements(db).len() >= WIDE_UNION))
         {
-            let elements = elements.collect::<Box<[_]>>();
+            let elements = elements.collect::<Vec<_>>();
             return OrderedUnionInput::new(
                 db,
                 env.program(db),
@@ -303,16 +406,26 @@ impl<'db> UnionType<'db> {
     /// repeated linear scans.
     pub(super) fn contains_member(self, db: &'db dyn Db, ty: Type<'db>) -> bool {
         #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-        fn element_set<'db>(db: &'db dyn Db, union: UnionType<'db>) -> FxHashSet<Type<'db>> {
+        fn element_set<'db>(db: &'db dyn Db, union: UnionElements<'db>) -> FxHashSet<Type<'db>> {
             union.elements(db).iter().copied().collect()
         }
 
         let elements = self.elements(db);
         if elements.len() >= WIDE_UNION {
-            element_set(db, self).contains(&ty)
+            element_set(db, self.0).contains(&ty)
         } else {
             elements.contains(&ty)
         }
+    }
+
+    /// Membership can compare the same union against every element in a container.
+    pub(super) fn all_builtin_scalars(self, db: &'db dyn Db) -> bool {
+        #[salsa::tracked(returns(copy))]
+        fn all_builtin_scalars<'db>(db: &'db dyn Db, union: UnionElements<'db>) -> bool {
+            union.elements(db).iter().all(|ty| ty.is_builtin_scalar(db))
+        }
+
+        all_builtin_scalars(db, self.0)
     }
 
     /// Returns `true` if any direct element of this union is a type alias.
@@ -677,7 +790,7 @@ impl<'db> UnionType<'db> {
         OrderedUnionInput::new(
             db,
             env.program(db),
-            retained.into_boxed_slice(),
+            retained,
             false,
             self.recursively_defined(db),
         )
@@ -1773,5 +1886,176 @@ impl RecursivelyDefined {
             (RecursivelyDefined::Yes, _) | (_, RecursivelyDefined::Yes) => RecursivelyDefined::Yes,
             _ => RecursivelyDefined::No,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_db::testing::{
+        assert_function_query_was_not_run_by_name, find_will_execute_event_by_name,
+    };
+
+    use super::{
+        OrderedUnionInput, RecursivelyDefined, UnionBuilder, UnionInputMembers, UnionType,
+        WIDE_UNION,
+    };
+    use crate::db::tests::setup_db;
+    use crate::types::{LiteralValueType, Type};
+
+    #[test]
+    fn normalization_shares_unchanged_members() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let mut inputs: Vec<_> = (0..8)
+            .map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)]))
+            .collect();
+        inputs.push(Type::Never);
+
+        let program = env.program(&db);
+        let input = |tys| OrderedUnionInput::new(&db, program, tys, true, RecursivelyDefined::No);
+
+        // The original prefix covers every surviving member when only Never follows it.
+        // Moving Never to the front changes prefix reuse but leaves the same members.
+        let trailing = input(inputs.clone());
+        inputs.rotate_right(1);
+        let leading = input(inputs);
+        let result = trailing.normalize(&db);
+        assert_eq!(result, leading.normalize(&db));
+        let members = result.expect_union().0;
+        for (input, prefix_len) in [(trailing, 8), (leading, 0)] {
+            let expected = UnionInputMembers::Shared {
+                members,
+                prefix_len,
+            };
+            assert_eq!(*input.members(&db), expected);
+        }
+    }
+
+    #[test]
+    fn pairs_share_normalization_after_dropping_never() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let a = Type::int_literal(1);
+        let b = Type::int_literal(2);
+
+        for (left, right) in [
+            (a, b),
+            (a, Type::Never),
+            (Type::Never, b),
+            (Type::Never, Type::Never),
+        ] {
+            let expected = UnionType::from_two_elements_leave_aliases(&db, &env, left, right);
+            let mut inputs = [Type::Never; WIDE_UNION];
+            inputs[0] = left;
+            inputs[1] = right;
+
+            events_db.clear_salsa_events();
+            assert_eq!(
+                UnionType::from_elements_leave_aliases(&db, &env, inputs),
+                expected
+            );
+            let events = events_db.take_salsa_events();
+            assert_function_query_was_not_run_by_name(&db, "normalized", None, &events);
+        }
+    }
+
+    #[test]
+    fn place_reads_share_normalization_after_dropping_never() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let wide = UnionType::from_elements(
+            &db,
+            &env,
+            (0..WIDE_UNION).map(|i| Type::string_literal(&db, i.to_string().as_str())),
+        );
+        // The call has an extra alternative that raises. Neither the call nor the
+        // place read has a nominal prefix, so both can share the same query.
+        let mut inputs = [Type::Never; WIDE_UNION];
+        inputs[0] = Type::int_literal(0);
+        inputs[1] = wide;
+        let expected = UnionType::from_elements(&db, &env, inputs.into_iter().chain([Type::Never]));
+
+        events_db.clear_salsa_events();
+        assert_eq!(
+            UnionType::normalize_place_types(&db, &env, &inputs),
+            expected
+        );
+        let events = events_db.take_salsa_events();
+        assert_function_query_was_not_run_by_name(&db, "normalized", None, &events);
+    }
+
+    #[test]
+    fn never_does_not_introduce_extra_nominal_prefixes() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let members: Vec<_> = (0..15)
+            .map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)]))
+            .collect();
+
+        // A 16-element input needs no cached prefixes. Splitting after dropping
+        // Never would retain separate lists of 14, 12, and 8 members.
+        let inputs = std::iter::once(Type::Never).chain(members.iter().copied());
+        let result = UnionType::from_elements(&db, &env, inputs);
+        assert_eq!(result.expect_union().elements(&db), members);
+
+        // Requesting the first 14 members should still be a cache miss.
+        events_db.clear_salsa_events();
+        UnionType::from_elements(&db, &env, members[..14].iter().copied());
+        let events = events_db.take_salsa_events();
+        assert!(find_will_execute_event_by_name(&db, "normalized", None, &events).is_some());
+    }
+
+    #[test]
+    fn never_preserves_a_reusable_nominal_prefix() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let prefix: Vec<_> = (0..8)
+            .map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)]))
+            .collect();
+
+        // First normalize 11 inputs. The split at 10 includes literals, so we
+        // cannot reuse that prefix. Adding Never gives the same members but
+        // moves the split to 8, where we can cache the nominal prefix.
+        let inputs = prefix.iter().copied().chain((0..3).map(Type::int_literal));
+        let expected = UnionType::from_elements(&db, &env, inputs.clone());
+        assert_eq!(
+            UnionType::from_elements(&db, &env, inputs.chain([Type::Never])),
+            expected
+        );
+
+        events_db.clear_salsa_events();
+        let result = UnionType::from_elements(&db, &env, prefix.iter().copied());
+        assert_eq!(result.expect_union().elements(&db), prefix);
+        let events = events_db.take_salsa_events();
+        assert_function_query_was_not_run_by_name(&db, "normalized", None, &events);
+    }
+
+    #[test]
+    fn wide_literal_inputs_still_normalize() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let recursive =
+            LiteralValueType::promotable(2_i64).with_recursively_defined(RecursivelyDefined::Yes);
+        let inputs = [
+            Type::int_literal(1),
+            Type::string_literal(&db, "a"),
+            Type::Never,
+            Type::from(recursive),
+            Type::bool_literal(false),
+            Type::from(LiteralValueType::unpromotable(1_i64)),
+            Type::string_literal(&db, "b"),
+            Type::bool_literal(true),
+            Type::int_literal(3),
+        ];
+        // Normalization can change order, merge booleans, and propagate literal flags.
+        let expected = inputs
+            .into_iter()
+            .fold(UnionBuilder::new(&db, &env), UnionBuilder::add)
+            .build();
+        assert_eq!(UnionType::from_elements(&db, &env, inputs), expected);
     }
 }
