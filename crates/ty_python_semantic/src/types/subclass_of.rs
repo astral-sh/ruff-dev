@@ -3,7 +3,9 @@ use crate::FxOrderSet;
 use crate::place::PlaceAndQualifiers;
 use crate::types::class::{DynamicClassLiteral, metaclass_instance_type};
 use crate::types::constraints::ConstraintSet;
-use crate::types::relation::{DisjointnessChecker, TypeRelationChecker, try_constraint};
+use crate::types::relation::{
+    DisjointnessChecker, TypeRelation, TypeRelationChecker, try_constraint,
+};
 use crate::types::variance::{VarianceInferable, VarianceTerm};
 use crate::types::{
     ApplyTypeMappingVisitor, BoundTypeVarIdentity, BoundTypeVarInstance, ClassLiteral, ClassType,
@@ -478,6 +480,17 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             // and `type[int]` describes all possible runtime subclasses of the class `int`.
             // The first set is a subset of the second set, because `bool` is itself a subclass of `int`.
             (SubclassOfInner::Class(source), SubclassOfInner::Class(target)) => {
+                // For a non-generic ancestor, substituting the source's type arguments cannot
+                // change the match. Specializing a base like `list[type[Node[list[T]]] | type[int]]`
+                // would rebuild the union and repeat this comparison with another layer of `list`.
+                if matches!(self.relation, TypeRelation::Redundancy { pure: false })
+                    && let ClassType::Generic(alias) = source
+                    && matches!(target, ClassType::NonGeneric(_))
+                    && !target.is_object(db)
+                    && ClassLiteral::Static(alias.origin(db)) != target.class_literal(db)
+                {
+                    return self.when(alias.origin(db).is_subclass_of(db, target));
+                }
                 self.check_class_pair(db, source, target)
             }
 
