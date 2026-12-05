@@ -2744,6 +2744,33 @@ fn benchmark_repeated_boolean_prefixes(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[repeated_boolean_prefixes]", &code);
 }
 
+/// Each choice can match any nonempty prefix of the exclusions in `full`.
+/// Checking the final duplicate needs only the longest match at each join.
+fn benchmark_overlapping_boolean_prefixes(criterion: &mut Criterion) {
+    const CHECKS: Range<usize> = 0..64;
+
+    let mut code = String::from("from collections.abc import Sequence\nfrom typing import Any\n\n");
+    code.push_str("def check(x: Any):\n    outside = not isinstance(x, Sequence)\n");
+    for i in CHECKS {
+        writeln!(code, "    a{i} = x != \"{i}\"").unwrap();
+    }
+    let full = CHECKS.map(|i| format!("a{i}")).join(" and ");
+    let choices = CHECKS
+        .rev()
+        .map(|i| format!("a{i}"))
+        .reduce(|tail, check| format!("({check} or {check} and {tail})"))
+        .unwrap();
+    let repeated = [choices.as_str(); 8].join(" and ");
+    writeln!(code, "    full = outside and {full}").unwrap();
+    writeln!(
+        code,
+        "    if (outside and {repeated}) or x != \"a\" or full:\n        return x"
+    )
+    .unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[overlapping_boolean_prefixes]", &code);
+}
+
 /// Both aliases at each level depend on the same two earlier aliases. Expanding each
 /// reference independently doubles the size of the narrowing constraints at every level.
 fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
@@ -3599,6 +3626,7 @@ criterion_group!(
     benchmark_impossible_boolean_guard,
     benchmark_nested_boolean_joins,
     benchmark_repeated_boolean_prefixes,
+    benchmark_overlapping_boolean_prefixes,
     benchmark_shared_boolean_aliases,
     benchmark_single_use_boolean_aliases,
     benchmark_repeated_boolean_alias,

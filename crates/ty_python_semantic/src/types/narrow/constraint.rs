@@ -18,7 +18,7 @@ use std::rc::Rc;
 use ruff_python_ast::BoolOp;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use self::paths::{Outputs, Paths, Step};
+use self::paths::{Outputs, Paths, PrefixMatcher, Step};
 use super::filter_generic_narrowing_constraint;
 use crate::types::{IntersectionType, Type, UnionBuilder, UnionType};
 use crate::{Db, FxOrderSet, ProgramEnvironment};
@@ -444,8 +444,7 @@ struct Evaluation<'a, 'db> {
     generation: usize,
     check_prefixes: bool,
 
-    summaries: Outputs<Rc<Trace<'db>>>,
-    summary_limit: usize,
+    summaries: Outputs<'db>,
     /// Conditions under which a whole suffix leaves the current union unchanged.
     cache: FxHashMap<(usize, Option<PathState<'db>>), CachedSuffix<'db>>,
     /// Applications observed to leave the path type unchanged, independent of the union.
@@ -460,6 +459,9 @@ struct CachedSuffix<'db> {
 
 impl<'a, 'db> Evaluation<'a, 'db> {
     fn new(paths: &'a Paths<'db>, union: UnionBuilder<'db>) -> Self {
+        // Allow several inputs and exits per step. This bounds optional reuse
+        // in proportion to the compiled program, even for a very wide product.
+        let cache_limit = paths.steps.len().saturating_mul(16);
         Self {
             paths,
             forks: Vec::new(),
@@ -470,10 +472,7 @@ impl<'a, 'db> Evaluation<'a, 'db> {
             ignored_at: FxHashMap::default(),
             generation: 1,
             check_prefixes: false,
-            summaries: Outputs::default(),
-            // Allow several inputs and exits per step. This bounds optional reuse
-            // in proportion to the compiled program, even for a very wide product.
-            summary_limit: paths.steps.len().saturating_mul(16),
+            summaries: Outputs::new(cache_limit),
             state: None,
             cache: FxHashMap::default(),
             unchanged: FxHashSet::default(),
@@ -630,12 +629,12 @@ impl<'a, 'db> Evaluation<'a, 'db> {
                 }
                 Alternatives::Shared { input, exits } => {
                     match self.summaries.get(
+                        db,
+                        env,
                         self.paths,
                         fork.step,
                         Rc::clone(input),
                         exits.len(),
-                        self.summary_limit,
-                        |input, op| input.apply(db, env, op),
                     ) {
                         Ok(Some(exit)) => {
                             self.operations
@@ -724,51 +723,7 @@ impl<'a, 'db> Evaluation<'a, 'db> {
         let mut target = self.pending.clone();
         target.extend(step);
 
-        // A repeated check leaves the matched prefix unchanged. A new check must
-        // be exactly the next one. If a check matches a prefix of length n, it
-        // also matches every longer prefix and gets at least as far. So between
-        // steps we only need the longest match from any earlier alternative.
-        let advance = |matched: usize, op| {
-            let position = self.operations.get_index_of(&op)?;
-            (position <= matched).then_some(matched + usize::from(position == matched))
-        };
-        let mut matches: Outputs<usize> = Outputs::default();
-        let mut extend = |mut matched, mut step| {
-            // A sequence of individual checks has at most one match. Walk short
-            // sequences without allocating a cache entry for each check. Limit
-            // this work so callers of a long shared sequence still reuse its tail.
-            for _ in 0..8 {
-                match self.paths.steps[step] {
-                    Step::Apply(op) => return advance(matched, op),
-                    Step::Then(first, next) => {
-                        let Step::Apply(op) = self.paths.steps[first] else {
-                            break;
-                        };
-                        matched = advance(matched, op)?;
-                        step = next;
-                    }
-                    _ => break,
-                }
-            }
-
-            let mut longest = None;
-            let mut index = 0;
-            while let Some(end) = matches
-                .get(
-                    self.paths,
-                    step,
-                    matched,
-                    index,
-                    usize::MAX,
-                    |&matched, op| advance(matched, op).map(|end| (end, 0)),
-                )
-                .expect("prefix matching has no cache limit")
-            {
-                longest = longest.max(Some(end));
-                index += 1;
-            }
-            longest
-        };
+        let mut matches = PrefixMatcher::new(self.paths, &self.operations);
         let match_exits = |exits: &[Rc<Trace<'db>>]| {
             exits
                 .iter()
@@ -791,7 +746,7 @@ impl<'a, 'db> Evaluation<'a, 'db> {
             let matched = match &fork.alternatives {
                 Alternatives::Steps(steps) => steps[..fork.next - 1]
                     .iter()
-                    .filter_map(|&step| extend(fork.prefix, step))
+                    .filter_map(|&step| matches.extend(fork.prefix, step))
                     .max(),
                 Alternatives::Shared { exits, .. } => match_exits(&exits[..exits.len() - 1]),
                 Alternatives::Replay(exits) => match_exits(exits),
@@ -799,7 +754,10 @@ impl<'a, 'db> Evaluation<'a, 'db> {
             // Only walk the intervening checks if an earlier alternative matched.
             if let Some(matched) = matched
                 && let Some(before) = self.steps_until(&fork.suffix, &target)
-                && before.into_iter().try_fold(matched, &mut extend) == Some(self.operations.len())
+                && before
+                    .into_iter()
+                    .try_fold(matched, |start, step| matches.extend(start, step))
+                    == Some(self.operations.len())
             {
                 return false;
             }
@@ -951,7 +909,7 @@ mod tests {
         // all exits have been delivered.
         for limit in 0..=32 {
             let mut evaluation = Evaluation::new(&paths, union.clone());
-            evaluation.summary_limit = limit;
+            evaluation.summaries.limit = limit;
             assert_eq!(evaluation.evaluate(db, &env, root), expected);
         }
     }
