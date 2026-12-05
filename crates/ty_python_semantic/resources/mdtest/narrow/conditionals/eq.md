@@ -218,9 +218,9 @@ class RuntimeIntAlias(IntEnum):
 reveal_type(RuntimeIntAlias.FIRST == RuntimeIntAlias.SECOND)  # revealed: Literal[True]
 ```
 
-When a string enum is compared to a union of string literals, equality keeps the shared
-values on both sides. The enum retains its canonical members and the strings remain strings.
-Inequality cannot exclude a value if the other operand has multiple possible values.
+When a string enum is compared to a union of string literals, equality keeps the shared values on
+both sides. The enum retains its canonical members and the strings remain strings. Inequality cannot
+exclude a value if the other operand has multiple possible values.
 
 ```py
 class MediaType(StrEnum):
