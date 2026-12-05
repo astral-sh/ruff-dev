@@ -1166,13 +1166,14 @@ impl<'db> UnionBuilder<'db> {
         {
             return false;
         }
-        let input = OrderedUnionInput::new(
+        let Some(input) = OrderedUnionInput::for_prefix(
             self.db,
             self.env.program(self.db),
             elements,
             self.unpack_aliases,
-            RecursivelyDefined::No,
-        );
+        ) else {
+            return false;
+        };
         // Ask the query directly so a cycle can decline reuse and let the caller replay
         // the original members in its own inference context.
         match input.try_normalize(self.db) {
@@ -3459,7 +3460,6 @@ mod tests {
         simplify_intersection_pair, simplify_intersection_pair_impl,
     };
 
-    use crate::FxOrderSet;
     use crate::db::tests::{TestDb, setup_db};
     use crate::place::{global_symbol, known_module_symbol};
     use crate::types::enums::enum_member_literals;
@@ -3470,11 +3470,14 @@ mod tests {
         LiteralValueTypeKind, Signature, StringLiteralType, Truthiness, TypePair,
         TypeVarBoundOrConstraints, TypeVarVariance,
     };
+    use crate::{FxOrderSet, Program, ProgramEnvironment};
 
     use ruff_db::system::DbWithWritableSystem as _;
+    use ruff_python_ast::PythonVersion;
     use ruff_python_ast::name::Name;
+    use salsa::Database as _;
     use ty_module_resolver::KnownModule;
-    use ty_python_core::ProgramFile;
+    use ty_python_core::{ProgramFile, TestProgramDb as _};
 
     #[test]
     fn build_union_no_elements() {
@@ -3669,21 +3672,28 @@ mod tests {
         }
     }
 
+    fn prefix_with_unknown(db: &TestDb) -> [Type<'_>; 8] {
+        let env = db.program_environment();
+        [
+            Type::none(db, &env),
+            Type::unknown(),
+            KnownClass::Bool.to_instance(db, &env),
+            KnownClass::Str.to_instance(db, &env),
+            KnownClass::Range.to_instance(db, &env),
+            KnownClass::Bytes.to_instance(db, &env),
+            KnownClass::Slice.to_instance(db, &env),
+            KnownClass::Memoryview.to_instance(db, &env),
+        ]
+    }
+
     #[test]
     fn extend_normalized_prefix_with_unknown() {
         let db = setup_db();
         let env = db.program_environment();
-        let prefix = [
-            Type::none(&db, &env),
-            Type::unknown(),
-            KnownClass::Bool.to_instance(&db, &env),
-            KnownClass::Str.to_instance(&db, &env),
-            KnownClass::Range.to_instance(&db, &env),
-            KnownClass::Bytes.to_instance(&db, &env),
-            KnownClass::Slice.to_instance(&db, &env),
-            KnownClass::Memoryview.to_instance(&db, &env),
-        ];
+        let prefix = prefix_with_unknown(&db);
         let mut resumed = UnionBuilder::new(&db, &env);
+        assert!(!resumed.try_add_normalized_prefix(&prefix));
+        UnionType::from_elements(&db, &env, prefix);
         assert!(resumed.try_add_normalized_prefix(&prefix));
 
         // Both builders should drop `bool` when we add `int` and keep just one `Unknown`.
@@ -3695,6 +3705,54 @@ mod tests {
             resumed.add(int).add(Type::unknown()).build(),
             replayed.add(int).add(Type::unknown()).build(),
         );
+    }
+
+    #[test]
+    fn mixed_prefix_reuse_requires_the_same_program_mode_and_revision() {
+        let mut db = setup_db();
+        let env = db.program_environment();
+        let prefix = prefix_with_unknown(&db);
+        UnionType::from_elements(&db, &env, prefix);
+
+        let mut preserving_aliases = UnionBuilder::new(&db, &env).unpack_aliases(false);
+        assert!(!preserving_aliases.try_add_normalized_prefix(&prefix));
+
+        let mut settings = db.program_settings().clone();
+        settings.python_version.version = PythonVersion::PY39;
+        let other = ProgramEnvironment::from_program(Program::from_settings(&db, &settings));
+        assert!(!UnionBuilder::new(&db, &other).try_add_normalized_prefix(&prefix));
+
+        db.synthetic_write(salsa::Durability::LOW);
+        let env = db.program_environment();
+        let prefix = prefix_with_unknown(&db);
+        let mut resumed = UnionBuilder::new(&db, &env);
+        assert!(!resumed.try_add_normalized_prefix(&prefix));
+        UnionType::from_elements(&db, &env, prefix);
+        assert!(resumed.try_add_normalized_prefix(&prefix));
+    }
+
+    #[test]
+    fn normalizing_a_mixed_union_does_not_intern_unrequested_prefixes() {
+        let db = setup_db();
+        let mut events_db = db.clone();
+        let env = db.program_environment();
+        let mut members = vec![Type::unknown()];
+        members
+            .extend((0..10).map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)])));
+
+        events_db.clear_salsa_events();
+        UnionType::from_elements(&db, &env, members);
+        let inputs = events_db
+            .take_salsa_events()
+            .iter()
+            .filter(|event| {
+                matches!(event.kind, salsa::EventKind::DidInternValue { key, .. }
+                if db.ingredient_debug_name(key.ingredient_index()) == "OrderedUnionInput")
+            })
+            .count();
+        // Only the full eleven-member input was requested. Neither the ten- nor
+        // the eight-member prefix has a normalization to reuse.
+        assert_eq!(inputs, 1);
     }
 
     #[test]

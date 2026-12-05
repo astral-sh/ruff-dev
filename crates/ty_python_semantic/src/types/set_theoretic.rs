@@ -1,10 +1,12 @@
 use crate::ProgramEnvironment;
 use itertools::{Either, Itertools};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use salsa::plumbing::{AsId, current_revision};
 use smallvec::SmallVec;
 
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex};
 
 use crate::place::{
     DefinedPlace, Definedness, Place, PlaceAndQualifiers, Provenance, PublicTypePolicy, TypeOrigin,
@@ -44,6 +46,23 @@ fn can_reuse_in_prefix(ty: &Type<'_>) -> bool {
     matches!(ty, Type::NominalInstance(_) | Type::Dynamic(_))
 }
 
+/// Index actual normalization requests so that probing a prefix containing a dynamic
+/// member doesn't intern a new input and recursively normalize it on a miss.
+#[derive(Default, get_size2::GetSize)]
+struct NormalizedInputs {
+    #[get_size(ignore)]
+    revision: Option<salsa::Revision>,
+    ids: FxHashMap<u64, u64>,
+}
+
+/// Share the index across workers checking the same program. Its contents only select
+/// between two equivalent ways to build a union. A hit still reads the tracked query
+/// for the exact input, including its cycle fallback.
+#[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size)]
+fn normalized_inputs<'db>(_db: &'db dyn Db, _program: Program<'db>) -> Mutex<NormalizedInputs> {
+    Mutex::default()
+}
+
 #[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
 struct OrderedUnionInput<'db> {
     #[returns(copy)]
@@ -60,7 +79,61 @@ impl<'db> OrderedUnionInput<'db> {
     fn normalize(self, db: &'db dyn Db) -> Type<'db> {
         // A provisional redundancy check can drop a union member on one iteration and retain it
         // on the next. Build the union in the caller when normalization participates in a cycle.
-        self.try_normalize(db).unwrap_or_else(|| self.build(db))
+        let Some(result) = self.try_normalize(db) else {
+            return self.build(db);
+        };
+        self.record_normalization(db);
+        result
+    }
+
+    fn record_normalization(self, db: &'db dyn Db) {
+        let elements = self.elements(db);
+        if elements.len() < WIDE_UNION
+            || self.recursively_defined(db).is_yes()
+            || !elements.iter().all(can_reuse_in_prefix)
+            || !elements.iter().any(Type::is_dynamic)
+        {
+            return;
+        }
+
+        let hash = FxBuildHasher.hash_one((self.unpack_aliases(db), elements));
+        let revision = current_revision(db);
+        let mut index = normalized_inputs(db, self.program(db)).lock().unwrap();
+        if index.revision != Some(revision) {
+            index.revision = Some(revision);
+            index.ids = FxHashMap::default();
+        }
+        index.ids.insert(hash, self.as_id().as_bits());
+    }
+
+    fn for_prefix(
+        db: &'db dyn Db,
+        program: Program<'db>,
+        elements: &[Type<'db>],
+        unpack_aliases: bool,
+    ) -> Option<Self> {
+        let expected = if elements.iter().any(Type::is_dynamic) {
+            let hash = FxBuildHasher.hash_one((unpack_aliases, elements));
+            let revision = current_revision(db);
+            let index = normalized_inputs(db, program).lock().unwrap();
+            if index.revision != Some(revision) {
+                return None;
+            }
+            Some(*index.ids.get(&hash)?)
+        } else {
+            None
+        };
+        let input = Self::new(
+            db,
+            program,
+            elements,
+            unpack_aliases,
+            RecursivelyDefined::No,
+        );
+        // Different inputs can have the same hash. Only use a memo with the recorded identity.
+        expected
+            .is_none_or(|id| id == input.as_id().as_bits())
+            .then_some(input)
     }
 
     #[expect(
