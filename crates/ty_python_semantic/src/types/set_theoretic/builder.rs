@@ -44,7 +44,7 @@ use std::hint::cold_path;
 use std::ops::ControlFlow;
 
 use super::generic_gradual_intersections::{GenericIntersection, generic_gradual_intersection};
-use super::{MIN_NOMINAL_PREFIX, RecursivelyDefined, UnionElements, WIDE_UNION};
+use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
@@ -1107,7 +1107,7 @@ impl<'db> UnionBuilder<'db> {
     /// and neither complement reduction in `try_build` applies. The result therefore
     /// contains exactly the builder's ordered members, even if only one survived.
     pub(super) fn try_add_nominal_prefix(&mut self, elements: &[Type<'db>]) -> bool {
-        if elements.len() < MIN_NOMINAL_PREFIX
+        if elements.len() < WIDE_UNION
             || !self.elements.is_empty()
             || self.cycle_recovery
             || self.recursively_defined.is_yes()
@@ -1116,10 +1116,16 @@ impl<'db> UnionBuilder<'db> {
         {
             return false;
         }
-        let input = UnionElements::new(self.db, elements, RecursivelyDefined::No);
+        let input = OrderedUnionInput::new(
+            self.db,
+            self.env.program(self.db),
+            elements,
+            self.unpack_aliases,
+            RecursivelyDefined::No,
+        );
         // Ask the query directly so a cycle can decline reuse and let the caller replay
         // the original members in its own inference context.
-        match input.try_normalize(self.db, self.env.program(self.db), self.unpack_aliases) {
+        match input.try_normalize(self.db) {
             Some(ty @ Type::NominalInstance(_)) => self.elements.push(UnionElement::Type(ty)),
             Some(Type::Union(union)) => {
                 let members = union.elements(self.db);
