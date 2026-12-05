@@ -23,15 +23,137 @@ mod generic_gradual_intersections;
 
 pub(crate) use builder::{IntersectionBuilder, UnionBuilder};
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct UnionType<'db> {
+    #[returns(ref)]
+    members: UnionMembers<'db>,
+}
+
+// Narrowing a closed set of literals often removes the first remaining member
+// on every branch. All those suffixes are interned. Share their common storage
+// while keeping a contiguous slice for callers and one allocation for small unions.
+#[derive(Clone, get_size2::GetSize, salsa::SalsaValue)]
+pub enum UnionMembers<'db> {
+    Owned {
+        elements: Box<[Type<'db>]>,
+        recursively_defined: RecursivelyDefined,
+    },
+    // Only non-recursive unions share storage. Box the range so the common
+    // owned case still fits in the space of a slice and the recursion flag.
+    Shared(Box<SharedMembers<'db>>),
+}
+
+#[derive(Clone, get_size2::GetSize, salsa::SalsaValue)]
+pub struct SharedMembers<'db> {
+    elements: Arc<[Type<'db>]>,
+    range: std::ops::Range<usize>,
+}
+
+impl<'db> UnionMembers<'db> {
+    fn elements(&self) -> &[Type<'db>] {
+        match self {
+            Self::Owned { elements, .. } => elements,
+            Self::Shared(shared) => &shared.elements[shared.range.clone()],
+        }
+    }
+
+    fn recursively_defined(&self) -> RecursivelyDefined {
+        match self {
+            Self::Owned {
+                recursively_defined,
+                ..
+            } => *recursively_defined,
+            Self::Shared(_) => RecursivelyDefined::No,
+        }
+    }
+}
+
+impl std::fmt::Debug for UnionMembers<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnionMembers")
+            .field("elements", &self.elements())
+            .field("recursively_defined", &self.recursively_defined())
+            .finish()
+    }
+}
+
+// Intern by the visible members, including order, regardless of storage.
+impl PartialEq for UnionMembers<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.recursively_defined() == other.recursively_defined()
+            && self.elements() == other.elements()
+    }
+}
+
+impl Eq for UnionMembers<'_> {}
+
+impl std::hash::Hash for UnionMembers<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.recursively_defined().hash(state);
+        self.elements().hash(state);
+    }
+}
+
+impl<'db> UnionType<'db> {
+    pub(crate) fn new(
+        db: &'db dyn Db,
+        elements: Box<[Type<'db>]>,
+        recursively_defined: RecursivelyDefined,
+    ) -> Self {
+        Self::new_internal(
+            db,
+            UnionMembers::Owned {
+                elements,
+                recursively_defined,
+            },
+        )
+    }
+
+    /// The builder has already normalized these members. If they are a prefix or
+    /// suffix of the input, subsequent narrowings can use the same allocation.
+    fn narrowed(self, db: &'db dyn Db, elements: Box<[Type<'db>]>) -> Self {
+        let original = self.elements(db);
+        let len = elements.len();
+        if original == &*elements && !self.recursively_defined(db).is_yes() {
+            return self;
+        }
+        let offset = if original.starts_with(&elements) {
+            0
+        } else if original.ends_with(&elements) {
+            original.len() - len
+        } else {
+            return Self::new(db, elements, RecursivelyDefined::No);
+        };
+
+        // Start sharing only after the first narrowing. Rebase when less than
+        // half remains so a small suffix cannot keep a huge allocation alive.
+        let shared = if let UnionMembers::Shared(parent) = self.members(db)
+            && len >= parent.elements.len().div_ceil(2)
+        {
+            let start = parent.range.start + offset;
+            SharedMembers {
+                elements: Arc::clone(&parent.elements),
+                range: start..start + len,
+            }
+        } else {
+            SharedMembers {
+                elements: Arc::from(elements),
+                range: 0..len,
+            }
+        };
+        Self::new_internal(db, UnionMembers::Shared(Box::new(shared)))
+    }
+
     /// The union type includes values in any of these types.
-    #[returns(deref)]
-    pub elements: Box<[Type<'db>]>,
+    pub fn elements<D: salsa::Database + ?Sized>(self, db: &'db D) -> &'db [Type<'db>] {
+        self.members(db).elements()
+    }
+
     /// Whether the value pointed to by this type is recursively defined.
     /// If `Yes`, union literal widening is performed early.
-    #[returns(copy)]
-    pub(crate) recursively_defined: RecursivelyDefined,
+    pub(crate) fn recursively_defined(self, db: &'db dyn Db) -> RecursivelyDefined {
+        self.members(db).recursively_defined()
+    }
 }
 
 // For wide unions, memoizing whole inputs and indexing members in the builder
