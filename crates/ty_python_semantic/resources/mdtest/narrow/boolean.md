@@ -109,6 +109,32 @@ def check(x: str | None):
         reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
 ```
 
+## Repeated guards on an unannotated parameter
+
+When both clauses fail, we can exclude the tested literals from `Unknown`.
+
+```py
+def check(x):
+    if (x is not None and x == "a") or (x is not None and x == "b"):
+        return
+    reveal_type(x)  # revealed: Unknown & ~Literal["a"] & ~Literal["b"]
+```
+
+## Repeated guards after excluding a literal
+
+After the early return excludes `"b"`, `matches` can only be true for `"a"`.
+
+```py
+def check(x: str | None):
+    matches = (x is not None and x == "a") or (x is not None and x == "b")
+    if x == "b":
+        return
+    if matches:
+        reveal_type(x)  # revealed: Literal["a"]
+    else:
+        reveal_type(x)  # revealed: None | (str & ~Literal["b"] & ~Literal["a"])
+```
+
 ## Overlapping identity checks
 
 Both `left` and `right` have type `list[Any]`. When `right` is `numbers`, the checks `x is numbers`

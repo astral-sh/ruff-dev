@@ -761,7 +761,7 @@ impl<'db> NarrowingOperation<'db> {
     }
 }
 
-#[derive(Hash, PartialEq, Debug, Eq, Clone, Default, get_size2::GetSize, salsa::SalsaValue)]
+#[derive(Hash, PartialEq, Debug, Eq, Clone, get_size2::GetSize, salsa::SalsaValue)]
 struct Conjunctions<'db> {
     conjuncts: SmallVec<[NarrowingOperation<'db>; 2]>,
 }
@@ -1127,17 +1127,31 @@ enum NarrowingConstraintKind<'db> {
     SharedGuard(Box<SharedGuard<'db>>),
 }
 
-/// A flat conjunction of the form `(G | A) & (G | B) & ...`.
+/// A flat conjunction of clauses that permit `None` or exclude literal values.
 /// For example, failing `(x is not None and x == "a") or (x is not None and x == "b")`
 /// gives `(None | ~Literal["a"]) & (None | ~Literal["b"])`.
 #[derive(Hash, PartialEq, Eq, Clone, Debug, get_size2::GetSize, salsa::SalsaValue)]
 struct SharedGuard<'db> {
     guard: Type<'db>,
-    alternatives: Box<[Type<'db>]>,
+    exclusions: Box<[Type<'db>]>,
 }
 
 impl<'db> SharedGuard<'db> {
+    fn is_literal_exclusion(db: &'db dyn Db, ty: Type<'db>) -> bool {
+        let Type::Intersection(exclusion) = ty else {
+            return false;
+        };
+        exclusion.positive(db).is_empty()
+            && !exclusion.negative(db).is_empty()
+            && exclusion
+                .iter_negative(db)
+                .all(|negative| matches!(negative, Type::LiteralValue(_)))
+    }
+
+    // Keep recognition temporaries out of recursive boolean operand frames.
+    #[inline(never)]
     fn from_clauses(
+        db: &'db dyn Db,
         clauses: &[Option<NarrowingConstraints<'db>>],
     ) -> Option<NarrowingConstraints<'db>> {
         fn pair<'db>(
@@ -1153,83 +1167,96 @@ impl<'db> SharedGuard<'db> {
             let [first, second] = combined.intersection_disjuncts.as_slice() else {
                 return None;
             };
-            let intersection = |row: &Conjunctions<'db>| match row.conjuncts.as_slice() {
-                [NarrowingOperation::Intersection(ty)] if !ty.is_never() => Some(*ty),
-                _ => None,
+            let [NarrowingOperation::Intersection(guard)] = first.conjuncts.as_slice() else {
+                return None;
             };
-            Some((place, intersection(first)?, intersection(second)?))
+            let [NarrowingOperation::Intersection(exclusion)] = second.conjuncts.as_slice() else {
+                return None;
+            };
+            Some((place, *guard, *exclusion))
         }
 
         let [first, _, ..] = clauses else {
             return None;
         };
         let (place, guard, _) = pair(first.as_ref()?)?;
-        let mut alternatives = Vec::with_capacity(clauses.len());
+        if !guard.is_none(db) {
+            return None;
+        }
+        let mut exclusions = Vec::with_capacity(clauses.len());
         let mut seen = FxHashSet::default();
-        seen.insert(guard);
         for clause in clauses {
-            let (target, common, alternative) = pair(clause.as_ref()?)?;
-            if target != place || common != guard || !seen.insert(alternative) {
+            let (target, common, exclusion) = pair(clause.as_ref()?)?;
+            if target != place
+                || common != guard
+                || !Self::is_literal_exclusion(db, exclusion)
+                || !seen.insert(exclusion)
+            {
                 return None;
             }
-            alternatives.push(alternative);
+            exclusions.push(exclusion);
         }
         let constraint =
             NarrowingConstraint(NarrowingConstraintKind::SharedGuard(Box::new(Self {
                 guard,
-                alternatives: alternatives.into_boxed_slice(),
+                exclusions: exclusions.into_boxed_slice(),
             })));
         Some(NarrowingConstraints::from_iter([(place, constraint)]))
     }
 
-    fn is_distinct_check(&self, ty: Type<'db>) -> bool {
-        !ty.is_never() && ty != self.guard && !self.alternatives.contains(&ty)
+    /// Replay the Boolean merge when a caller needs the individual conjunctions.
+    fn expand(&self) -> NarrowingConstraint<'db> {
+        self.exclusions
+            .iter()
+            .map(|&exclusion| {
+                let mut clause = NarrowingConstraint::intersection(self.guard);
+                clause.merge_constraint_or(NarrowingConstraint::intersection(exclusion));
+                clause
+            })
+            .reduce(|left, right| left.merge_constraint_and(right))
+            .expect("a shared guard has at least two clauses")
     }
 
-    /// Distribute the clauses over an empty row or a distinct, non-bottom subject.
-    fn expand_from(&self, initial: Conjunctions<'db>) -> CombinedNarrowingConstraint<'db> {
-        // Each row contains a different subset of the distinct alternatives. With no
-        // Never to collapse rows, we can emit them in order and skip the duplicate
-        // search in merge_constraint_and. and_with keeps the first occurrence of the guard.
-        let mut rows = vec![initial];
-        for &alternative in &self.alternatives {
-            let mut next = Vec::with_capacity(rows.len() * 2);
-            for row in rows {
-                next.push(row.clone().and_with(Conjunctions::singleton(self.guard)));
-                next.push(row.and_with(Conjunctions::singleton(alternative)));
-            }
-            rows = next;
-        }
-        CombinedNarrowingConstraint {
-            intersection_disjuncts: SmallVec::from_vec(rows),
-            replacement_disjuncts: smallvec![],
-        }
-    }
-
-    fn apply(
+    /// Evaluate just the first and last conjunctions when every path that takes
+    /// the guard produces the same type.
+    fn try_apply(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         subject: Type<'db>,
     ) -> Option<Type<'db>> {
+        // Merging a repeated exclusion with the subject can collapse rows.
+        if self.exclusions.contains(&subject) {
+            return None;
+        }
         let intersect = |left, right| IntersectionType::from_two_elements(db, env, left, right);
         let mut prefix = intersect(Type::object(), subject);
+        if subject == self.guard {
+            // The subject already supplies the guard. The first row is just None,
+            // and every other row applies a subset of the exclusions to it.
+            return (prefix == subject
+                && self
+                    .exclusions
+                    .iter()
+                    .all(|&ty| intersect(subject, ty) == subject))
+            .then_some(subject);
+        }
         let common = intersect(prefix, self.guard);
-        if !common.is_none(db) && common != Type::Never {
+        if !common.is_none(db) && !common.is_intersection() && common != Type::Never {
             return None;
         }
         // At each clause, taking the guard for the first time must yield the same
-        // result. Once taken, repeated guards are skipped and any later alternative
+        // result. Once taken, repeated guards are skipped and any later exclusion
         // must preserve that result. Only the final path never takes the guard.
-        prefix = intersect(prefix, self.alternatives[0]);
-        for &alternative in &self.alternatives[1..] {
-            if intersect(prefix, self.guard) != common || intersect(common, alternative) != common {
+        prefix = intersect(prefix, self.exclusions[0]);
+        for &exclusion in &self.exclusions[1..] {
+            if intersect(prefix, self.guard) != common || intersect(common, exclusion) != common {
                 return None;
             }
-            prefix = intersect(prefix, alternative);
+            prefix = intersect(prefix, exclusion);
         }
-        // All the leading contributions are identical. Repeating plain None or
-        // Never here cannot affect union normalization.
+        // All the leading contributions are identical. The union builder drops
+        // Never and skips exact repetitions of a leading None or intersection.
         Some(UnionType::normalize_place_types(db, env, &[common, prefix]))
     }
 }
@@ -1246,42 +1273,103 @@ struct CombinedNarrowingConstraint<'db> {
 }
 
 impl<'db> CombinedNarrowingConstraint<'db> {
-    fn evaluate(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
-        let types: SmallVec<[_; 2]> = self
-            .replacement_disjuncts
-            .iter()
-            .chain(&self.intersection_disjuncts)
-            .map(|conjunctions| conjunctions.evaluate_constraint_type(db, env))
-            .collect();
-        UnionType::normalize_place_types(db, env, &types)
+    /// Recover the same proof query when another predicate produces the expanded rows.
+    /// For example, adding an unrelated `flag or` to a predicate can leave all the
+    /// constraints on `x` intact even though the clauses now target several places.
+    fn shared_guard_input(
+        &self,
+        db: &'db dyn Db,
+        subject: Type<'db>,
+    ) -> Option<SharedGuardInput<'db>> {
+        let rows = &self.intersection_disjuncts;
+        if rows.len() < 4 || !rows.len().is_power_of_two() || !self.replacement_disjuncts.is_empty()
+        {
+            return None;
+        }
+        let first = NarrowingOperation::Intersection(subject);
+        let guard = match rows.first()?.conjuncts.strip_prefix(&[first])? {
+            [] => &first,
+            [guard @ NarrowingOperation::Intersection(_)] => guard,
+            _ => return None,
+        };
+        // Merging the subject removed repeated checks and collapsed any row containing Never.
+        let exclusions = rows.last()?.conjuncts.strip_prefix(&[first])?;
+        if exclusions.len() != rows.len().ilog2() as usize
+            || !guard.ty().is_none(db)
+            || !exclusions.iter().all(|check| {
+                matches!(check, NarrowingOperation::Intersection(ty) if SharedGuard::is_literal_exclusion(db, *ty))
+            })
+        {
+            return None;
+        }
+
+        // The first and last rows give us a candidate guard and list of exclusions.
+        // Verify the entire distribution in order. For (G | A) & (G | B), indices
+        // 00, 01, 10, 11 select [G], [G, B], [A, G], [A, B] after removing
+        // repeated checks. Each set bit selects the corresponding exclusion.
+        for (index, row) in rows.iter().enumerate() {
+            let mut remaining_guard = (*guard != first).then_some(guard);
+            let mut bit = rows.len();
+            let checks = exclusions.iter().filter_map(|exclusion| {
+                bit >>= 1;
+                if index & bit == 0 {
+                    remaining_guard.take()
+                } else {
+                    Some(exclusion)
+                }
+            });
+            if std::iter::once(&first)
+                .chain(checks)
+                .ne(row.conjuncts.iter())
+            {
+                return None;
+            }
+        }
+        let shared = SharedGuard {
+            guard: guard.ty(),
+            exclusions: exclusions.iter().map(|check| check.ty()).collect(),
+        };
+        Some(SharedGuardInput::new(db, Box::new(shared)))
     }
 }
 
-#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
-struct CombinedNarrowingInput<'db> {
-    #[returns(copy)]
-    program: crate::Program<'db>,
-    #[returns(deref)]
-    constraint: Box<CombinedNarrowingConstraint<'db>>,
-}
-
+/// Reads share the proof for a given subject. If a read needs the ordinary
+/// conjunctions, their expansion depends only on the clauses.
 #[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
 struct SharedGuardInput<'db> {
-    #[returns(copy)]
-    program: crate::Program<'db>,
-    #[returns(copy)]
-    subject: Type<'db>,
     #[returns(deref)]
     shared: Box<SharedGuard<'db>>,
+}
+
+#[salsa::tracked]
+impl<'db> SharedGuardInput<'db> {
+    #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+    fn expand(self, db: &'db dyn Db) -> NarrowingConstraint<'db> {
+        self.shared(db).expand()
+    }
+
+    // Evaluate ordinary rows in the caller if a cycle prevents proving the reduction.
+    #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+    fn try_apply(
+        self,
+        db: &'db dyn Db,
+        program: crate::Program<'db>,
+        subject: Type<'db>,
+    ) -> Option<Type<'db>> {
+        self.shared(db)
+            .try_apply(db, &ProgramEnvironment::from_program(program), subject)
+    }
 }
 
 /// Successive reads under the same guard often evaluate the same conjunctions,
 /// including the type before narrowing. Memoize their complete ordered inputs
 /// to avoid interning every intermediate intersection and union comparison.
-#[derive(Clone, Copy, salsa::Supertype)]
-enum NarrowingInput<'db> {
-    Combined(CombinedNarrowingInput<'db>),
-    SharedGuard(SharedGuardInput<'db>),
+#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+struct NarrowingInput<'db> {
+    #[returns(copy)]
+    program: crate::Program<'db>,
+    #[returns(deref)]
+    constraint: Box<CombinedNarrowingConstraint<'db>>,
 }
 
 impl<'db> NarrowingInput<'db> {
@@ -1291,22 +1379,15 @@ impl<'db> NarrowingInput<'db> {
     )]
     fn evaluate(self, db: &'db dyn Db) -> Type<'db> {
         fn evaluate<'db>(db: &'db dyn Db, input: NarrowingInput<'db>) -> Type<'db> {
-            match input {
-                NarrowingInput::Combined(input) => {
-                    let env = ProgramEnvironment::from_program(input.program(db));
-                    input.constraint(db).evaluate(db, &env)
-                }
-                NarrowingInput::SharedGuard(input) => {
-                    let env = ProgramEnvironment::from_program(input.program(db));
-                    let subject = input.subject(db);
-                    let shared = input.shared(db);
-                    shared.apply(db, &env, subject).unwrap_or_else(|| {
-                        shared
-                            .expand_from(Conjunctions::singleton(subject))
-                            .evaluate(db, &env)
-                    })
-                }
-            }
+            let env = ProgramEnvironment::from_program(input.program(db));
+            let combined = input.constraint(db);
+            let types: SmallVec<[_; 2]> = combined
+                .replacement_disjuncts
+                .iter()
+                .chain(&combined.intersection_disjuncts)
+                .map(|conjunctions| conjunctions.evaluate_constraint_type(db, &env))
+                .collect();
+            UnionType::normalize_place_types(db, &env, &types)
         }
 
         // Let the underlying relations recover cycles in the original caller.
@@ -1375,13 +1456,7 @@ impl<'db> NarrowingConstraint<'db> {
         SmallVec<[Conjunctions<'db>; 1]>,
     ) {
         match self.0 {
-            NarrowingConstraintKind::SharedGuard(shared) => {
-                let combined = shared.expand_from(Conjunctions::default());
-                (
-                    combined.intersection_disjuncts,
-                    combined.replacement_disjuncts,
-                )
-            }
+            NarrowingConstraintKind::SharedGuard(shared) => shared.expand().into_disjuncts(),
             NarrowingConstraintKind::Empty => (smallvec![], smallvec![]),
             NarrowingConstraintKind::Intersection(operation) => (
                 smallvec_inline![Conjunctions::from_operation(operation)],
@@ -1434,9 +1509,30 @@ impl<'db> NarrowingConstraint<'db> {
             .chain(combined.iter().map(Cow::Borrowed))
     }
 
+    /// Merge constraints while narrowing a read. Expression queries already retain their merged
+    /// clauses, but composition at successive reads can require the same expansion each time.
+    pub(crate) fn merge_accumulated(&self, db: &'db dyn Db, other: Self) -> Self {
+        if !other.has_intersection_disjuncts() {
+            return other;
+        }
+        let left = match &self.0 {
+            NarrowingConstraintKind::SharedGuard(shared) => {
+                SharedGuardInput::new(db, shared.clone()).expand(db)
+            }
+            _ => self,
+        };
+        let right = match other.0 {
+            NarrowingConstraintKind::SharedGuard(shared) => {
+                SharedGuardInput::new(db, shared).expand(db).clone()
+            }
+            _ => other,
+        };
+        left.merge_constraint_and(right)
+    }
+
     /// Merge two constraints, taking their intersection but respecting "replacement" semantics (with
     /// `other` winning)
-    pub(crate) fn merge_constraint_and(&self, other: Self) -> Self {
+    fn merge_constraint_and(&self, other: Self) -> Self {
         // Distribute AND over OR: (A1 | A2 | ...) AND (B1 | B2 | ...)
         // becomes (A1 & B1) | (A1 & B2) | ... | (A2 & B1) | ...
         //
@@ -1453,18 +1549,7 @@ impl<'db> NarrowingConstraint<'db> {
             return other;
         }
         if let NarrowingConstraintKind::SharedGuard(shared) = &self.0 {
-            let mut combined = shared.expand_from(Conjunctions::default());
-            if let NarrowingConstraintKind::Intersection(check) = other.0
-                && shared.is_distinct_check(check.ty())
-            {
-                // Appending the same new check preserves the distinct subsets of alternatives.
-                for row in &mut combined.intersection_disjuncts {
-                    row.conjuncts.push(check);
-                }
-                return Self(NarrowingConstraintKind::Combined(Box::new(combined)));
-            }
-            return Self(NarrowingConstraintKind::Combined(Box::new(combined)))
-                .merge_constraint_and(other);
+            return shared.expand().merge_constraint_and(other);
         }
 
         let (other_intersection_disjuncts, mut new_replacement_disjuncts) = other.into_disjuncts();
@@ -1525,16 +1610,19 @@ impl<'db> NarrowingConstraint<'db> {
         env: &ProgramEnvironment<'db>,
         subject: Type<'db>,
     ) -> Type<'db> {
-        match self.0 {
+        let constraint = match self.0 {
             NarrowingConstraintKind::SharedGuard(_) if subject.is_never() => return Type::Never,
-            // If the subject repeats a check, merging it into the DNF can collapse rows.
-            NarrowingConstraintKind::SharedGuard(shared) if shared.is_distinct_check(subject) => {
-                let input = SharedGuardInput::new(db, env.program(db), subject, shared);
-                return NarrowingInput::SharedGuard(input).evaluate(db);
+            NarrowingConstraintKind::SharedGuard(shared) => {
+                let input = SharedGuardInput::new(db, shared);
+                if let Some(ty) = input.try_apply(db, env.program(db), subject) {
+                    return ty;
+                }
+                input.expand(db).clone()
             }
-            _ => {}
-        }
-        match Self::intersection(subject).merge_constraint_and(self).0 {
+            _ => self,
+        };
+        let merged = Self::intersection(subject).merge_constraint_and(constraint);
+        match merged.0 {
             NarrowingConstraintKind::Intersection(operation)
             | NarrowingConstraintKind::Replacement(operation) => {
                 let mut union = UnionBuilder::new(db, env);
@@ -1561,8 +1649,12 @@ impl<'db> NarrowingConstraint<'db> {
                     let ty = pair.evaluate_constraint_type(db, env);
                     return UnionType::normalize_place_types(db, env, &[ty]);
                 }
-                let input = CombinedNarrowingInput::new(db, env.program(db), combined);
-                NarrowingInput::Combined(input).evaluate(db)
+                if let Some(input) = combined.shared_guard_input(db, subject)
+                    && let Some(ty) = input.try_apply(db, env.program(db), subject)
+                {
+                    return ty;
+                }
+                NarrowingInput::new(db, env.program(db), combined).evaluate(db)
             }
         }
     }
@@ -1997,40 +2089,8 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
                     constraints
                 }
             }
-            ast::Expr::Attribute(attribute) => {
-                let constraints = self.evaluate_simple_expr(expression_node, is_positive);
-                let inference = infer_expression_types(db, expression, TypeContext::default());
-                let nominal_constraints = self
-                    .narrow_nominal_attribute_by_truthiness(
-                        inference.expression_type(&*attribute.value),
-                        &attribute.value,
-                        attribute.attr.id(),
-                        is_positive,
-                    )
-                    .map(|(place, constraint)| {
-                        NarrowingConstraints::from_iter([(place, constraint)])
-                    });
-
-                Self::merge_optional_constraints_and(constraints, nominal_constraints)
-            }
-            ast::Expr::Subscript(subscript) => {
-                let constraints = self.evaluate_simple_expr(expression_node, is_positive);
-                let inference = infer_expression_types(db, expression, TypeContext::default());
-                let subscript_constraints = self
-                    .narrow_typeddict_subscript_by_truthiness(
-                        inference.expression_type(&*subscript.value),
-                        &subscript.value,
-                        inference.expression_type(&*subscript.slice),
-                        is_positive,
-                    )
-                    .or_else(|| {
-                        self.narrow_tuple_subscript_by_truthiness(inference, subscript, is_positive)
-                    })
-                    .map(|(place, constraint)| {
-                        NarrowingConstraints::from_iter([(place, constraint)])
-                    });
-
-                Self::merge_optional_constraints_and(constraints, subscript_constraints)
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => {
+                self.evaluate_member_predicate(expression_node, expression, is_positive)
             }
             ast::Expr::Compare(expr_compare) => {
                 self.evaluate_expr_compare(expr_compare, expression, is_positive)
@@ -2048,6 +2108,41 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             }
             _ => None,
         }
+    }
+
+    // Keep the temporaries for narrowing the base place out of each recursive predicate frame.
+    #[inline(never)]
+    fn evaluate_member_predicate(
+        &mut self,
+        member: &ast::Expr,
+        expression: Expression<'db>,
+        is_positive: bool,
+    ) -> Option<NarrowingConstraints<'db>> {
+        let constraints = self.evaluate_simple_expr(member, is_positive);
+        let inference = infer_expression_types(self.db, expression, TypeContext::default());
+        let base_constraint = match member {
+            ast::Expr::Attribute(attribute) => self.narrow_nominal_attribute_by_truthiness(
+                inference.expression_type(&*attribute.value),
+                &attribute.value,
+                attribute.attr.id(),
+                is_positive,
+            ),
+            ast::Expr::Subscript(subscript) => self
+                .narrow_typeddict_subscript_by_truthiness(
+                    inference.expression_type(&*subscript.value),
+                    &subscript.value,
+                    inference.expression_type(&*subscript.slice),
+                    is_positive,
+                )
+                .or_else(|| {
+                    self.narrow_tuple_subscript_by_truthiness(inference, subscript, is_positive)
+                }),
+            _ => None,
+        };
+        Self::merge_optional_constraints_and(
+            constraints,
+            base_constraint.map(|constraint| NarrowingConstraints::from_iter([constraint])),
+        )
     }
 
     /// Check that the alias still describes the narrowed places and that every binding that can
@@ -5384,45 +5479,16 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                 ));
             }
         }
-        Self::merge_bool_op_constraints(expr_bool_op.op, is_positive, sub_constraints)
-    }
-
-    // Keep the merge temporaries off the stack while recursively evaluating operand predicates.
-    #[inline(never)]
-    fn merge_bool_op_constraints(
-        op: BoolOp,
-        is_positive: bool,
-        sub_constraints: Vec<Option<NarrowingConstraints<'db>>>,
-    ) -> Option<NarrowingConstraints<'db>> {
-        match (op, is_positive) {
+        let merge = match (expr_bool_op.op, is_positive) {
             (BoolOp::And, true) | (BoolOp::Or, false) => {
-                if let Some(shared) = SharedGuard::from_clauses(&sub_constraints) {
+                if let Some(shared) = SharedGuard::from_clauses(db, &sub_constraints) {
                     return Some(shared);
                 }
-                let mut aggregation: Option<NarrowingConstraints> = None;
-                for sub_constraint in sub_constraints.into_iter().flatten() {
-                    if let Some(ref mut some_aggregation) = aggregation {
-                        merge_constraints_and(some_aggregation, sub_constraint);
-                    } else {
-                        aggregation = Some(sub_constraint);
-                    }
-                }
-                aggregation
+                Self::merge_optional_constraints_and
             }
-            (BoolOp::Or, true) | (BoolOp::And, false) => {
-                let (mut first, rest) = {
-                    let mut it = sub_constraints.into_iter();
-                    (it.next()?, it)
-                };
-
-                if let Some(ref mut first) = first {
-                    for rest_constraint in rest {
-                        merge_constraints_or(first, rest_constraint?);
-                    }
-                }
-                first
-            }
-        }
+            (BoolOp::Or, true) | (BoolOp::And, false) => Self::merge_optional_constraints_or,
+        };
+        sub_constraints.into_iter().reduce(merge).flatten()
     }
 
     /// Narrow tagged unions of `TypedDict`s with `Literal` keys.
