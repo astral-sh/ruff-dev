@@ -16,7 +16,7 @@ use crate::types::{
     bound_super::walk_bound_super_type,
     callable::walk_callable_type,
     class::walk_generic_alias,
-    cyclic::{ActiveRecursionDetector, TypeIdentity},
+    cyclic::{ActiveRecursionDetector, CycleDetector, TypeIdentity},
     function::{FunctionType, walk_function_type},
     generics::walk_specialization_types,
     instance::{walk_nominal_instance_type, walk_protocol_instance_type},
@@ -1116,40 +1116,40 @@ pub(super) fn any_over_type_expanding_aliases<'db>(
     ty: Type<'db>,
     query: impl Fn(Type<'db>) -> bool,
 ) -> bool {
+    struct AliasSearch;
+    type AliasVisitor<'db> = CycleDetector<'db, AliasSearch, Type<'db>, bool, 1>;
+
     fn search<'db>(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         ty: Type<'db>,
         query: &impl Fn(Type<'db>) -> bool,
-        active_aliases: &ActiveRecursionDetector<TypeIdentity<'db>>,
+        aliases: &AliasVisitor<'db>,
     ) -> bool {
+        // Each expansion needs a fresh walk through stored types to detect cycles through
+        // containers. Share completed alias searches by specialization so that, for example,
+        // `type Pair[T] = tuple[T, T]` only expands its nested alias argument once.
         any_over_type(db, env, ty, false, |nested| {
             query(nested)
                 || match nested {
-                    Type::TypeAlias(alias) => active_aliases.visit(
-                        &nested.to_type_identity(db),
-                        || true,
-                        || search(db, env, alias.value_type(db), query, active_aliases),
-                    ),
-                    Type::Recursive(recursive) => active_aliases.visit(
-                        &nested.to_type_identity(db),
-                        || true,
-                        || {
-                            search(
-                                db,
-                                env,
-                                recursive.unfold(db, env).into_type(),
-                                query,
-                                active_aliases,
-                            )
-                        },
-                    ),
+                    Type::TypeAlias(alias) => aliases.visit(db, nested, || {
+                        search(db, env, alias.value_type(db), query, aliases)
+                    }),
+                    Type::Recursive(recursive) => aliases.visit(db, nested, || {
+                        search(
+                            db,
+                            env,
+                            recursive.unfold(db, env).into_type(),
+                            query,
+                            aliases,
+                        )
+                    }),
                     _ => false,
                 }
         })
     }
 
-    search(db, env, ty, &query, &ActiveRecursionDetector::default())
+    search(db, env, ty, &query, &AliasVisitor::new(true))
 }
 
 /// Recurse into a type and calls the passed-in closure on every nested type
@@ -1193,7 +1193,42 @@ mod tests {
     use crate::place::global_symbol;
     use crate::types::{DynamicType, Parameter, Parameters, SpecialFormType, Type};
 
-    use super::{CollectedTypes, DynamicContentMode, dynamic_content, dynamic_content_impl};
+    use super::{
+        CollectedTypes, DynamicContentMode, any_over_type_expanding_aliases, dynamic_content,
+        dynamic_content_impl,
+    };
+
+    #[test]
+    fn alias_search_distinguishes_shared_specializations_and_cycles() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        db.write_dedented(
+            "/src/a.py",
+            r#"
+            from typing import Any
+
+            type Pair[T] = tuple[T, T]
+            type Growing[T] = T | list[Growing[list[T]]]
+
+            shared: Pair[Pair[int]]
+            different: tuple[Pair[int], Pair[Any]]
+            recursive: list[Growing[int]]
+            "#,
+        )?;
+        let env = db.program_environment();
+        let file = system_path_to_file(&db, "/src/a.py")?;
+        let module = ProgramFile::new(&db, file, env.program(&db));
+        let contains_any = |name| {
+            let ty = global_symbol(&db, module, name).place.expect_type();
+            any_over_type_expanding_aliases(&db, &env, ty, |ty| {
+                ty == Type::Dynamic(DynamicType::Any)
+            })
+        };
+
+        assert!(!contains_any("shared"));
+        assert!(contains_any("different"));
+        assert!(contains_any("recursive"));
+        Ok(())
+    }
 
     #[test]
     fn fully_static_paramspec_value_has_no_dynamic_content() {
