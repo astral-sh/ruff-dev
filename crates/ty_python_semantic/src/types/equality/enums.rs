@@ -1,7 +1,7 @@
 //! Equality reasoning for enum value domains without expanding member unions.
 
 use ruff_python_ast::name::Name;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use ty_python_core::Truthiness;
 
 use crate::types::literal::IntLiteralType;
@@ -13,7 +13,7 @@ use crate::{Db, FxOrderMap, FxOrderSet, ProgramEnvironment};
 
 use super::{
     ComparisonBranch, ComparisonEvaluator, ComparisonGoal, ComparisonOperator, ComparisonResult,
-    KnownComparisonSemantics, combine_definite_truthiness, enum_literal_value,
+    KnownComparisonSemantics, RichCompareOperator, combine_definite_truthiness, enum_literal_value,
     evaluate_against_results, evaluate_target_union,
 };
 
@@ -45,126 +45,97 @@ pub(super) fn evaluate_enum_comparison<'db>(
     })
 }
 
-/// Compare a whole scalar enum with its possible values, as in `code == other.value`,
-/// or look up a single value in a sequence of guards. Without a branch, compute only truthiness.
-pub(super) fn compare_enum_with_literals<'db>(
+/// Recognize a comparison such as `code == other.value`, where one operand is a
+/// whole enum and the other lists its distinct scalar values in declaration order.
+/// Each literal then matches exactly one member and differs from at least one.
+fn complete_enum_values<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+    operator: ComparisonOperator,
+) -> Option<&'db [Type<'db>]> {
+    let (instance, values) = match (left, right) {
+        (Type::NominalInstance(instance), Type::Union(values))
+        | (Type::Union(values), Type::NominalInstance(instance)) => (instance, values.elements(db)),
+        _ => return None,
+    };
+    let [Type::LiteralValue(first), _, ..] = values else {
+        return None;
+    };
+    if !first.is_concrete_builtin() {
+        return None;
+    }
+    let class = instance.class_literal(db, env).into_enum_class(db)?;
+    if values.len() != class.member_count(db)
+        || Type::NominalInstance(instance)
+            != class.class_literal(db).to_non_generic_instance(db, env)
+    {
+        return None;
+    }
+    let keys = same_enum_comparison_profile(db, class, operator);
+    if !keys.members_are_exhaustive
+        || keys.comparison_keys != Some(SameEnumComparisonKeys::Distinct)
+    {
+        return None;
+    }
+    let profile = enum_class_key_profile(db, class, operator);
+    let semantics = profile.semantics?;
+    for ((_, key), &value) in profile.members.iter().zip(values) {
+        if (*key)? != enum_comparison_key(semantics, value)? {
+            return None;
+        }
+    }
+    Some(values)
+}
+
+/// Pairs whose truthiness is ambiguous because the enum contains a matching member
+/// and a different member. Inference can proceed directly to rich comparison dispatch.
+pub(in crate::types) fn enum_value_comparison_pairs<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+    op: RichCompareOperator,
+) -> Option<impl Iterator<Item = (Type<'db>, Type<'db>)>> {
+    let operator = ComparisonOperator::from_rich(op)?;
+    let left = left.resolve_type_alias(db);
+    let right = right.resolve_type_alias(db);
+    let values = complete_enum_values(db, env, left, right, operator)?;
+    Some(values.iter().map(move |&value| {
+        if left.is_union() {
+            (value, right)
+        } else {
+            (left, value)
+        }
+    }))
+}
+
+pub(super) fn enum_value_constraint<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     target: Type<'db>,
     other: Type<'db>,
     operator: ComparisonOperator,
-    branch: Option<ComparisonBranch>,
-) -> Option<ComparisonResult<'db>> {
-    fn candidate<'a, 'db>(db: &'db dyn Db, ty: &'a Type<'db>) -> Option<&'a [Type<'db>]> {
-        let elements = match ty {
-            Type::LiteralValue(_) => std::slice::from_ref(ty),
-            Type::Union(union) => union.elements(db),
-            _ => return None,
-        };
-        matches!(elements.first()?, Type::LiteralValue(lit) if lit.is_concrete_builtin())
-            .then_some(elements)
+    branch: ComparisonBranch,
+) -> Option<Type<'db>> {
+    let target = target.resolve_type_alias(db);
+    let values = complete_enum_values(db, env, target, other, operator)?;
+    if operator.condition_expects_equality(branch) || !target.is_union() {
+        // Every value survives. Record the current domain so a later control-flow
+        // join can combine this constraint with those from other branches.
+        return Some(target);
     }
 
-    let (literals, enum_ty) = if let Some(literals) = candidate(db, &other) {
-        (literals, target)
-    } else {
-        (candidate(db, &target)?, other)
-    };
-    // A comparison with multiple values can turn a complement into an explicit union of
-    // members. Subsequent narrowing (for example, by `code.name`) relies on that union.
-    match enum_ty {
-        Type::NominalInstance(_) => {}
-        Type::EnumComplement(complement)
-            if complement.rest(db).is_empty() && literals.len() == 1 => {}
-        _ => return None,
-    }
-    let domain = EnumValueSet::from_type(db, env, enum_ty, &mut FxHashSet::default())?;
-    let class = domain.enum_class;
-    let profile = enum_class_key_profile(db, class, operator);
-    let semantics = profile.semantics?;
-
-    if let [literal] = literals {
-        // Dispatch chains compare the same enum with one scalar at a time. Look up its
-        // canonical member once, then keep only that member in the branch constraint.
-        let key = enum_comparison_key(semantics, *literal)?;
-        let index = scalar_member_indices(db, class, operator).as_ref()?;
-        let Some(&i) = index.get(&key) else {
-            return Some(operator.result_from_equality(false));
-        };
-        let name = &profile.members[i].0;
-        let Some(promotable) = domain.member_promotability(db, name) else {
-            return Some(operator.result_from_equality(false));
-        };
-        if domain.member_count(db) == 1 {
-            return Some(operator.result_from_equality(true));
-        }
-        let Some(branch) = branch.filter(|_| enum_ty == target) else {
-            return Some(ComparisonResult::Ambiguous);
-        };
-        let member = domain.member_type(db, name, promotable);
-        return Some(ComparisonResult::CanNarrow(member.negate_if(
-            db,
-            env,
-            !operator.condition_expects_equality(branch),
-        )));
-    }
-
-    let indices = scalar_member_indices(db, class, operator).as_ref()?;
-    if indices.len() < 2 {
-        return None;
-    }
-    let mut matches = FxHashMap::default();
-    for &literal in literals {
-        let key = enum_comparison_key(semantics, literal)?;
-        if let Some(&i) = indices.get(&key)
-            && matches.insert(i, literal).is_some()
-        {
-            // Two literals such as `True` and `1` may refer to the same key.
-            return None;
-        }
-    }
-    if matches.is_empty() {
-        return Some(operator.result_from_equality(false));
-    }
-    let Some(branch) = branch else {
-        return Some(ComparisonResult::Ambiguous);
-    };
-    if !operator.condition_expects_equality(branch) {
-        if enum_ty == target {
-            return Some(ComparisonResult::Ambiguous);
-        }
-        // Every literal excluded by the first member survives the second. Combining these
-        // two results preserves the ordinary evaluator's union order, which matters, for
-        // example, when the literal is used to index a tuple.
-        let results = (0..2).map(|i| {
-            let matching = matches.get(&i);
-            evaluate_target_union(db, env, literals, branch, |literal| {
-                operator.result_from_equality(Some(&literal) == matching)
-            })
-        });
-        return Some(evaluate_against_results(db, env, target, branch, results));
-    }
-
-    if enum_ty == target && matches.len() == indices.len() {
-        return Some(ComparisonResult::Ambiguous);
-    }
-    // The ordinary comparison visits the enum in declaration order for either operand.
-    let mut builder = UnionBuilder::new(db, env);
-    for (i, (name, _)) in profile.members.iter().enumerate() {
-        if let Some(&literal) = matches.get(&i) {
-            builder.add_in_place(if enum_ty == target {
-                domain.member_type(db, name, true)
-            } else {
-                literal
-            });
-        }
-    }
-    let narrowed = builder.build();
-    Some(if narrowed == target {
-        ComparisonResult::Ambiguous
-    } else {
-        ComparisonResult::CanNarrow(narrowed)
-    })
+    // Every literal excluded by the first member survives the second. Combining these
+    // two results preserves the ordinary evaluator's union order, which matters, for
+    // example, when the literal is used to index a tuple.
+    let results = values[..2].iter().map(|&matching| {
+        evaluate_target_union(db, env, values, branch, |literal| {
+            operator.result_from_equality(literal == matching)
+        })
+    });
+    evaluate_against_results(db, env, target, branch, results).constraint(branch)
 }
 
 /// Compare values that are all enum members.
@@ -1275,27 +1246,6 @@ fn enum_class_key_profile<'db>(
         semantics,
         members,
     }
-}
-
-/// Index canonical members when their scalar comparison keys are known and distinct.
-/// A sequence of guards can then look up each literal without revisiting all the members.
-#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-fn scalar_member_indices<'db>(
-    db: &'db dyn Db,
-    class: EnumClassLiteral<'db>,
-    operator: ComparisonOperator,
-) -> Option<FxHashMap<LiteralValueTypeKind<'db>, usize>> {
-    let profile = enum_class_key_profile(db, class, operator);
-    if !profile.members_are_exhaustive {
-        return None;
-    }
-    let mut indices = FxHashMap::default();
-    for (index, (_, key)) in profile.members.iter().enumerate() {
-        if indices.insert((*key)?, index).is_some() {
-            return None;
-        }
-    }
-    Some(indices)
 }
 
 /// Whether distinct declared members are known to have distinct runtime comparison keys.

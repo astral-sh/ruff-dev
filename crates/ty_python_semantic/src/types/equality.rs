@@ -26,8 +26,8 @@ use super::{
 
 mod enums;
 
-pub(super) use self::enums::enum_has_distinct_member_equality;
 use self::enums::evaluate_enum_comparison;
+pub(super) use self::enums::{enum_has_distinct_member_equality, enum_value_comparison_pairs};
 
 /// The result of evaluating a runtime comparison between two types.
 ///
@@ -216,14 +216,8 @@ fn evaluate_type_comparison<'db>(
     operator: ComparisonOperator,
     soundness_policy: ComparisonSoundnessPolicy,
 ) -> Option<Type<'db>> {
-    let branch = ComparisonBranch::from(is_positive);
-    if let Some(result) =
-        enums::compare_enum_with_literals(db, env, left, right, operator, Some(branch))
-    {
-        return result.constraint(branch);
-    }
-
     let right = right.resolve_type_alias(db);
+    let branch = ComparisonBranch::from(is_positive);
     let condition_expects_equality = operator.condition_expects_equality(branch);
 
     // Preserve the shared specialization of a constrained TypeVar. Expanding it before comparing
@@ -262,30 +256,12 @@ fn evaluate_type_comparison<'db>(
         .or_else(|| {
             builtin_literal_constraint(db, env, left, right, operator, condition_expects_equality)
         })
+        .or_else(|| enums::enum_value_constraint(db, env, left, right, operator, branch))
         .or_else(|| {
             ComparisonEvaluator::new(db, env, soundness_policy)
                 .evaluate(left, right, branch, operator)
                 .constraint(branch)
         })
-}
-
-/// A comparison between a scalar enum and its built-in literal values returns a boolean
-/// even when its truthiness is ambiguous. Inferring the operator on individual alternatives
-/// in that case would expand a Cartesian product.
-pub(super) fn enum_scalar_truthiness<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    left: Type<'db>,
-    right: Type<'db>,
-    op: RichCompareOperator,
-) -> Option<Truthiness> {
-    let operator = ComparisonOperator::from_rich(op)?;
-    let comparison = enums::compare_enum_with_literals(db, env, left, right, operator, None)?;
-    Some(match comparison {
-        ComparisonResult::AlwaysTrue => Truthiness::AlwaysTrue,
-        ComparisonResult::AlwaysFalse => Truthiness::AlwaysFalse,
-        ComparisonResult::CanNarrow(_) | ComparisonResult::Ambiguous => Truthiness::Ambiguous,
-    })
 }
 
 /// Return the truthiness of `left == right` when it is known for every represented runtime value.

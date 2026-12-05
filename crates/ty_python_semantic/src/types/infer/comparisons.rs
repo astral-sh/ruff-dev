@@ -908,9 +908,19 @@ fn infer_binary_type_comparison_inner<'db>(
     }
 
     if let NonIdentityOperator::Rich(rich) = op
-        && let Some(truthiness) = equality::enum_scalar_truthiness(db, env, left, right, rich)
+        && let Some(pairs) = equality::enum_value_comparison_pairs(db, env, left, right, rich)
     {
-        return Ok(Type::from_truthiness(db, env, truthiness));
+        let mut builder = UnionBuilder::new(db, env);
+        for (left, right) in pairs {
+            builder.add_in_place(infer_rich_comparison(
+                context,
+                left,
+                right,
+                rich,
+                MemberLookupPolicy::default(),
+            )?);
+        }
+        return Ok(builder.build());
     }
 
     let try_dunder = |policy: MemberLookupPolicy| {

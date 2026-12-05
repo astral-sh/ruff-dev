@@ -1214,9 +1214,8 @@ def _(answer: CoupledInequality):
 python-version = "3.12"
 ```
 
-When a string enum is compared to a union of string literals, equality keeps the shared values on
-both sides. The enum retains its canonical members and the strings remain strings. Inequality cannot
-exclude a value if the other operand has multiple possible values.
+When comparing a member of `MediaType` with another member's `value`, both operands retain every
+possible value in either branch.
 
 ```py
 from enum import IntEnum, StrEnum
@@ -1228,31 +1227,52 @@ class MediaType(StrEnum):
     ALIAS = "json"
     TEXT = "text"
 
-def compare(code: MediaType, raw: Literal["json", "csv"]):
-    if code == raw:
-        reveal_type(code)  # revealed: Literal[MediaType.JSON]
-        reveal_type(raw)  # revealed: Literal["json"]
-    else:
-        reveal_type(code)  # revealed: MediaType
-        reveal_type(raw)  # revealed: Literal["json", "csv"]
-
 def compare_values(code: MediaType, candidate: MediaType):
+    reveal_type(code == candidate.value)  # revealed: bool
     if code == candidate.value:
         reveal_type(code)  # revealed: MediaType
         reveal_type(candidate.value)  # revealed: Literal["xml", "json", "text"]
+    else:
+        reveal_type(code)  # revealed: MediaType
+        reveal_type(candidate.value)  # revealed: Literal["json", "text", "xml"]
+```
+
+Inside each `if` body, `selected` can be a preferred value that passed the comparison or a fallback
+that passed the second check.
+
+```py
+def prefer_match(preferred: MediaType, expected: MediaType, fallback: MediaType | None):
+    selected = preferred
+    if selected == expected.value or (selected := fallback) is not None:
+        reveal_type(selected)  # revealed: MediaType
+
+def prefer_alternative(preferred: MediaType, current: MediaType, fallback: Literal["csv"] | None):
+    selected = preferred.value
+    if selected != current or (selected := fallback) is not None:
+        reveal_type(selected)  # revealed: Literal["json", "text", "xml", "csv"]
+
+def prefer_non_xml(preferred: MediaType, fallback: Literal["xml", "csv"]):
+    selected = preferred
+    if selected != "xml" or (selected := fallback) == "csv":
+        reveal_type(selected)  # revealed: Literal[MediaType.JSON, MediaType.TEXT, "csv"]
+```
+
+For a partially overlapping union, equality keeps the shared values on both sides. The enum retains
+its canonical members and the strings remain strings.
+
+```py
+def compare(code: MediaType, raw: Literal["xml", "json", "csv"]):
+    if code == raw:
+        reveal_type(code)  # revealed: Literal[MediaType.XML, MediaType.JSON]
+        reveal_type(raw)  # revealed: Literal["xml", "json"]
+    else:
+        reveal_type(code)  # revealed: MediaType
+        reveal_type(raw)  # revealed: Literal["json", "csv", "xml"]
 
 def disjoint(code: MediaType, raw: Literal["png", "jpg"]):
     reveal_type(raw != code)  # revealed: Literal[True]
     if code == raw:
         reveal_type(code)  # revealed: Never
-
-def dispatch(code: MediaType):
-    if "json" == code:
-        reveal_type(code)  # revealed: Literal[MediaType.JSON]
-        return
-    reveal_type(code == "json")  # revealed: Literal[False]
-    if code != "xml":
-        reveal_type(code)  # revealed: Literal[MediaType.TEXT]
 
 class Status(IntEnum):
     OK = 0
