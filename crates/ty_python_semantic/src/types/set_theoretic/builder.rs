@@ -4064,7 +4064,7 @@ mod tests {
         ];
         let subject = Type::Union(UnionType::new(
             &db,
-            members.as_slice(),
+            Box::<[_]>::from(members),
             RecursivelyDefined::Yes,
         ));
         let false_literal = Type::bool_literal(false);
