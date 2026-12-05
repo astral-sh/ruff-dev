@@ -2908,6 +2908,267 @@ fn benchmark_disjoint_membership_exclusions(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[disjoint_membership_exclusions]", code);
 }
 
+/// Each clause can fail because the same guard is false. Distributing that alternative over
+/// every other clause would produce exponentially many ways to reach the final return.
+fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
+    for (name, guard) in [
+        ("ty_micro[repeated_boolean_guard]", "x is not None"),
+        (
+            "ty_micro[repeated_boolean_guard_isinstance]",
+            "isinstance(x, str)",
+        ),
+    ] {
+        let condition = (0..14)
+            .map(|i| format!(r#"({guard} and x == "s{i}")"#))
+            .join(" or ");
+        let code = format!(
+            "
+            def select(x: str | None):
+                if {condition}:
+                    return x
+                return x
+            "
+        );
+
+        benchmark_micro_case(criterion, name, &code);
+    }
+}
+
+/// Each pair doubles the number of possible intersections, but the final check rules
+/// them all out. Save the checks in variables so that only the return reads the narrowed type.
+fn benchmark_impossible_boolean_guard(criterion: &mut Criterion) {
+    const PAIRS: Range<usize> = 0..10;
+
+    let mut code = String::new();
+    for i in PAIRS {
+        writeln!(code, "class A{i}: ...\nclass B{i}: ...").unwrap();
+    }
+    code.push_str("def check(x: object):\n");
+    for i in PAIRS {
+        writeln!(code, "    pair{i} = isinstance(x, (A{i}, B{i}))").unwrap();
+    }
+    let condition = PAIRS.map(|i| format!("pair{i}")).join(" and ");
+    code.push_str("    allowed = isinstance(x, ())\n");
+    writeln!(code, "    if {condition} and allowed:\n        return x").unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[impossible_boolean_guard]", &code);
+}
+
+/// Each nested branch checks `first or test_i` before continuing through `test_i`.
+/// Since `first` was already checked, both paths reach the same ordered conjunction.
+/// Missing the join inside the nested choice doubles the work at each level.
+fn benchmark_nested_boolean_joins(criterion: &mut Criterion) {
+    const TESTS: Range<usize> = 0..13;
+
+    let mut code = String::from("from collections.abc import Sequence\nfrom typing import Any\n\n");
+    code.push_str("def check(x: Any):\n    outside = not isinstance(x, Sequence)\n");
+    code.push_str(
+        "    first = x != \"_\"\n    middle = x != \"a\"\n    text = isinstance(x, str)\n",
+    );
+    for i in TESTS {
+        writeln!(code, "    test{i} = x != \"{i}\"").unwrap();
+    }
+    let tests = TESTS.map(|i| format!("test{i}")).join(" and ");
+    let mut nested = String::new();
+    for i in TESTS.rev() {
+        nested = format!(" and (first or test{i}) and ((test{i}{nested}) or text)");
+    }
+    writeln!(
+        code,
+        "    if (outside and first and {tests}) or middle or (outside and first{nested}):\n        return x"
+    )
+    .unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[nested_boolean_joins]", &code);
+}
+
+/// Repeating `outside` on either side of `middle` makes narrowing check for duplicate
+/// paths. The remaining clauses have only four distinct orders of checks on `x`.
+/// Walking back to every earlier fork at each clause can take cubic time.
+fn benchmark_repeated_boolean_prefixes(criterion: &mut Criterion) {
+    let repeated = ["(present or nonzero)"; 128].join(" and ");
+    let code = format!(
+        r#"
+        from collections.abc import Sequence
+        from typing import Any
+
+        def check(x: Any, left: bool, right: bool):
+            outside = not isinstance(x, Sequence)
+            middle = x != "a"
+            present = x is not None
+            nonzero = x != 0
+            if (left and outside) or middle or (right and outside) or ({repeated}):
+                return x
+        "#
+    );
+
+    benchmark_micro_case(criterion, "ty_micro[repeated_boolean_prefixes]", &code);
+}
+
+/// Each choice can match any nonempty prefix of the exclusions in `full`.
+/// Checking the final duplicate needs only the longest match at each join.
+fn benchmark_overlapping_boolean_prefixes(criterion: &mut Criterion) {
+    const CHECKS: Range<usize> = 0..64;
+
+    let mut code = String::from("from collections.abc import Sequence\nfrom typing import Any\n\n");
+    code.push_str("def check(x: Any):\n    outside = not isinstance(x, Sequence)\n");
+    for i in CHECKS {
+        writeln!(code, "    a{i} = x != \"{i}\"").unwrap();
+    }
+    let full = CHECKS.map(|i| format!("a{i}")).join(" and ");
+    let choices = CHECKS
+        .rev()
+        .map(|i| format!("a{i}"))
+        .reduce(|tail, check| format!("({check} or {check} and {tail})"))
+        .unwrap();
+    let repeated = [choices.as_str(); 8].join(" and ");
+    writeln!(code, "    full = outside and {full}").unwrap();
+    writeln!(
+        code,
+        "    if (outside and {repeated}) or x != \"a\" or full:\n        return x"
+    )
+    .unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[overlapping_boolean_prefixes]", &code);
+}
+
+/// Each override can use the same sequence of exclusions. Calls to `allowed`
+/// from different positions in the final conjunction need different remaining
+/// checks. Remembering only the most recent caller repeats the work for the others.
+fn benchmark_shared_boolean_callers(criterion: &mut Criterion) {
+    const CHECKS: Range<usize> = 0..10;
+
+    let mut code = String::from("def check(x: object, skip: list[bool], override: list[bool]):\n");
+    code.push_str("    valid = x != -1\n");
+    let mut allowed = String::from("valid");
+    for i in CHECKS.rev() {
+        allowed = format!("(skip[{i}] and valid or x != {i} and {allowed})");
+    }
+    writeln!(code, "    allowed = {allowed}").unwrap();
+    for i in CHECKS {
+        writeln!(code, "    ok{i} = allowed or (override[{i}] and x != -1)").unwrap();
+    }
+    let checks = CHECKS.map(|i| format!("ok{i}")).join(" and ");
+    writeln!(
+        code,
+        "    if isinstance(x, float) and {checks}:\n        return x"
+    )
+    .unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[shared_boolean_callers]", &code);
+}
+
+/// Both aliases at each level depend on the same two earlier aliases. Expanding each
+/// reference independently doubles the size of the narrowing constraints at every level.
+fn benchmark_shared_boolean_aliases(criterion: &mut Criterion) {
+    fn pairs(start: &str, depth: usize, literal: impl Fn(usize) -> String) -> String {
+        let mut code = start.to_owned();
+        for level in 1..=depth {
+            let previous = level - 1;
+            let condition = format!("a{previous} and b{previous}");
+            let value = literal(level);
+            writeln!(code, "    a{level} = ({condition}) or x is None").unwrap();
+            writeln!(code, "    b{level} = ({condition}) or x == \"{value}\"").unwrap();
+        }
+        writeln!(code, "    if a{depth} and b{depth}:\n        return x").unwrap();
+        code
+    }
+
+    let start = "def check(x: str | None):\n    a0 = x == \"start\"\n    b0 = x is not None\n";
+    let code = pairs(start, 10, |_| String::new());
+    benchmark_micro_case(criterion, "ty_micro[shared_boolean_aliases]", &code);
+
+    // Each new literal introduces more distinct intersections on the false branch.
+    let code = pairs(start, 12, |level| level.to_string());
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[shared_boolean_aliases_distinct_literals]",
+        &code,
+    );
+
+    // Alternate two literals so callers have different checks after the TypeGuard
+    // while keeping the number of distinct exclusions on the false branch small.
+    let mut start = String::from("from typing import TypeGuard\n\n");
+    start.push_str("def is_text(x: object) -> TypeGuard[str]:\n    return isinstance(x, str)\n\n");
+    start.push_str("def check(x: str | None):\n");
+    start.push_str("    a0 = is_text(x)\n    b0 = x is not None\n");
+    let code = pairs(&start, 12, |level| (level % 2).to_string());
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[shared_boolean_aliases_type_guard]",
+        &code,
+    );
+
+    // The second use can revisit every alias while its first use is still active.
+    // Walking all of those bodies directly would expand the entire tree.
+    let mut code = String::from(
+        "def check(x: object):\n    a0 = x != 'a' or x != 'b'\n    b0 = x != 'a' or x != 'c'\n",
+    );
+    for level in 1..=16 {
+        let previous = level - 1;
+        writeln!(
+            code,
+            "    a{level} = a{previous} and b{previous} or x != 'a'"
+        )
+        .unwrap();
+        writeln!(
+            code,
+            "    b{level} = a{previous} and b{previous} or x != 'b'"
+        )
+        .unwrap();
+    }
+    code.push_str("    if isinstance(x, int) and a16 and a16:\n        return x\n");
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[repeated_nested_boolean_aliases]",
+        &code,
+    );
+}
+
+/// Only the last alias is used twice. Recomputing it visits the whole chain again,
+/// but caching every intermediate map of narrowed parameters takes quadratic space.
+fn benchmark_single_use_boolean_aliases(criterion: &mut Criterion) {
+    const DEPTH: usize = 128;
+
+    let parameters = (0..=DEPTH).map(|i| format!("x{i}: int | None")).join(", ");
+    let mut code = format!("def check({parameters}):\n    ok0 = x0 is not None\n");
+    for i in 1..=DEPTH {
+        let previous = i - 1;
+        writeln!(code, "    ok{i} = ok{previous} and x{i} is not None").unwrap();
+    }
+    writeln!(
+        code,
+        "    valid = (ok{DEPTH} and x0 != 0) or (ok{DEPTH} and x{DEPTH} != 0)"
+    )
+    .unwrap();
+    writeln!(code, "    if valid:\n        return x0 + x{DEPTH}").unwrap();
+
+    benchmark_micro_case(criterion, "ty_micro[single_use_boolean_aliases]", &code);
+}
+
+/// Each step checks the same pair of conditions for every parameter. Interning a
+/// new conjunction for each parameter at each step would retain quadratic space.
+fn benchmark_repeated_boolean_alias(criterion: &mut Criterion) {
+    const SIZE: usize = 64;
+
+    let parameters = (0..SIZE).map(|i| format!("x{i}: int | None")).join(", ");
+    let checks = (0..SIZE)
+        .map(|i| format!("(x{i} is not None and x{i} != {i})"))
+        .join(" and ");
+    let mut code = String::from("def enabled(i: int) -> bool: raise NotImplementedError\n\n");
+    writeln!(code, "def check({parameters}):").unwrap();
+    writeln!(code, "    ready = {checks}").unwrap();
+    code.push_str("    ok0 = ready and enabled(0)\n");
+    for i in 1..=SIZE {
+        let previous = i - 1;
+        writeln!(code, "    ok{i} = ready and ok{previous} and enabled({i})").unwrap();
+    }
+    writeln!(code, "    valid = ok{SIZE} and x0 is not None").unwrap();
+    code.push_str("    if valid:\n        return x0 + 1\n");
+
+    benchmark_micro_case(criterion, "ty_micro[repeated_boolean_alias]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
 ///
 /// Excluding rejected gradual string literals must not expand the complement of each intersection
@@ -3686,6 +3947,15 @@ criterion_group!(
     benchmark_literal_equality_fallthrough_guarded_any,
     benchmark_enum_union_equality,
     benchmark_disjoint_membership_exclusions,
+    benchmark_repeated_boolean_guard,
+    benchmark_impossible_boolean_guard,
+    benchmark_nested_boolean_joins,
+    benchmark_repeated_boolean_prefixes,
+    benchmark_overlapping_boolean_prefixes,
+    benchmark_shared_boolean_callers,
+    benchmark_shared_boolean_aliases,
+    benchmark_single_use_boolean_aliases,
+    benchmark_repeated_boolean_alias,
     benchmark_gradual_literal_union_equality,
     benchmark_gradual_intersection_union_equality,
     benchmark_gradual_intersection_negation,

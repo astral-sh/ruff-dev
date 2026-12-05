@@ -49,7 +49,7 @@ use crate::{
             },
         },
         inferred_declaration,
-        narrow::{NarrowingConstraint, infer_narrowing_constraints},
+        narrow::infer_narrowing_constraints,
         signatures::CallableSignature,
         tuple::{Tuple, TupleLength},
     },
@@ -1527,11 +1527,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             }
             let place = places.symbol_id(&name.id)?;
             let (constraint, _) = infer_narrowing_constraints(db, predicate, place.into());
-            NarrowingConstraint::intersection(ty)
-                .merge_constraint_and(constraint?)
-                .evaluate_constraint_type(db, env)
-                .is_never()
-                .then_some(name)
+            constraint?.apply_to(db, env, ty).is_never().then_some(name)
         })
     }
 
