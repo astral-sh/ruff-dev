@@ -17,7 +17,7 @@ pub(crate) use self::static_literal::{
     expanded_class_base_entries,
 };
 pub(super) use self::typed_dict::{
-    DynamicTypedDictAnchor, DynamicTypedDictLiteral, TypedDictMethodOverloads,
+    DynamicTypedDictAnchor, DynamicTypedDictLiteral, TypedDictGetOverloads,
     synthesized_typed_dict_class_member,
 };
 use super::dedicated::pydantic;

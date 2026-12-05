@@ -62,7 +62,7 @@ use crate::types::call::{Binding, Bindings, CallArguments, CallError, CallErrorK
 use crate::types::callable::CallableTypeKind;
 use crate::types::class::{
     ClassLiteral, CodeGeneratorKind, FrozenDataclassDispatch, MethodDecorator,
-    TypedDictMethodOverloads,
+    TypedDictGetOverloads,
 };
 use crate::types::constraints::{CandidateSolutions, ConstraintSetBuilder, Solutions};
 use crate::types::context::{InferContext, InferContextResult};
@@ -594,7 +594,6 @@ fn transparent_callable_decorator_result<'db>(
 
 /// Method calls whose syntax can rule out overloads before argument inference.
 pub(in crate::types) struct MethodCall<'a> {
-    name: &'a str,
     key: Option<&'a ast::ExprStringLiteral>,
     file: File,
     has_default: bool,
@@ -608,31 +607,24 @@ impl<'a> MethodCall<'a> {
         call: &'a ast::ExprCall,
         file: File,
     ) -> Option<Self> {
-        let name = call.func.as_attribute_expr()?.attr.id.as_str();
-        if !matches!(name, "get" | "pop" | "setdefault") || !call.arguments.keywords.is_empty() {
+        if call.func.as_attribute_expr()?.attr.id != "get" || !call.arguments.keywords.is_empty() {
             return None;
         }
 
         let (key, has_default) = match call.arguments.args.as_ref() {
-            [ast::Expr::StringLiteral(key)] if name != "setdefault" => (key, false),
+            [ast::Expr::StringLiteral(key)] => (key, false),
             [ast::Expr::StringLiteral(key), default] if !default.is_starred_expr() => (key, true),
             _ => return None,
         };
-        // A mutation may not be valid for every union arm. Keep all overloads so
-        // invalid keys and incompatible defaults get the usual diagnostics.
-        if name != "get" && callable.as_union().is_some() {
-            return None;
-        }
         // Every synthesized `get` accepts an arbitrary default. A different method
         // in a union may require argument expansion, which can use contexts from
         // overloads for other keys. In that case only filter by arity.
         let select_key = !has_default || callable.as_union().is_none_or(|union| {
             union.elements(db).iter().all(|element| {
-                matches!(element, Type::BoundMethod(method) if TypedDictMethodOverloads::applies_to(db, env, *method, name))
+                matches!(element, Type::BoundMethod(method) if TypedDictGetOverloads::applies_to(db, env, *method))
             })
         });
         Some(Self {
-            name,
             key: select_key.then_some(key),
             file,
             has_default,
@@ -645,8 +637,8 @@ impl<'a> MethodCall<'a> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         method: BoundMethodType<'db>,
-    ) -> Option<TypedDictMethodOverloads<'db>> {
-        if !TypedDictMethodOverloads::applies_to(db, env, method, self.name) {
+    ) -> Option<TypedDictGetOverloads<'db>> {
+        if !TypedDictGetOverloads::applies_to(db, env, method) {
             return None;
         }
 
@@ -655,7 +647,11 @@ impl<'a> MethodCall<'a> {
             .key
             .filter(|_| !collects_expected_types(db, self.file))
             .and_then(|key| TypeInferenceBuilder::string_literal_type(db, key).as_string_literal());
-        TypedDictMethodOverloads::new(db, method, self.name, key, self.has_default)
+        Some(if self.has_default {
+            TypedDictGetOverloads::WithDefault(key)
+        } else {
+            TypedDictGetOverloads::Key(key)
+        })
     }
 }
 

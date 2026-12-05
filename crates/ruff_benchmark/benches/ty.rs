@@ -212,16 +212,6 @@ fn benchmark_micro_case(criterion: &mut Criterion, name: &str, code: &str) {
     benchmark_with_setup(criterion, name, || setup_micro_case(code));
 }
 
-/// Use the CLI's open-file state. Open files retain overloads for completions.
-fn benchmark_cli_micro_case(criterion: &mut Criterion, name: &str, code: &str) {
-    benchmark_with_setup(criterion, name, || {
-        let mut case = setup_micro_case(code);
-        case.db.set_check_mode(CheckMode::AllFiles);
-        case.db.freeze_open_files();
-        case
-    });
-}
-
 fn benchmark_with_setup(criterion: &mut Criterion, name: &str, setup: impl Fn() -> Case) {
     setup_rayon();
 
@@ -1234,23 +1224,13 @@ fn benchmark_typed_dict_nested_get(criterion: &mut Criterion) {
     writeln!(code, "Schema = Union[{variants}]").ok();
     code.push_str("def metadata(child: Schema, parent: Schema):\n");
     code.push_str("    return child.get('metadata', parent.get('metadata', {}))\n");
-    benchmark_cli_micro_case(criterion, "ty_micro[typed_dict_nested_get]", &code);
-}
-
-/// Each `pop` needs the overloads for a different field of the same signature.
-fn benchmark_typed_dict_pop_options(criterion: &mut Criterion) {
-    const FIELDS: usize = 200;
-
-    let mut code =
-        "from typing import TypedDict\nclass Options(TypedDict, total=False):\n".to_string();
-    for i in 0..FIELDS {
-        writeln!(code, "    key{i}: int").ok();
-    }
-    code.push_str("def load(options: Options):\n");
-    for i in 0..FIELDS {
-        writeln!(code, "    options.pop('key{i}', 0)").ok();
-    }
-    benchmark_cli_micro_case(criterion, "ty_micro[typed_dict_pop_options]", &code);
+    benchmark_with_setup(criterion, "ty_micro[typed_dict_nested_get]", || {
+        // Use the CLI's open-file state. Open files retain overloads for completions.
+        let mut case = setup_micro_case(&code);
+        case.db.set_check_mode(CheckMode::AllFiles);
+        case.db.freeze_open_files();
+        case
+    });
 }
 
 /// Regression benchmarks for ty#4269: recursive protocol inference and assignment diagnostics.
@@ -3698,7 +3678,6 @@ criterion_group!(
     benchmark_typed_dict_copy_with_overrides,
     benchmark_typed_dict_get_many_groups,
     benchmark_typed_dict_nested_get,
-    benchmark_typed_dict_pop_options,
     benchmark_inherited_recursive_protocol,
     benchmark_nested_generic_constructor_arguments,
     benchmark_generic_list_arguments,

@@ -3426,51 +3426,6 @@ def _(u: IntX | StrX) -> None:
     reveal_type(u.setdefault("x", 1))  # revealed: int | str
 ```
 
-## Literal keys on `pop()` and `setdefault()`
-
-Only the selected field supplies the type context for a default. Unlike `setdefault()`, `pop()` also
-accepts defaults of unrelated types.
-
-```py
-from typing import Any, TypedDict
-from typing_extensions import assert_type
-
-class Options(TypedDict, total=False):
-    names: list[str]
-    ids: list[int]
-
-def defaults(options: Options, default: bytes):
-    assert_type(options.setdefault("ids", []), list[int])
-    assert_type(options.pop("ids"), list[int])
-    assert_type(options.pop("names", []), list[str])
-    assert_type(options.pop("ids", default), list[int] | bytes)
-
-def gradual(options: Options, default: Any):
-    reveal_type(options.pop("ids", default))  # revealed: Unknown
-```
-
-For a known key, `setdefault()` reports an incompatible default on that argument. The field still
-determines the type of the result.
-
-```py
-def wrong(options: Options):
-    # error: [invalid-argument-type]
-    reveal_type(options.setdefault("ids", 0))  # revealed: list[int]
-```
-
-The attribute name may differ from the name of the stored method.
-
-```py
-class Wrapper:
-    def __init__(self, options: Options):
-        self.pop = options.get
-        self.setdefault = options.pop
-
-def stored_method(wrapper: Wrapper, default: bytes):
-    assert_type(wrapper.pop("names"), list[str] | None)
-    assert_type(wrapper.setdefault("ids", default), list[int] | bytes)
-```
-
 ## Nested defaults on a union of `TypedDict` types
 
 When both lookups use the same literal key, each default still gets the type context of that field
@@ -3478,7 +3433,6 @@ on each union member. In particular, the empty dictionary is inferred as `Metada
 
 ```py
 from typing import Literal, TypedDict
-from typing_extensions import assert_type
 
 class Metadata(TypedDict, total=False):
     title: str
@@ -3496,8 +3450,29 @@ class Text(TypedDict, total=False):
     previous: str
 
 def nested(child: Number | Text, parent: Number | Text):
-    assert_type(child.get("metadata", parent.get("metadata", {})), Metadata)
-    assert_type(child.get("value", parent.get("previous", 0)), int | str)
+    reveal_type(child.get("metadata", parent.get("metadata", {})))  # revealed: Metadata
+    reveal_type(child.get("value", parent.get("previous", 0)))  # revealed: int | str
+```
+
+## Callable defaults for `get()`
+
+A bound method used as the default keeps its generic overload. For a lambda, the expected return
+type of the enclosing function can supply the parameter type.
+
+```py
+from typing import Callable, TypedDict
+
+class Options(TypedDict, total=False):
+    count: int
+    parser: type[int] | None
+    pop_hook: Callable[[str, str], str]
+
+def take_count(options: Options):
+    pop = options.get("pop_hook", options.pop)
+    reveal_type(pop("count", "missing"))  # revealed: str | int
+
+def choose_parser(options: Options) -> Callable[[str], int]:
+    return options.get("parser", lambda text: int(reveal_type(text), 16)) or int  # revealed: str
 ```
 
 ## `get()` with an overloaded method on another union member
