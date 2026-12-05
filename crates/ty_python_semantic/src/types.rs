@@ -9110,15 +9110,32 @@ impl<'db> Type<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Result<Type<'db>, AwaitError<'db>> {
-        // For native coroutines, the generator returned by `__await__` has
-        // exactly the coroutine's return type. Project it before building
-        // unions of bound methods and specialized generators.
-        if let Type::Union(union) = self
-            && let Some(result) = union.try_map(db, env, |element| {
-                element.as_nominal_instance()?.coroutine_return_type(db)
-            })
-        {
-            return Ok(result);
+        if let Type::Union(union) = self {
+            // For ordinary non-generic class instances, reducing the generators returned
+            // by `__await__` and reducing their results both compare class ancestry.
+            // Flattening more complex results first can lose a subtype comparison
+            // against a whole union. Check every alternative before building the union.
+            let elements = union.elements(db);
+            let results: Option<Vec<_>> = elements
+                .iter()
+                .map(|element| {
+                    let result = element.as_nominal_instance()?.coroutine_return_type(db)?;
+                    let instance = result.as_nominal_instance()?;
+                    instance.class_for_redundancy(db)?;
+                    (!instance.is_definition_generic(db)).then_some(result)
+                })
+                .collect();
+            // Even the bundled coroutine stub can import a shadowed `Generator`.
+            // Await each coroutine individually to verify the result while avoiding
+            // unions of bound methods and specialized generators.
+            if let Some(results) = results
+                && elements
+                    .iter()
+                    .zip(&results)
+                    .all(|(element, result)| element.try_await(db, env).ok() == Some(*result))
+            {
+                return Ok(UnionType::from_elements(db, env, results));
+            }
         }
 
         let await_result = self.try_call_dunder(

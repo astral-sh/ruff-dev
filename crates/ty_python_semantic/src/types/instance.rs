@@ -415,20 +415,23 @@ impl<'db> NominalInstanceType<'db> {
         }
     }
 
-    /// The covariant return type of a native coroutine. Other awaitables can
-    /// define their own `__await__` and need the regular member lookup.
+    /// Extract `R` from the bundled `CoroutineType[Any, Any, R]` used for
+    /// `async def` calls. These specializations differ only in their covariant result.
     pub(super) fn coroutine_return_type(self, db: &'db dyn Db) -> Option<Type<'db>> {
         let NominalInstanceInner::NonTuple(class) = self.0 else {
             return None;
         };
         let class = class.class(db);
-        if !class.is_known(db, KnownClass::CoroutineType) {
+        let literal = class.static_class_literal(db)?;
+        if !literal.is_known(db, KnownClass::CoroutineType)
+            || !literal.file(db).path(db).is_vendored_path()
+        {
             return None;
         }
-        let [_, _, return_type] = class.specialization(db)?.types(db) else {
+        let [yield_type, send_type, return_type] = class.specialization(db)?.types(db) else {
             return None;
         };
-        Some(*return_type)
+        (*yield_type == Type::any() && *send_type == Type::any()).then_some(*return_type)
     }
 
     /// If this is a specialized instance of `slice`, returns a [`SliceLiteral`] describing it.
