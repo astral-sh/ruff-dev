@@ -24,9 +24,9 @@ use crate::types::typed_dict::{
 };
 use crate::types::{
     BoundMethodType, BoundTypeVarInstance, CallableType, ClassBase, ClassLiteral, ClassType,
-    IntersectionBuilder, KnownClass, LiteralValueType, MemberLookupPolicy, SelfTypeVarOrigin,
-    StringLiteralType, Type, TypeContext, TypeMapping, TypeVarVariance, TypedDictType,
-    TypingModule, UnionType, determine_self_class,
+    IntersectionBuilder, KnownClass, MemberLookupPolicy, SelfTypeVarOrigin, StringLiteralType,
+    Type, TypeContext, TypeMapping, TypeVarVariance, TypedDictType, TypingModule, UnionType,
+    determine_self_class,
 };
 use crate::{Db, FxIndexMap};
 use ty_python_core::definition::Definition;
@@ -377,7 +377,7 @@ pub(in crate::types) enum TypedDictGetOverloads<'db> {
     Key(Option<StringLiteralType<'db>>),
     /// Even other keys can supply inference context for the default or affect
     /// argument expansion when another member of a union is overloaded.
-    WithDefault(Option<StringLiteralType<'db>>),
+    WithDefault,
 }
 
 impl<'db> TypedDictGetOverloads<'db> {
@@ -403,30 +403,8 @@ impl<'db> TypedDictGetOverloads<'db> {
                     .as_string_literal()
                     .is_none_or(|expected| key == expected)
             }
-            (Self::Key(None), [_, _]) | (Self::WithDefault(_), [_, _, _]) => true,
+            (Self::Key(None), [_, _]) | (Self::WithDefault, [_, _, _]) => true,
             _ => false,
-        }
-    }
-
-    /// Can we defer this field's default context until direct matching fails?
-    pub(in crate::types) fn can_defer_default(
-        db: &'db dyn Db,
-        key: StringLiteralType<'db>,
-        signature: &Signature<'db>,
-    ) -> bool {
-        // The expected result can specialize a shared type variable differently for
-        // different fields. Keep those contexts in their original order.
-        if signature.generic_context.is_some()
-            || signature.parameters()[2].annotated_type().is_type_var()
-        {
-            return false;
-        }
-
-        // Each concrete default describes one optional field or an exact group of keys.
-        let key = Type::LiteralValue(LiteralValueType::promotable(key));
-        match signature.parameters()[1].annotated_type() {
-            Type::Union(group) => !group.contains_member(db, key),
-            ty => ty != key,
         }
     }
 }

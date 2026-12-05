@@ -7337,7 +7337,7 @@ impl<'db> Type<'db> {
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        call: Option<&MethodCall<'db, '_>>,
+        call: Option<&MethodCall<'_>>,
     ) -> Bindings<'db> {
         if let Type::ClassLiteral(ClassLiteral::Static(class)) = self {
             return Self::static_class_bindings(db, env, class);
@@ -7415,7 +7415,7 @@ impl<'db> Type<'db> {
         env: &ProgramEnvironment<'db>,
         recursion_guard: &ActiveRecursionDetector<Type<'db>>,
         receiver: Option<Type<'db>>,
-        call: Option<&MethodCall<'db, '_>>,
+        call: Option<&MethodCall<'_>>,
     ) -> Bindings<'db> {
         if let Some(fallback) = self.materialized_divergent_fallback() {
             return fallback.bindings_with_receiver(db, env, recursion_guard, receiver);
@@ -7516,9 +7516,6 @@ impl<'db> Type<'db> {
                     // retain the receiver itself for call inference and receiver diagnostics.
                     let mut binding =
                         CallableBinding::with_capacity(self, signature.overloads.len());
-                    if let Some(class::TypedDictGetOverloads::WithDefault(key)) = selection {
-                        binding.typed_dict_get_default_key = key;
-                    }
                     for overload in candidates {
                         if overload.has_receiver_determined_method_typevar(db, env)
                             && let Some(specialized) = overload.specialize_for_bound_receiver(
