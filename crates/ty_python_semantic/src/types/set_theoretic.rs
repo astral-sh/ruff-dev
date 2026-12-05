@@ -2038,24 +2038,47 @@ mod tests {
     }
 
     #[test]
-    fn normalizing_mixed_tuple_elements_only_interns_the_requested_input() {
-        let db = setup_db();
-        let mut events_db = db.clone();
-        let env = db.program_environment();
-        let mut members = vec![Type::unknown()];
-        members
-            .extend((0..10).map(|i| Type::heterogeneous_tuple(&db, &env, [Type::int_literal(i)])));
+    fn mixed_tuple_elements_normalize_independently_of_their_prefix() {
+        fn normalize(db: &TestDb, width: i64) {
+            let env = db.program_environment();
+            // Comparing int with a tuple reads class information that Salsa
+            // revalidates after the write.
+            let mut members = vec![Type::unknown(), KnownClass::Int.to_instance(db, &env)];
+            members.extend(
+                (2..width).map(|i| Type::heterogeneous_tuple(db, &env, [Type::int_literal(i)])),
+            );
+            UnionType::from_elements_leave_aliases(db, &env, members);
+        }
 
-        events_db.clear_salsa_events();
-        UnionType::from_elements_leave_aliases(&db, &env, members);
-        let inputs = events_db
+        let mut db = setup_db();
+        db.clear_salsa_events();
+        normalize(&db, 10);
+        let inputs = db
             .take_salsa_events()
             .iter()
             .filter(|event| {
                 matches!(event.kind, salsa::EventKind::DidInternValue { key, .. }
-                    if db.ingredient_debug_name(key.ingredient_index()) == "OrderedUnionInput")
+                    if matches!(db.ingredient_debug_name(key.ingredient_index()).as_ref(),
+                        "OrderedUnionInput" | "UnionExtension"))
             })
             .count();
         assert_eq!(inputs, 1);
+
+        // Width 10 is now cached. Depending on it at width 11 would add a frame
+        // during validation after an edit, which can overflow the stack in a
+        // chain of protocol comparisons.
+        normalize(&db, 11);
+        db.synthetic_write(salsa::Durability::HIGH);
+        db.clear_salsa_events();
+        normalize(&db, 11);
+        let validations = db
+            .take_salsa_events()
+            .iter()
+            .filter(|event| {
+                matches!(event.kind, salsa::EventKind::DidValidateMemoizedValue { database_key }
+                    if db.ingredient_debug_name(database_key.ingredient_index()) == "normalized")
+            })
+            .count();
+        assert_eq!(validations, 1);
     }
 }
