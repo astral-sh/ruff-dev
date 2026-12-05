@@ -45,9 +45,8 @@ pub(super) fn evaluate_enum_comparison<'db>(
     })
 }
 
-/// Compare a scalar enum with a literal or a union of literals, as in `code == other.value`.
-/// Without a branch, compute only the operator's truthiness. Both operands must have
-/// known, built-in equality semantics, so even an ambiguous comparison returns a boolean.
+/// Compare a whole scalar enum with its possible values, as in `code == other.value`,
+/// or look up a single value in a sequence of guards. Without a branch, compute only truthiness.
 pub(super) fn compare_enum_with_literals<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -66,22 +65,17 @@ pub(super) fn compare_enum_with_literals<'db>(
             .then_some(elements)
     }
 
-    let target = target.resolve_type_alias(db);
-    let other = other.resolve_type_alias(db);
     let (literals, enum_ty) = if let Some(literals) = candidate(db, &other) {
         (literals, target)
     } else {
         (candidate(db, &target)?, other)
     };
-    // An intersection or NewType can impose additional restrictions on the operand.
+    // A comparison with multiple values can turn a complement into an explicit union of
+    // members. Subsequent narrowing (for example, by `code.name`) relies on that union.
     match enum_ty {
         Type::NominalInstance(_) => {}
-        Type::EnumComplement(complement) if complement.rest(db).is_empty() => {}
-        Type::Union(union)
-            if union
-                .elements(db)
-                .iter()
-                .all(|ty| ty.as_enum_literal().is_some()) => {}
+        Type::EnumComplement(complement)
+            if complement.rest(db).is_empty() && literals.len() == 1 => {}
         _ => return None,
     }
     let domain = EnumValueSet::from_type(db, env, enum_ty, &mut FxHashSet::default())?;
@@ -115,48 +109,50 @@ pub(super) fn compare_enum_with_literals<'db>(
         )));
     }
 
-    // Compare value sets without building a union of rejected arms for every scalar.
-    let key = |ty| enum_comparison_key(semantics, ty).map(EnumComparisonKey::Scalar);
-    let literal_keys = literals
-        .iter()
-        .copied()
-        .map(key)
-        .collect::<Option<FxHashSet<_>>>()?;
-    let mut members = EnumKeyProjection::default();
-    domain.add_keys_to_projection(db, operator, &mut members)?;
-    if !members.unknown_domains.is_empty() || members.keys.len() < 2 || literal_keys.len() < 2 {
+    let indices = scalar_member_indices(db, class, operator).as_ref()?;
+    if indices.len() < 2 {
         return None;
     }
-
-    if members.keys.is_disjoint(&literal_keys) {
+    let mut matches = FxHashMap::default();
+    for &literal in literals {
+        let key = enum_comparison_key(semantics, literal)?;
+        if let Some(&i) = indices.get(&key)
+            && matches.insert(i, literal).is_some()
+        {
+            // Two literals such as `True` and `1` may refer to the same key.
+            return None;
+        }
+    }
+    if matches.is_empty() {
         return Some(operator.result_from_equality(false));
     }
-    // Both sides have multiple keys. The comparison is ambiguous, and inequality cannot
-    // exclude any values. Only equality can narrow an operand.
+    // Both sides have multiple keys. Inequality can hold for any value on either side.
     if branch.is_none_or(|branch| !operator.condition_expects_equality(branch)) {
         return Some(ComparisonResult::Ambiguous);
     }
 
-    let narrowed = if enum_ty == target {
-        if members.keys.is_subset(&literal_keys) {
-            return Some(ComparisonResult::Ambiguous);
-        }
-        domain
-            .retain_keys(db, operator, &literal_keys)
-            .ok()??
-            .restriction_type(db, env)
+    // When every value survives, intersecting the operand with a reordered union
+    // would distribute each literal over every alternative again.
+    let target_count = if enum_ty == target {
+        indices.len()
     } else {
-        if literal_keys.is_subset(&members.keys) {
-            return Some(ComparisonResult::Ambiguous);
-        }
-        literals
-            .iter()
-            .copied()
-            .filter(|&ty| key(ty).is_some_and(|k| members.keys.contains(&k)))
-            .fold(UnionBuilder::new(db, env), UnionBuilder::add)
-            .build()
+        literals.len()
     };
-    Some(ComparisonResult::CanNarrow(narrowed))
+    if matches.len() == target_count {
+        return Some(ComparisonResult::Ambiguous);
+    }
+    // The ordinary comparison visits the enum in declaration order for either operand.
+    let mut builder = UnionBuilder::new(db, env);
+    for (i, (name, _)) in profile.members.iter().enumerate() {
+        if let Some(&literal) = matches.get(&i) {
+            builder.add_in_place(if enum_ty == target {
+                domain.member_type(db, name, true)
+            } else {
+                literal
+            });
+        }
+    }
+    Some(ComparisonResult::CanNarrow(builder.build()))
 }
 
 /// Compare values that are all enum members.

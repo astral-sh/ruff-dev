@@ -216,8 +216,14 @@ fn evaluate_type_comparison<'db>(
     operator: ComparisonOperator,
     soundness_policy: ComparisonSoundnessPolicy,
 ) -> Option<Type<'db>> {
-    let right = right.resolve_type_alias(db);
     let branch = ComparisonBranch::from(is_positive);
+    if let Some(result) =
+        enums::compare_enum_with_literals(db, env, left, right, operator, Some(branch))
+    {
+        return result.constraint(branch);
+    }
+
+    let right = right.resolve_type_alias(db);
     let condition_expects_equality = operator.condition_expects_equality(branch);
 
     // Preserve the shared specialization of a constrained TypeVar. Expanding it before comparing
@@ -252,12 +258,6 @@ fn evaluate_type_comparison<'db>(
         return Some(right);
     }
 
-    if let Some(result) =
-        enums::compare_enum_with_literals(db, env, left, right, operator, Some(branch))
-    {
-        return result.constraint(branch);
-    }
-
     enum_literal_constraint(db, env, left, right, operator, condition_expects_equality)
         .or_else(|| {
             builtin_literal_constraint(db, env, left, right, operator, condition_expects_equality)
@@ -279,11 +279,7 @@ pub(super) fn enum_scalar_truthiness<'db>(
     right: Type<'db>,
     op: RichCompareOperator,
 ) -> Option<Truthiness> {
-    let operator = match op {
-        RichCompareOperator::Eq => ComparisonOperator::Equality,
-        RichCompareOperator::Ne => ComparisonOperator::Inequality,
-        _ => return None,
-    };
+    let operator = ComparisonOperator::from_rich(op)?;
     let comparison = enums::compare_enum_with_literals(db, env, left, right, operator, None)?;
     Some(match comparison {
         ComparisonResult::AlwaysTrue => Truthiness::AlwaysTrue,
@@ -1954,6 +1950,14 @@ enum ComparisonOperator {
 }
 
 impl ComparisonOperator {
+    fn from_rich(op: RichCompareOperator) -> Option<Self> {
+        match op {
+            RichCompareOperator::Eq => Some(Self::Equality),
+            RichCompareOperator::Ne => Some(Self::Inequality),
+            _ => None,
+        }
+    }
+
     const fn dunder(self) -> &'static str {
         match self {
             ComparisonOperator::Equality => "__eq__",
