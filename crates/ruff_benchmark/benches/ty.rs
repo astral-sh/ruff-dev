@@ -2068,7 +2068,7 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
     for index in 0..NUM_CLASSES {
         writeln!(
             notifications,
-            "class Event{index}: ...\nclass C{index}:\n    async def fetch(self) -> Event{index}: ..."
+            "class Event{index}: ...\nclass C{index}:\n    async def fetch(self) -> Event{index}:\n        return Event{index}()"
         )
         .ok();
     }
