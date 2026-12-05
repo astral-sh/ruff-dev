@@ -1860,18 +1860,19 @@ impl<'db> IntersectionBuilder<'db> {
         left: Type<'db>,
         right: Type<'db>,
     ) -> Type<'db> {
-        if let Type::Intersection(exclusions) = right
+        let resolved = left.resolve_type_alias(db);
+        if let Type::Union(union) = resolved
+            && let Type::Intersection(exclusions) = right
             && exclusions.positive(db).is_empty()
-            && let Type::Union(union) = left.resolve_type_alias(db)
             && let Some(result) = Self::subtract_literals(db, env, union, exclusions)
         {
             return result;
         }
 
-        Self::new(db, env)
-            .add_positive(left)
-            .add_positive(right)
-            .build()
+        let mut builder = Self::new(db, env);
+        let ControlFlow::Continue(()) =
+            builder.add_resolved_positive::<UnboundedIntersection>(left, resolved, &mut vec![]);
+        builder.add_positive(right).build()
     }
 
     /// Distribute literal exclusions over a union of built-in literals without allocating
@@ -2062,25 +2063,36 @@ impl<'db> IntersectionBuilder<'db> {
         ty: Type<'db>,
         seen_aliases: &mut Vec<Type<'db>>,
     ) -> ControlFlow<L::Break> {
-        let db = self.db;
-        let original = ty;
-        let ty = match ty {
-            Type::TypeAlias(_) | Type::Recursive(_) => {
-                if seen_aliases.contains(&ty) {
-                    // Recursive alias, add it without expanding to avoid infinite recursion.
-                    for inner in &mut self.intersections {
-                        inner.positive.insert(ty);
-                    }
-                    return ControlFlow::Continue(());
+        let resolved = if ty.is_alias_like() {
+            if seen_aliases.contains(&ty) {
+                // Recursive alias, add it without expanding to avoid infinite recursion.
+                for inner in &mut self.intersections {
+                    inner.positive.insert(ty);
                 }
-                seen_aliases.push(ty);
-                ty.resolve_type_alias(db)
+                return ControlFlow::Continue(());
             }
-            _ => ty,
+            ty.resolve_type_alias(self.db)
+        } else {
+            ty
         };
-        match ty {
+        self.add_resolved_positive::<L>(ty, resolved, seen_aliases)
+    }
+
+    /// Add a positive operand after resolving its outer alias chain. Keep the original
+    /// alias for recursive references encountered while distributing the resolved type.
+    fn add_resolved_positive<L: IntersectionLimits>(
+        &mut self,
+        original: Type<'db>,
+        resolved: Type<'db>,
+        seen_aliases: &mut Vec<Type<'db>>,
+    ) -> ControlFlow<L::Break> {
+        let db = self.db;
+        if original.is_alias_like() {
+            seen_aliases.push(original);
+        }
+        match resolved {
             Type::TypeAlias(_) | Type::Recursive(_) => {
-                self.add_positive_impl::<L>(ty, seen_aliases)?;
+                self.add_positive_impl::<L>(resolved, seen_aliases)?;
             }
             Type::Union(union) => {
                 // Distribute ourself over this union: for each union element, clone ourself and
@@ -2136,7 +2148,7 @@ impl<'db> IntersectionBuilder<'db> {
                     if self.preserve_positive_aliases && matches!(original, Type::TypeAlias(_)) {
                         original
                     } else {
-                        ty
+                        resolved
                     };
                 for inner in &mut self.intersections {
                     inner.add_positive(db, &self.env, element);
