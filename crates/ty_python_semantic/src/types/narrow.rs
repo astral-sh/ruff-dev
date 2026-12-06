@@ -1541,7 +1541,9 @@ impl<'db> NarrowingConstraint<'db> {
     }
 
     pub(crate) fn intersect_with(&mut self, db: &'db dyn Db, other: Self) {
-        if !self.append_guarded(db, &other) {
+        if !other.has_intersection_disjuncts() {
+            *self = other;
+        } else if !self.append_guarded(db, &other) {
             *self = self.merge_constraint_and(other);
         }
     }
