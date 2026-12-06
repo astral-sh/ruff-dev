@@ -1182,9 +1182,16 @@ impl<'db> NarrowingInput<'db> {
 pub(crate) struct NarrowingPath<'db>(SmallVec<[NarrowingConstraint<'db>; 1]>);
 
 impl<'db> NarrowingPath<'db> {
-    pub(crate) fn with(mut self, constraint: Option<NarrowingConstraint<'db>>) -> Self {
-        if let Some(constraint) = constraint {
-            self.0.push(constraint);
+    pub(crate) fn with(mut self, earlier: Option<&NarrowingConstraint<'db>>) -> Self {
+        // Once every alternative replaces the input, only the constraints from
+        // that replacement to the use can affect the narrowed type.
+        if let Some(earlier) = earlier
+            && self
+                .0
+                .last()
+                .is_none_or(NarrowingConstraint::has_intersection_disjuncts)
+        {
+            self.0.push(earlier.clone());
         }
         self
     }

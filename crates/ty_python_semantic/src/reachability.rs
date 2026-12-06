@@ -1705,16 +1705,16 @@ impl<'db> ProjectedNarrowingContext<'_, 'db> {
             if node.if_true == ProjectedNarrowingNodeId::ALWAYS_FALSE
                 && node.if_uncertain == ProjectedNarrowingNodeId::ALWAYS_FALSE
             {
-                self.narrow(node.if_false, path.with(neg_constraint.clone()))
+                self.narrow(node.if_false, path.with(neg_constraint.as_ref()))
             } else if node.if_false == ProjectedNarrowingNodeId::ALWAYS_FALSE
                 && node.if_uncertain == ProjectedNarrowingNodeId::ALWAYS_FALSE
             {
-                self.narrow(node.if_true, path.with(pos_constraint.clone()))
+                self.narrow(node.if_true, path.with(pos_constraint.as_ref()))
             } else {
                 let path = path.for_branches();
-                let true_ty = self.narrow(node.if_true, path.clone().with(pos_constraint.clone()));
+                let true_ty = self.narrow(node.if_true, path.clone().with(pos_constraint.as_ref()));
                 let uncertain_ty = self.narrow(node.if_uncertain, path.clone());
-                let false_ty = self.narrow(node.if_false, path.with(neg_constraint.clone()));
+                let false_ty = self.narrow(node.if_false, path.with(neg_constraint.as_ref()));
 
                 let true_or_uncertain =
                     UnionType::from_two_elements(db, self.env, true_ty, uncertain_ty);
