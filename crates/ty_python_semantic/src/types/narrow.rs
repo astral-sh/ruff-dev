@@ -1266,13 +1266,17 @@ impl<'db> NarrowingConstraint<'db> {
         if self.disjuncts(false).next().is_some() {
             return None;
         }
+        // Aliased conditions can repeat the same alternative exponentially often.
+        // Reject the group before each distinct extension interns its own copy.
+        let combined = matches!(self.0, NarrowingConstraintKind::Combined(_));
+        let mut seen = FxHashSet::default();
         self.disjuncts(true)
             .map(|disjunct| match disjunct.conjuncts.as_slice() {
                 [
                     NarrowingOperation::Intersection(
                         ty @ (Type::Intersection(_) | Type::ProtocolInstance(_)),
                     ),
-                ] => Some(*ty),
+                ] if !combined || seen.insert(*ty) => Some(*ty),
                 _ => None,
             })
             .collect()
