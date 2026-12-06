@@ -154,3 +154,38 @@ def check(value: object, flag: bool) -> int | None:
     left - right  # error: [unsupported-operator]
     return left + right  # ok
 ```
+
+## Conditional `object.__getattr__` in a custom typeshed
+
+Inferring `result` also determines whether `object` supplies arbitrary attributes through
+`__getattr__`. The union retains the `False` arm, which provides `marker` in these stubs.
+
+```toml
+[environment]
+typeshed = "/typeshed"
+```
+
+`/typeshed/stdlib/builtins.pyi`:
+
+```pyi
+class object:
+    if result is False:
+        def __getattr__(self, name: str) -> object: ...
+
+class type: ...
+class str: ...
+
+class bool:
+    marker: str
+
+def hasattr(obj: object, name: str, /) -> bool: ...
+
+subject: object
+result = False if hasattr(subject, "a") and hasattr(subject, "b") else subject
+```
+
+```py
+from builtins import result
+
+result.marker  # error: [missing-union-attribute]
+```

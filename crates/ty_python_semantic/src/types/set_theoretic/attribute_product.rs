@@ -181,13 +181,19 @@ impl<'db> AttributeProduct<'db> {
             return false;
         }
         // A conditional declaration can look absent while its type is being inferred.
+        // A declaration of `__getattr__` can affect every tested name.
         let declarations = place_table(db, object.body_scope(db));
+        let declares = |name: &str| {
+            declarations
+                .symbol_by_name(name)
+                .is_some_and(Symbol::is_local)
+        };
+        if declares("__getattr__") {
+            return false;
+        }
         self.attributes(db).all(|term| {
             term.tested_attribute_name(db).is_some_and(|name| {
-                !declarations
-                    .symbol_by_name(name)
-                    .is_some_and(Symbol::is_local)
-                    && Type::object().member(db, &env, name).place.is_undefined()
+                !declares(name) && Type::object().member(db, &env, name).place.is_undefined()
             })
         })
     }
