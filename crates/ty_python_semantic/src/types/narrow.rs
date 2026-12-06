@@ -761,7 +761,7 @@ impl<'db> NarrowingOperation<'db> {
     }
 }
 
-#[derive(Hash, PartialEq, Debug, Eq, Clone, get_size2::GetSize, salsa::SalsaValue)]
+#[derive(Hash, PartialEq, Debug, Eq, Clone, Default, get_size2::GetSize, salsa::SalsaValue)]
 struct Conjunctions<'db> {
     conjuncts: SmallVec<[NarrowingOperation<'db>; 2]>,
 }
@@ -1139,6 +1139,13 @@ struct SharedGuard<'db> {
     non_none: Option<Type<'db>>,
 }
 
+/// Row expansion and duplicate checks can run for a long time between Salsa queries.
+fn check_narrowing_cancellation(rows: usize) {
+    if rows.is_multiple_of(64) {
+        salsa::with_attached_database(salsa::Database::unwind_if_revision_cancelled);
+    }
+}
+
 impl<'db> SharedGuard<'db> {
     fn is_literal_exclusion(db: &'db dyn Db, ty: Type<'db>) -> bool {
         // A TypeIs predicate can exclude a wide union of literals. Successive reads
@@ -1219,16 +1226,27 @@ impl<'db> SharedGuard<'db> {
         }
     }
 
-    /// Enumerate conjunctions in the same order as the ordinary Boolean merge.
     fn expand(&self) -> NarrowingConstraint<'db> {
+        NarrowingConstraint(NarrowingConstraintKind::Combined(Box::new(
+            self.expand_rows(Conjunctions::default()),
+        )))
+    }
+
+    /// Enumerate conjunctions in the same order as the ordinary Boolean merge.
+    /// The prefix is empty or a subject distinct from each exclusion and the trailing operation.
+    fn expand_rows(&self, prefix: Conjunctions<'db>) -> CombinedNarrowingConstraint<'db> {
         let guard = Conjunctions::singleton(self.guard);
-        let mut rows = vec![guard.clone(), Conjunctions::singleton(self.exclusions[0])];
+        let mut rows = vec![prefix];
         // Each subset of the distinct exclusions identifies one row. Within a row,
         // `and_with` keeps the first occurrence of the guard.
-        for &exclusion in self.exclusions.iter().skip(1) {
+        for &exclusion in &self.exclusions {
+            // Check before allocating the next doubled buffer as well as while filling it.
+            check_narrowing_cancellation(rows.len());
             rows = rows
                 .into_iter()
-                .flat_map(|row| {
+                .enumerate()
+                .flat_map(|(index, row)| {
+                    check_narrowing_cancellation(index + 1);
                     [
                         row.clone().and_with(guard.clone()),
                         row.and_with(Conjunctions::singleton(exclusion)),
@@ -1237,12 +1255,16 @@ impl<'db> SharedGuard<'db> {
                 .collect();
         }
         if let Some(non_none) = self.non_none {
-            for row in &mut rows {
+            for (index, row) in rows.iter_mut().enumerate() {
+                check_narrowing_cancellation(index + 1);
                 row.conjuncts
                     .push(NarrowingOperation::Intersection(non_none));
             }
         }
-        NarrowingConstraint::from_disjuncts(rows.into(), smallvec![])
+        CombinedNarrowingConstraint {
+            intersection_disjuncts: rows.into(),
+            replacement_disjuncts: smallvec![],
+        }
     }
 
     /// Evaluate just the first and last conjunctions when every path that takes
@@ -1253,10 +1275,6 @@ impl<'db> SharedGuard<'db> {
         env: &ProgramEnvironment<'db>,
         subject: Type<'db>,
     ) -> Option<Type<'db>> {
-        // Merging a repeated exclusion with the subject can collapse rows.
-        if self.exclusions.contains(&subject) {
-            return None;
-        }
         let intersect = |left, right| IntersectionType::from_two_elements(db, env, left, right);
         let mut prefix = intersect(Type::object(), subject);
         if subject == self.guard && prefix != subject {
@@ -1284,9 +1302,7 @@ impl<'db> SharedGuard<'db> {
             }
             prefix = intersect(prefix, exclusion);
         }
-        if let Some(non_none) = self.non_none
-            && non_none != subject
-        {
+        if let Some(non_none) = self.non_none {
             common = intersect(common, non_none);
             if common != Type::Never {
                 return None;
@@ -1310,27 +1326,28 @@ struct CombinedNarrowingConstraint<'db> {
     replacement_disjuncts: SmallVec<[Conjunctions<'db>; 1]>,
 }
 
-/// Reads share the proof for a given subject. Expanded rows are transient
-/// because merging an earlier predicate can collapse many rows into one.
-#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
-struct SharedGuardInput<'db> {
-    #[returns(deref)]
-    shared: Box<SharedGuard<'db>>,
+impl<'db> CombinedNarrowingConstraint<'db> {
+    fn evaluate(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
+        let types: SmallVec<[_; 2]> = self
+            .replacement_disjuncts
+            .iter()
+            .chain(&self.intersection_disjuncts)
+            .map(|conjunctions| conjunctions.evaluate_constraint_type(db, env))
+            .collect();
+        UnionType::normalize_place_types(db, env, &types)
+    }
 }
 
-#[salsa::tracked]
-impl<'db> SharedGuardInput<'db> {
-    // Evaluate ordinary rows in the caller if a cycle prevents proving the reduction.
-    #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
-    fn try_apply(
-        self,
-        db: &'db dyn Db,
-        program: crate::Program<'db>,
-        subject: Type<'db>,
-    ) -> Option<Type<'db>> {
-        self.shared(db)
-            .try_apply(db, &ProgramEnvironment::from_program(program), subject)
-    }
+/// Reads share the result for this subject, even if proving the reduction fails
+/// and evaluation needs temporary expanded rows.
+#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+struct SharedGuardInput<'db> {
+    #[returns(copy)]
+    program: crate::Program<'db>,
+    #[returns(copy)]
+    subject: Type<'db>,
+    #[returns(deref)]
+    shared: Box<SharedGuard<'db>>,
 }
 
 /// Successive reads under the same guard often evaluate the same conjunctions,
@@ -1344,31 +1361,45 @@ struct NarrowingInput<'db> {
     constraint: Box<CombinedNarrowingConstraint<'db>>,
 }
 
-impl<'db> NarrowingInput<'db> {
+#[derive(Clone, Copy, salsa::Supertype)]
+enum NarrowingEvaluation<'db> {
+    Expanded(NarrowingInput<'db>),
+    Guarded(SharedGuardInput<'db>),
+}
+
+impl<'db> NarrowingEvaluation<'db> {
     #[expect(
         clippy::unnecessary_wraps,
         reason = "Salsa supplies None during cycle recovery"
     )]
     fn evaluate(self, db: &'db dyn Db) -> Type<'db> {
-        fn evaluate<'db>(db: &'db dyn Db, input: NarrowingInput<'db>) -> Type<'db> {
-            let env = ProgramEnvironment::from_program(input.program(db));
-            let combined = input.constraint(db);
-            let types: SmallVec<[_; 2]> = combined
-                .replacement_disjuncts
-                .iter()
-                .chain(&combined.intersection_disjuncts)
-                .map(|conjunctions| conjunctions.evaluate_constraint_type(db, &env))
-                .collect();
-            UnionType::normalize_place_types(db, &env, &types)
-        }
-
         // Let the underlying relations recover cycles in the original caller.
         #[salsa::tracked(returns(copy), cycle_result=|_, _, _| None, heap_size=ruff_memory_usage::heap_size)]
-        fn cached<'db>(db: &'db dyn Db, input: NarrowingInput<'db>) -> Option<Type<'db>> {
-            Some(evaluate(db, input))
+        fn cached<'db>(db: &'db dyn Db, input: NarrowingEvaluation<'db>) -> Option<Type<'db>> {
+            if let NarrowingEvaluation::Guarded(guard) = input {
+                let env = ProgramEnvironment::from_program(guard.program(db));
+                if let Some(ty) = guard.shared(db).try_apply(db, &env, guard.subject(db)) {
+                    return Some(ty);
+                }
+            }
+            Some(input.evaluate_rows(db))
         }
 
-        cached(db, self).unwrap_or_else(|| evaluate(db, self))
+        cached(db, self).unwrap_or_else(|| self.evaluate_rows(db))
+    }
+
+    fn evaluate_rows(self, db: &'db dyn Db) -> Type<'db> {
+        match self {
+            Self::Expanded(input) => {
+                let env = ProgramEnvironment::from_program(input.program(db));
+                input.constraint(db).evaluate(db, &env)
+            }
+            Self::Guarded(input) => {
+                let env = ProgramEnvironment::from_program(input.program(db));
+                let subject = Conjunctions::singleton(input.subject(db));
+                input.shared(db).expand_rows(subject).evaluate(db, &env)
+            }
+        }
     }
 }
 
@@ -1530,9 +1561,12 @@ impl<'db> NarrowingConstraint<'db> {
         }
 
         let (other_intersection_disjuncts, mut new_replacement_disjuncts) = other.into_disjuncts();
+        let mut pairs = 0;
         let mut new_intersection_disjuncts = smallvec![];
         for intersection_disjunct in self.disjuncts(true) {
             for other_intersection_disjunct in &other_intersection_disjuncts {
+                pairs += 1;
+                check_narrowing_cancellation(pairs);
                 let merged = intersection_disjunct
                     .as_ref()
                     .clone()
@@ -1546,6 +1580,8 @@ impl<'db> NarrowingConstraint<'db> {
         let mut additional_replacement_disjuncts: SmallVec<[Conjunctions<'db>; 1]> = smallvec![];
         for replacement_disjunct in self.disjuncts(false) {
             for other_intersection_disjunct in &other_intersection_disjuncts {
+                pairs += 1;
+                check_narrowing_cancellation(pairs);
                 let merged = replacement_disjunct
                     .as_ref()
                     .clone()
@@ -1589,12 +1625,18 @@ impl<'db> NarrowingConstraint<'db> {
     ) -> Type<'db> {
         let constraint = match self.0 {
             NarrowingConstraintKind::SharedGuard(_) if subject.is_never() => return Type::Never,
-            NarrowingConstraintKind::SharedGuard(shared) => {
-                let input = SharedGuardInput::new(db, shared);
-                if let Some(ty) = input.try_apply(db, env.program(db), subject) {
-                    return ty;
+            NarrowingConstraintKind::SharedGuard(mut shared) => {
+                // The subject already supplies this operation in every conjunction.
+                if shared.non_none == Some(subject) {
+                    shared.non_none = None;
                 }
-                input.shared(db).expand()
+                // A single clause has just two rows. Repeating the subject as
+                // an exclusion can collapse rows during the ordinary merge.
+                if shared.exclusions.len() > 1 && !shared.exclusions.contains(&subject) {
+                    let input = SharedGuardInput::new(db, env.program(db), subject, shared);
+                    return NarrowingEvaluation::Guarded(input).evaluate(db);
+                }
+                shared.expand()
             }
             _ => self,
         };
@@ -1626,7 +1668,8 @@ impl<'db> NarrowingConstraint<'db> {
                     let ty = pair.evaluate_constraint_type(db, env);
                     return UnionType::normalize_place_types(db, env, &[ty]);
                 }
-                NarrowingInput::new(db, env.program(db), combined).evaluate(db)
+                let input = NarrowingInput::new(db, env.program(db), combined);
+                NarrowingEvaluation::Expanded(input).evaluate(db)
             }
         }
     }
