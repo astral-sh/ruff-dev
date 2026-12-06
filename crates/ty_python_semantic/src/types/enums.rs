@@ -377,15 +377,24 @@ impl<'db> EnumClassLiteral<'db> {
     }
 
     pub(crate) fn resolve_member(self, db: &'db dyn Db, name: &Name) -> Option<&'db Name> {
-        if let Some(member) = self.member_names(db).get(name) {
+        self.resolve_member_with_index(db, name)
+            .map(|(_, name)| name)
+    }
+
+    pub(super) fn resolve_member_with_index(
+        self,
+        db: &'db dyn Db,
+        name: &Name,
+    ) -> Option<(usize, &'db Name)> {
+        let members = self.member_names(db);
+        if let Some(member) = members.get_full(name) {
             return Some(member);
         }
-
         let aliases = self.aliases(db);
         let alias_index = aliases
             .binary_search_by(|(alias, _)| alias.cmp(name))
             .ok()?;
-        Some(&aliases[alias_index].1)
+        members.get_full(&aliases[alias_index].1)
     }
 
     pub(crate) fn member_type(
@@ -795,7 +804,7 @@ impl EnumExclusions {
         shared
     }
 
-    fn contains(&self, index: usize) -> bool {
+    pub(super) fn contains(&self, index: usize) -> bool {
         let next = self.ranges.partition_point(|&(_, end)| end <= index);
         self.ranges
             .get(next)
@@ -874,15 +883,15 @@ impl<'db> EnumComplementType<'db> {
         if !enum_class_literal.members_are_exhaustive(db) {
             return None;
         }
-        let members = enum_class_literal.member_names(db);
         let mut indices = SmallVec::<[usize; 4]>::new();
         for negative in negative {
             let enum_literal = negative.resolve_type_alias(db).as_enum_literal()?;
             if enum_literal.enum_class_literal(db) != enum_class_literal {
                 return None;
             }
-            let name = enum_class_literal.resolve_member(db, enum_literal.name(db))?;
-            indices.push(members.get_index_of(name)?);
+            let (index, _) =
+                enum_class_literal.resolve_member_with_index(db, enum_literal.name(db))?;
+            indices.push(index);
         }
         indices.sort_unstable();
         let mut exclusions = EnumExclusions::default();
@@ -900,27 +909,26 @@ impl<'db> EnumComplementType<'db> {
             .is_some_and(|index| self.exclusions(db).contains(index))
     }
 
-    /// Test distinct canonical names from an explicit subset of this enum.
+    /// Test distinct canonical member indices from an explicit subset of this enum.
     pub(super) fn admits_any(
         self,
         db: &'db dyn Db,
-        names: impl ExactSizeIterator<Item = &'db Name>,
+        mut indices: impl ExactSizeIterator<Item = usize>,
     ) -> bool {
         let exclusions = self.exclusions(db);
-        if names.len() > exclusions.len {
+        if indices.len() > exclusions.len {
             return true;
         }
-        let members = self.enum_class_literal(db).member_names(db);
-        let mut indices = names.map(|name| members.get_index_of(name));
         // Index fragmented exclusions on demand, keeping the bitmap within the
         // storage budget of the ranges. One range already has constant-time membership.
         if exclusions.ranges.len() > 1
-            && members.len().div_ceil(8) <= size_of_val(exclusions.ranges.as_slice())
+            && self.enum_class_literal(db).member_count(db).div_ceil(8)
+                <= size_of_val(exclusions.ranges.as_slice())
         {
             let bitmap = self.exclusion_bitmap(db);
-            return indices.any(|index| index.is_none_or(|i| bitmap[i / 8] & (1 << (i % 8)) == 0));
+            return indices.any(|i| bitmap[i / 8] & (1 << (i % 8)) == 0);
         }
-        indices.any(|index| index.is_none_or(|i| !exclusions.contains(i)))
+        indices.any(|index| !exclusions.contains(index))
     }
 
     #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
@@ -949,8 +957,7 @@ impl<'db> EnumComplementType<'db> {
         if class != member.enum_class_literal(db) || !class.aliases_are_known(db) {
             return None;
         }
-        let name = class.resolve_member(db, member.name(db))?;
-        let index = class.member_names(db).get_index_of(name)?;
+        let (index, _) = class.resolve_member_with_index(db, member.name(db))?;
         let excluded = self.exclusions(db).contains(index);
         if !negated {
             return Some(if excluded { Type::Never } else { other });
