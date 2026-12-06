@@ -190,11 +190,11 @@ from builtins import result
 result.marker  # error: [missing-union-attribute]
 ```
 
-## Implicit `object.__getattr__` in a custom typeshed
+## Metaclass supplying `__getattr__` in a custom typeshed
 
-The initializer assigns `__getattr__` through `self`. Whether the initializer is reachable depends
-on `result`, whose attribute checks consult the getter. Inferring the imported value should reach a
-fixed point.
+The metaclass initializer assigns `__getattr__` to the classes it initializes. Its reachability
+depends on `result`, whose attribute checks consult the getter. Inferring the imported value should
+reach a fixed point.
 
 ```toml
 [environment]
@@ -204,12 +204,13 @@ typeshed = "/typeshed"
 `/typeshed/stdlib/builtins.pyi`:
 
 ```pyi
-class object:
-    if result is False:
-        def __init__(self) -> None:
-            self.__getattr__ = lambda name: None
+class object: ...
 
-class type: ...
+class type:
+    if result is False:
+        def __init__(cls) -> None:
+            cls.__getattr__ = lambda self, name: None
+
 class str: ...
 class bool: ...
 

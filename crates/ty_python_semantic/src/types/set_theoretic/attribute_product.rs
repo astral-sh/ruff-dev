@@ -1,9 +1,8 @@
 use itertools::Itertools;
 use rustc_hash::FxHashSet;
-use ty_python_core::place_table;
-use ty_python_core::symbol::Symbol;
 
 use super::{IntersectionType, NegativeIntersectionElements};
+use crate::place::builtins_module_scope;
 use crate::types::{ClassType, Type};
 use crate::{Db, FxOrderSet, Program, ProgramEnvironment};
 
@@ -192,31 +191,22 @@ impl<'db> AttributeProduct<'db> {
     #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
     pub(crate) fn is_independent(self, db: &'db dyn Db, program: Program<'db>) -> bool {
         let env = ProgramEnvironment::from_program(program);
+        // In custom builtins, a member's availability on `object` can itself
+        // depend on the narrowing we are evaluating, even through its metaclass.
+        if !builtins_module_scope(db, &env)
+            .is_some_and(|scope| scope.file(db).path(db).is_vendored_path())
+        {
+            return false;
+        }
         let Some(object) = ClassType::object(db, &env).static_class_literal(db) else {
             return false;
         };
         if object.is_final(db) {
             return false;
         }
-        // A conditional declaration or an assignment in a conditional method
-        // can look absent during inference. `__getattr__` affects every name.
-        let declarations = place_table(db, object.body_scope(db));
-        let implicit_names = object.implicit_attribute_definition_names(db);
-        let declares = |name: &str| {
-            declarations
-                .symbol_by_name(name)
-                .is_some_and(Symbol::is_local)
-                || implicit_names
-                    .binary_search_by(|candidate| candidate.as_str().cmp(name))
-                    .is_ok()
-        };
-        if declares("__getattr__") {
-            return false;
-        }
         self.attributes(db).all(|term| {
-            term.tested_attribute_name(db).is_some_and(|name| {
-                !declares(name) && Type::object().member(db, &env, name).place.is_undefined()
-            })
+            term.tested_attribute_name(db)
+                .is_some_and(|name| Type::object().member(db, &env, name).place.is_undefined())
         })
     }
 
