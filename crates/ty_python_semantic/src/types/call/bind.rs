@@ -1201,9 +1201,30 @@ impl<'db> Bindings<'db> {
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        targets: &[Type<'db>],
+        expected: UnionType<'db>,
         arguments_are_independent: impl FnOnce(Type<'db>) -> bool,
     ) -> bool {
+        // Share the hierarchy dependencies between calls with the same expected
+        // union, including when a late member rules out specialization.
+        #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
+        fn has_concrete_target_classes<'db>(
+            db: &'db dyn Db,
+            program: Program<'db>,
+            expected: UnionType<'db>,
+        ) -> bool {
+            let env = ProgramEnvironment::from_program(program);
+            expected.elements(db).iter().all(|target| {
+                let Some(instance) = target.as_nominal_instance() else {
+                    return false;
+                };
+                instance
+                    .class(db, &env)
+                    .iter_mro(db)
+                    .all(|entry| entry.into_class().is_some())
+            })
+        }
+
+        let targets = expected.elements(db);
         if self.elements.len() < 2 || self.elements.len() > targets.len() {
             return false;
         }
@@ -1239,7 +1260,13 @@ impl<'db> Bindings<'db> {
             specialized.push((overload, instance));
         }
 
-        if !targets.iter().all(|target| target.is_nominal_instance()) {
+        // Reject ineligible classes from the instance types before consulting
+        // their hierarchies. This also handles unions seen at only one call site.
+        if !targets.iter().all(|target| {
+            target.as_nominal_instance().is_some_and(|instance| {
+                !instance.inherits_from_explicit_any() && !instance.class(db, env).is_generic()
+            })
+        }) {
             return false;
         }
         let mut remaining = targets.iter().copied().collect::<FxOrderSet<_>>();
@@ -1249,14 +1276,10 @@ impl<'db> Bindings<'db> {
             }
         }
 
-        for target in targets {
-            let Some(instance) = target.as_nominal_instance() else {
-                return false;
-            };
-            let class = instance.class(db, env);
-            if class.is_generic() || class.iter_mro(db).any(|entry| entry.into_class().is_none()) {
-                return false;
-            }
+        if !arguments_are_independent(parameter_type)
+            || !has_concrete_target_classes(db, env.program(db), expected)
+        {
+            return false;
         }
         for target in remaining {
             if specialized
@@ -1265,10 +1288,6 @@ impl<'db> Bindings<'db> {
             {
                 return false;
             }
-        }
-
-        if !arguments_are_independent(parameter_type) {
-            return false;
         }
 
         for (overload, instance) in specialized {
