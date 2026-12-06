@@ -1649,7 +1649,7 @@ struct ProjectedNarrowingContext<'a, 'db> {
     join_cache: &'a mut FxHashMap<(ProjectedNarrowingNodeId, Type<'db>), Type<'db>>,
 }
 
-impl<'db> ProjectedNarrowingContext<'_, 'db> {
+impl<'graph, 'db> ProjectedNarrowingContext<'graph, 'db> {
     fn is_join(&self, id: ProjectedNarrowingNodeId) -> bool {
         !id.is_terminal() && self.graph.joins[id.0]
     }
@@ -1667,7 +1667,11 @@ impl<'db> ProjectedNarrowingContext<'_, 'db> {
     }
 
     /// Recursively evaluates a projected path while accumulating narrowing constraints.
-    fn narrow(&mut self, id: ProjectedNarrowingNodeId, path: NarrowingPath<'db>) -> Type<'db> {
+    fn narrow(
+        &mut self,
+        id: ProjectedNarrowingNodeId,
+        path: NarrowingPath<'graph, 'db>,
+    ) -> Type<'db> {
         let db = self.db;
         if self.is_join(id) {
             // Preserve replacement narrowing order at a join: evaluate the shared suffix once,
@@ -1683,7 +1687,7 @@ impl<'db> ProjectedNarrowingContext<'_, 'db> {
     fn narrow_uncached(
         &mut self,
         id: ProjectedNarrowingNodeId,
-        path: NarrowingPath<'db>,
+        path: NarrowingPath<'graph, 'db>,
     ) -> Type<'db> {
         let db = self.db;
         if id == ProjectedNarrowingNodeId::ALWAYS_FALSE {

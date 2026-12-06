@@ -1178,20 +1178,21 @@ impl<'db> NarrowingInput<'db> {
 }
 
 /// Constraints on a projected path, ordered from the use back to its binding.
+/// Borrow the graph's predicates until we need to combine them.
 #[derive(Clone, Default)]
-pub(crate) struct NarrowingPath<'db>(SmallVec<[NarrowingConstraint<'db>; 1]>);
+pub(crate) struct NarrowingPath<'graph, 'db>(SmallVec<[Cow<'graph, NarrowingConstraint<'db>>; 1]>);
 
-impl<'db> NarrowingPath<'db> {
-    pub(crate) fn with(mut self, earlier: Option<&NarrowingConstraint<'db>>) -> Self {
+impl<'graph, 'db> NarrowingPath<'graph, 'db> {
+    pub(crate) fn with(mut self, earlier: Option<&'graph NarrowingConstraint<'db>>) -> Self {
         // Once every alternative replaces the input, only the constraints from
         // that replacement to the use can affect the narrowed type.
         if let Some(earlier) = earlier
             && self
                 .0
                 .last()
-                .is_none_or(NarrowingConstraint::has_intersection_disjuncts)
+                .is_none_or(|constraint| constraint.has_intersection_disjuncts())
         {
-            self.0.push(earlier.clone());
+            self.0.push(Cow::Borrowed(earlier));
         }
         self
     }
@@ -1201,10 +1202,10 @@ impl<'db> NarrowingPath<'db> {
         Self(self.merge().into_iter().collect())
     }
 
-    fn merge(self) -> Option<NarrowingConstraint<'db>> {
-        self.0
-            .into_iter()
-            .reduce(|accumulated, earlier| earlier.merge_constraint_and(accumulated))
+    fn merge(self) -> Option<Cow<'graph, NarrowingConstraint<'db>>> {
+        self.0.into_iter().reduce(|accumulated, earlier| {
+            Cow::Owned(earlier.merge_constraint_and(accumulated.into_owned()))
+        })
     }
 
     pub(crate) fn apply(
@@ -1222,7 +1223,7 @@ impl<'db> NarrowingPath<'db> {
             return base;
         };
         NarrowingConstraint::intersection(base)
-            .merge_constraint_and(combined)
+            .merge_constraint_and(combined.into_owned())
             .evaluate_constraint_type(db, env)
     }
 
@@ -1252,7 +1253,7 @@ impl<'db> NarrowingPath<'db> {
             .0
             .iter()
             .rev()
-            .map(NarrowingConstraint::intersection_alternatives);
+            .map(|constraint| constraint.intersection_alternatives());
         let product = AttributeProduct::from_groups(db, base, groups)?;
         product
             .is_independent(db, env.program(db))
