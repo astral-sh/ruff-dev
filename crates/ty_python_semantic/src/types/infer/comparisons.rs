@@ -964,6 +964,17 @@ fn infer_binary_type_comparison_inner<'db>(
         return Ok(Type::from_truthiness(db, env, truthiness));
     }
 
+    if let NonIdentityOperator::Rich(rich) = op
+        && let Some(truthiness) = equality::complement_member_truthiness(db, env, left, right, rich)
+    {
+        let result = Type::from_truthiness(db, env, truthiness);
+        // If typeshed omits `bool`, combining opposite boolean literals can preserve
+        // a literal alongside `Unknown`. Let the ordinary union builder handle that case.
+        if truthiness != Truthiness::Ambiguous || result.is_nominal_instance() {
+            return Ok(result);
+        }
+    }
+
     // An intersection can supply a custom comparison even when another component inherits
     // `object.__eq__`. Check its return type before using boolean-only simplifications.
     if !left.is_intersection() && !right.is_intersection() {
