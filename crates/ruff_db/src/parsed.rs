@@ -44,7 +44,11 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
     ParsedModule {
         file: source_file,
         python_version,
-        inner: Arc::new(ArcSwapOption::new(Some(indexed))),
+        inner: if db.files().retain_parse(db, source_file) {
+            ModuleStorage::Retained(indexed)
+        } else {
+            ModuleStorage::Evictable(Arc::new(ArcSwapOption::new(Some(indexed))))
+        },
     }
 }
 
@@ -159,7 +163,15 @@ pub fn parsed_string_annotation(
 pub struct ParsedModule {
     file: File,
     python_version: PythonVersion,
-    inner: Arc<ArcSwapOption<indexed::IndexedModule>>,
+    inner: ModuleStorage,
+}
+
+#[derive(Clone, Debug)]
+enum ModuleStorage {
+    /// A one-shot check can still access a checked file through another file's imports.
+    /// Keep the syntax available for those lookups until the process exits.
+    Retained(Arc<indexed::IndexedModule>),
+    Evictable(Arc<ArcSwapOption<indexed::IndexedModule>>),
 }
 
 impl ParsedModule {
@@ -168,9 +180,9 @@ impl ParsedModule {
     /// Note that holding on to the reference will prevent garbage collection
     /// of the AST. This method will reparse the module if it has been collected.
     pub fn load(&self, db: &dyn Db) -> ParsedModuleRef {
-        let parsed = match self.inner.load_full() {
-            Some(parsed) => parsed,
-            None => {
+        let parsed = match &self.inner {
+            ModuleStorage::Retained(parsed) => Arc::clone(parsed),
+            ModuleStorage::Evictable(slot) => slot.load_full().unwrap_or_else(|| {
                 // Keep the tokens on reload so a call to `tokens` doesn't parse the file again.
                 let parsed =
                     parse_and_index(db, self.file, self.python_version, TokenRetention::Keep);
@@ -179,9 +191,9 @@ impl ParsedModule {
                     self.file.path(db)
                 );
 
-                self.inner.store(Some(parsed.clone()));
+                slot.store(Some(parsed.clone()));
                 parsed
-            }
+            }),
         };
 
         ParsedModuleRef {
@@ -219,9 +231,11 @@ impl ParsedModule {
         }
     }
 
-    /// Clear the parsed module, dropping the AST once all references to it are dropped.
+    /// Clear an evictable parsed module, dropping the AST once all references to it are dropped.
     pub fn clear(&self) {
-        self.inner.store(None);
+        if let ModuleStorage::Evictable(slot) = &self.inner {
+            slot.store(None);
+        }
     }
 }
 
@@ -233,7 +247,11 @@ impl std::fmt::Debug for ParsedModule {
 
 impl PartialEq for ParsedModule {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
+        match (&self.inner, &other.inner) {
+            (ModuleStorage::Retained(a), ModuleStorage::Retained(b)) => Arc::ptr_eq(a, b),
+            (ModuleStorage::Evictable(a), ModuleStorage::Evictable(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 }
 
@@ -241,13 +259,17 @@ impl Eq for ParsedModule {}
 
 impl GetSize for ParsedModule {
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
-        if !tracker.track(Arc::as_ptr(&self.inner)) {
+        let slot = match &self.inner {
+            ModuleStorage::Retained(parsed) => return parsed.get_heap_size_with_tracker(tracker),
+            ModuleStorage::Evictable(slot) => slot,
+        };
+        if !tracker.track(Arc::as_ptr(slot)) {
             return (0, tracker);
         }
 
         // The cache slot stays allocated even after the AST is cleared.
-        let slot_size = size_of_val(&*self.inner);
-        let (ast_size, tracker) = self.inner.load().get_heap_size_with_tracker(tracker);
+        let slot_size = size_of_val(&**slot);
+        let (ast_size, tracker) = slot.load().get_heap_size_with_tracker(tracker);
         (slot_size + ast_size, tracker)
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dashmap::mapref::entry::Entry;
 pub use directory::{
@@ -68,6 +68,9 @@ struct FilesInner {
     /// Whether inputs on newly created files should be frozen.
     frozen: AtomicBool,
 
+    /// Number of system modules parsed during a one-shot check.
+    parsed_system_modules: AtomicUsize,
+
     /// Lookup table that maps [`SystemPathBuf`]s to salsa interned [`File`] instances.
     ///
     /// The map also stores entries for files that don't exist on the file system. This is necessary
@@ -93,8 +96,26 @@ impl Files {
         self.inner.frozen.store(true, Ordering::Relaxed);
     }
 
+    /// Retain early syntax trees for reuse by later files during a one-shot check.
+    /// Vendored files are never checked roots, so their trees are already kept.
+    pub(crate) fn retain_parse(&self, db: &dyn Db, file: File) -> bool {
+        // Bound additional retention by the same module count as the parser cache.
+        const RETAINED_MODULES: usize = 200;
+        self.is_frozen()
+            && (matches!(file.path(db), FilePath::Vendored(_))
+                || self
+                    .inner
+                    .parsed_system_modules
+                    .fetch_add(1, Ordering::Relaxed)
+                    < RETAINED_MODULES)
+    }
+
+    fn is_frozen(&self) -> bool {
+        self.inner.frozen.load(Ordering::Relaxed)
+    }
+
     fn input_durability(&self, default: Durability) -> Durability {
-        if self.inner.frozen.load(Ordering::Relaxed) {
+        if self.is_frozen() {
             Durability::NEVER_CHANGE
         } else {
             default
