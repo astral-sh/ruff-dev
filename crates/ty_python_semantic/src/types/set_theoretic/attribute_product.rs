@@ -198,13 +198,17 @@ impl<'db> AttributeProduct<'db> {
         if object.is_final(db) {
             return false;
         }
-        // A conditional declaration can look absent while its type is being inferred.
-        // A declaration of `__getattr__` can affect every tested name.
+        // A conditional declaration or an assignment in a conditional method
+        // can look absent during inference. `__getattr__` affects every name.
         let declarations = place_table(db, object.body_scope(db));
+        let implicit_names = object.implicit_attribute_definition_names(db);
         let declares = |name: &str| {
             declarations
                 .symbol_by_name(name)
                 .is_some_and(Symbol::is_local)
+                || implicit_names
+                    .binary_search_by(|candidate| candidate.as_str().cmp(name))
+                    .is_ok()
         };
         if declares("__getattr__") {
             return false;

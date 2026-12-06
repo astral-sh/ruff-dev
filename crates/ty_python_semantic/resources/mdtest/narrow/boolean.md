@@ -189,3 +189,39 @@ from builtins import result
 
 result.marker  # error: [missing-union-attribute]
 ```
+
+## Implicit `object.__getattr__` in a custom typeshed
+
+The initializer assigns `__getattr__` through `self`. Whether the initializer is reachable depends
+on `result`, whose attribute checks consult the getter. Inferring the imported value should reach a
+fixed point.
+
+```toml
+[environment]
+typeshed = "/typeshed"
+```
+
+`/typeshed/stdlib/builtins.pyi`:
+
+```pyi
+class object:
+    if result is False:
+        def __init__(self) -> None:
+            self.__getattr__ = lambda name: None
+
+class type: ...
+class str: ...
+class bool: ...
+
+def hasattr(obj: object, name: str, /) -> bool: ...
+
+subject: object
+if (hasattr(subject, "a") and hasattr(subject, "b")) or hasattr(subject, "c"):
+    result = str()
+else:
+    result = subject
+```
+
+```py
+from builtins import result
+```
