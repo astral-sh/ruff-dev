@@ -115,6 +115,25 @@ def check(x: str | None):
         reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
 ```
 
+## Checking for None alongside an aliased predicate
+
+`allowed` includes `None` in either ordering. After `present` excludes it, the separate `missing`
+check adds it back.
+
+```py
+def check(x: str | None):
+    missing = x is None
+    allowed = (x is None or x != "a") and (x is None or x != "b")
+    if missing or allowed:
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"])
+    if allowed or missing:
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"])
+
+    present = allowed and x is not None
+    if present or missing:
+        x.upper()  # error: [missing-union-attribute]
+```
+
 ## Repeated guards on an unannotated parameter
 
 When both clauses fail, we can exclude the tested literals from `Unknown`.

@@ -1605,8 +1605,25 @@ impl<'db> NarrowingConstraint<'db> {
         Self::from_disjuncts(new_intersection_disjuncts, new_replacement_disjuncts)
     }
 
+    /// A group without a trailing check already has the guard as its first row.
+    fn is_guard_disjunct_of(&self, other: &Self) -> bool {
+        let NarrowingConstraintKind::SharedGuard(shared) = &other.0 else {
+            return false;
+        };
+        shared.trailing.is_none() && *self == Self::intersection(shared.guard)
+    }
+
     /// Merge two constraints with OR semantics (union/disjunction).
     fn merge_constraint_or(&mut self, other: Self) {
+        // The ordinary subject merge drops a repeated row in either ordering.
+        if self.is_guard_disjunct_of(&other) {
+            *self = other;
+            return;
+        }
+        if other.is_guard_disjunct_of(self) {
+            return;
+        }
+
         if let NarrowingConstraintKind::Combined(combined) = &mut self.0 {
             let (intersection_disjuncts, replacement_disjuncts) = other.into_disjuncts();
             combined
