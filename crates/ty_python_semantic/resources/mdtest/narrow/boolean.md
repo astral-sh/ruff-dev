@@ -143,6 +143,29 @@ def check(x: str | None):
         x.upper()  # error: [missing-union-attribute]
 ```
 
+## Combining repeated checks with a type guard
+
+A successful `is_text` call replaces the type of `x` with `str`. Checking `allowed` afterwards
+excludes both literals from that branch. The order of the checks also determines which of `int` and
+`None` appears first in the union.
+
+```py
+from typing import TypeGuard
+
+def is_text(x: object) -> TypeGuard[str]:
+    return isinstance(x, str)
+
+def check(x: object):
+    allowed = (x is None or x != "a") and (x is None or x != "b")
+    supported = is_text(x) or isinstance(x, int) or x is None
+    if allowed and supported:
+        reveal_type(x)  # revealed: str | None | int
+    if supported and allowed:
+        reveal_type(x)  # revealed: (str & ~Literal["a"] & ~Literal["b"]) | int | None
+    if supported and (allowed or is_text(x)):
+        reveal_type(x)  # revealed: str | int | None
+```
+
 ## Repeated guards on an unannotated parameter
 
 When both clauses fail, we can exclude the tested literals from `Unknown`.

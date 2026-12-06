@@ -63,7 +63,7 @@ use ruff_python_ast as ast;
 use ruff_python_ast::{BoolOp, ExprBoolOp};
 use ruff_text_size::Ranged;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::{SmallVec, smallvec, smallvec_inline};
+use smallvec::{SmallVec, smallvec};
 
 mod containment;
 
@@ -778,7 +778,7 @@ impl<'db> Conjunctions<'db> {
         }
     }
 
-    fn and_with(mut self, other: Self) -> Self {
+    fn and_with(mut self, other: &Self) -> Self {
         if self
             .conjuncts
             .iter()
@@ -791,7 +791,7 @@ impl<'db> Conjunctions<'db> {
             return Self::singleton(Type::Never);
         }
 
-        for conjunct in other.conjuncts {
+        for &conjunct in &other.conjuncts {
             if !self.conjuncts.contains(&conjunct) {
                 self.conjuncts.push(conjunct);
             }
@@ -1126,6 +1126,8 @@ enum NarrowingConstraintKind<'db> {
     Replacement(NarrowingOperation<'db>),
     Combined(Box<CombinedNarrowingConstraint<'db>>),
     SharedGuard(Arc<SharedGuard<'db>>),
+    /// Ordered OR operands, flattened on insertion. At least one is a shared guard.
+    GuardedDisjunction(Arc<SmallVec<[NarrowingConstraint<'db>; 2]>>),
 }
 
 /// A flat conjunction of clauses that permit `None` or exclude literal values.
@@ -1204,44 +1206,37 @@ impl<'db> SharedGuard<'db> {
                 if exclusion.positive(db).is_empty() && exclusion.iter_negative(db).eq([guard]))
     }
 
-    fn expand(&self) -> NarrowingConstraint<'db> {
-        NarrowingConstraint(NarrowingConstraintKind::Combined(Box::new(
-            self.expand_rows(Conjunctions::default()),
-        )))
-    }
-
-    /// Enumerate conjunctions in the same order as the ordinary Boolean merge.
-    /// The prefix is empty or a subject distinct from each exclusion and the trailing operation.
-    fn expand_rows(&self, prefix: Conjunctions<'db>) -> CombinedNarrowingConstraint<'db> {
-        let guard = Conjunctions::singleton(self.guard);
-        let mut rows = vec![prefix];
-        // Each subset of the distinct exclusions identifies one row. Within a row,
-        // `and_with` keeps the first occurrence of the guard.
-        for &exclusion in &self.exclusions {
-            // Check before allocating the next doubled buffer as well as while filling it.
-            check_narrowing_cancellation(rows.len());
-            rows = rows
-                .into_iter()
-                .enumerate()
-                .flat_map(|(index, row)| {
-                    check_narrowing_cancellation(index + 1);
-                    [
-                        row.clone().and_with(guard.clone()),
-                        row.and_with(Conjunctions::singleton(exclusion)),
-                    ]
-                })
-                .collect();
-        }
-        if let Some(trailing) = self.trailing {
-            for (index, row) in rows.iter_mut().enumerate() {
-                check_narrowing_cancellation(index + 1);
+    /// Visit each row in the order of the ordinary Boolean merge. The prefix is
+    /// empty or a subject distinct from each exclusion and the trailing operation.
+    fn for_each_row(&self, mut row: Conjunctions<'db>, mut visit: impl FnMut(&Conjunctions<'db>)) {
+        let guard = NarrowingOperation::Intersection(self.guard);
+        let mut pending = SmallVec::<[_; 2]>::with_capacity(self.exclusions.len());
+        let mut start = 0;
+        let mut steps = 0;
+        loop {
+            // Take the guard first at each remaining clause. Save the length of
+            // the prefix to restore when we try that clause's exclusion instead.
+            for index in start..self.exclusions.len() {
+                steps += 1;
+                check_narrowing_cancellation(steps);
+                pending.push((index, row.conjuncts.len()));
+                if !row.conjuncts.contains(&guard) {
+                    row.conjuncts.push(guard);
+                }
+            }
+            if let Some(trailing) = self.trailing {
                 row.conjuncts
                     .push(NarrowingOperation::Intersection(trailing));
             }
-        }
-        CombinedNarrowingConstraint {
-            intersection_disjuncts: rows.into(),
-            replacement_disjuncts: smallvec![],
+            visit(&row);
+
+            let Some((index, len)) = pending.pop() else {
+                break;
+            };
+            row.conjuncts.truncate(len);
+            row.conjuncts
+                .push(NarrowingOperation::Intersection(self.exclusions[index]));
+            start = index + 1;
         }
     }
 
@@ -1376,7 +1371,11 @@ impl<'db> NarrowingEvaluation<'db> {
             Self::Guarded(input) => {
                 let env = ProgramEnvironment::from_program(input.program(db));
                 let subject = Conjunctions::singleton(input.subject(db));
-                input.shared(db).expand_rows(subject).evaluate(db, &env)
+                let mut types = Vec::new();
+                input.shared(db).for_each_row(subject, |row| {
+                    types.push(row.evaluate_constraint_type(db, &env));
+                });
+                UnionType::normalize_place_types(db, &env, &types)
             }
         }
     }
@@ -1437,29 +1436,31 @@ impl<'db> NarrowingConstraint<'db> {
         SmallVec<[Conjunctions<'db>; 1]>,
         SmallVec<[Conjunctions<'db>; 1]>,
     ) {
-        match self.0 {
-            NarrowingConstraintKind::SharedGuard(shared) => shared.expand().into_disjuncts(),
-            NarrowingConstraintKind::Empty => (smallvec![], smallvec![]),
-            NarrowingConstraintKind::Intersection(operation) => (
-                smallvec_inline![Conjunctions::from_operation(operation)],
-                smallvec![],
-            ),
-            NarrowingConstraintKind::Replacement(operation) => (
-                smallvec![],
-                smallvec_inline![Conjunctions::from_operation(operation)],
-            ),
-            NarrowingConstraintKind::Combined(combined) => (
+        if let NarrowingConstraintKind::Combined(combined) = self.0 {
+            return (
                 combined.intersection_disjuncts,
                 combined.replacement_disjuncts,
-            ),
+            );
         }
+        let mut intersection_disjuncts = smallvec![];
+        self.for_each_disjunct(true, |row| intersection_disjuncts.push(row.clone()));
+        (intersection_disjuncts, self.into_replacements())
+    }
+
+    fn into_replacements(self) -> SmallVec<[Conjunctions<'db>; 1]> {
+        if let NarrowingConstraintKind::Combined(combined) = self.0 {
+            return combined.replacement_disjuncts;
+        }
+        let mut rows = smallvec![];
+        self.for_each_disjunct(false, |row| rows.push(row.clone()));
+        rows
     }
 
     fn has_intersection_disjuncts(&self) -> bool {
         match &self.0 {
-            NarrowingConstraintKind::Intersection(_) | NarrowingConstraintKind::SharedGuard(_) => {
-                true
-            }
+            NarrowingConstraintKind::Intersection(_)
+            | NarrowingConstraintKind::SharedGuard(_)
+            | NarrowingConstraintKind::GuardedDisjunction(_) => true,
             NarrowingConstraintKind::Combined(combined) => {
                 !combined.intersection_disjuncts.is_empty()
             }
@@ -1467,28 +1468,33 @@ impl<'db> NarrowingConstraint<'db> {
         }
     }
 
-    fn disjuncts(&self, intersection: bool) -> impl Iterator<Item = Cow<'_, Conjunctions<'db>>> {
-        let single = match (intersection, &self.0) {
-            (true, NarrowingConstraintKind::Intersection(operation))
-            | (false, NarrowingConstraintKind::Replacement(operation)) => {
-                Some(Conjunctions::from_operation(*operation))
-            }
-            _ => None,
+    fn for_each_disjunct(&self, intersection: bool, mut visit: impl FnMut(&Conjunctions<'db>)) {
+        let operands = match &self.0 {
+            NarrowingConstraintKind::GuardedDisjunction(operands) => operands.as_slice(),
+            _ => std::slice::from_ref(self),
         };
-        let combined = match (intersection, &self.0) {
-            (true, NarrowingConstraintKind::Combined(combined)) => {
-                combined.intersection_disjuncts.as_slice()
+        for operand in operands {
+            match (&operand.0, intersection) {
+                (NarrowingConstraintKind::Intersection(operation), true)
+                | (NarrowingConstraintKind::Replacement(operation), false) => {
+                    visit(&Conjunctions::from_operation(*operation));
+                }
+                (NarrowingConstraintKind::SharedGuard(shared), true) => {
+                    shared.for_each_row(Conjunctions::default(), &mut visit);
+                }
+                (NarrowingConstraintKind::Combined(combined), _) => {
+                    let rows = if intersection {
+                        &combined.intersection_disjuncts
+                    } else {
+                        &combined.replacement_disjuncts
+                    };
+                    for row in rows {
+                        visit(row);
+                    }
+                }
+                _ => {}
             }
-            (false, NarrowingConstraintKind::Combined(combined)) => {
-                combined.replacement_disjuncts.as_slice()
-            }
-            _ => &[],
-        };
-
-        single
-            .into_iter()
-            .map(Cow::Owned)
-            .chain(combined.iter().map(Cow::Borrowed))
+        }
     }
 
     /// Combine compatible clauses for this place before distributing AND over OR.
@@ -1579,45 +1585,26 @@ impl<'db> NarrowingConstraint<'db> {
         if !other.has_intersection_disjuncts() {
             return other;
         }
-        if let NarrowingConstraintKind::SharedGuard(shared) = &self.0 {
-            return shared.expand().merge_constraint_and(other);
-        }
-
-        let (other_intersection_disjuncts, mut new_replacement_disjuncts) = other.into_disjuncts();
-        let mut pairs = 0;
-        let mut new_intersection_disjuncts = smallvec![];
-        for intersection_disjunct in self.disjuncts(true) {
-            for other_intersection_disjunct in &other_intersection_disjuncts {
-                pairs += 1;
-                check_narrowing_cancellation(pairs);
-                let merged = intersection_disjunct
-                    .as_ref()
-                    .clone()
-                    .and_with(other_intersection_disjunct.clone());
-                if !new_intersection_disjuncts.contains(&merged) {
-                    new_intersection_disjuncts.push(merged);
-                }
-            }
-        }
-
-        let mut additional_replacement_disjuncts: SmallVec<[Conjunctions<'db>; 1]> = smallvec![];
-        for replacement_disjunct in self.disjuncts(false) {
-            for other_intersection_disjunct in &other_intersection_disjuncts {
-                pairs += 1;
-                check_narrowing_cancellation(pairs);
-                let merged = replacement_disjunct
-                    .as_ref()
-                    .clone()
-                    .and_with(other_intersection_disjunct.clone());
-                if !additional_replacement_disjuncts.contains(&merged) {
-                    additional_replacement_disjuncts.push(merged);
-                }
-            }
-        }
-
-        new_replacement_disjuncts.extend(additional_replacement_disjuncts);
-
-        Self::from_disjuncts(new_intersection_disjuncts, new_replacement_disjuncts)
+        let product = |intersection| {
+            let mut pairs = 0;
+            let mut rows: SmallVec<[_; 1]> = smallvec![];
+            self.for_each_disjunct(intersection, |left| {
+                other.for_each_disjunct(true, |right| {
+                    pairs += 1;
+                    check_narrowing_cancellation(pairs);
+                    let merged = left.clone().and_with(right);
+                    if !rows.contains(&merged) {
+                        rows.push(merged);
+                    }
+                });
+            });
+            rows
+        };
+        let intersections = product(true);
+        let additional_replacements = product(false);
+        let mut replacements = other.into_replacements();
+        replacements.extend(additional_replacements);
+        Self::from_disjuncts(intersections, replacements)
     }
 
     /// A group without a trailing check already has the guard as its first row.
@@ -1639,6 +1626,49 @@ impl<'db> NarrowingConstraint<'db> {
             return;
         }
 
+        // OR concatenates rows. Keep the operands flat and defer enumerating
+        // their rows until a later intersection (possibly with the subject).
+        let guarded = |constraint: &Self| {
+            matches!(
+                constraint.0,
+                NarrowingConstraintKind::SharedGuard(_)
+                    | NarrowingConstraintKind::GuardedDisjunction(_)
+            )
+        };
+        if guarded(self) || guarded(&other) {
+            let mut operands = match std::mem::take(self).0 {
+                NarrowingConstraintKind::GuardedDisjunction(operands) => operands,
+                kind => Arc::new(smallvec![Self(kind)]),
+            };
+            // Keep adjacent ordinary arms in one set of rows, including when
+            // the next operand comes from a parenthesized disjunction.
+            let parts = Arc::make_mut(&mut operands);
+            let mut append = |next: Self| {
+                if let Some(last) = parts.last_mut()
+                    && !guarded(last)
+                    && !guarded(&next)
+                {
+                    last.merge_ordinary_or(next);
+                } else {
+                    parts.push(next);
+                }
+            };
+            match other.0 {
+                NarrowingConstraintKind::GuardedDisjunction(more) => {
+                    for part in Arc::unwrap_or_clone(more) {
+                        append(part);
+                    }
+                }
+                _ => append(other),
+            }
+            self.0 = NarrowingConstraintKind::GuardedDisjunction(operands);
+            return;
+        }
+
+        self.merge_ordinary_or(other);
+    }
+
+    fn merge_ordinary_or(&mut self, other: Self) {
         if let NarrowingConstraintKind::Combined(combined) = &mut self.0 {
             let (intersection_disjuncts, replacement_disjuncts) = other.into_disjuncts();
             combined
@@ -1676,7 +1706,7 @@ impl<'db> NarrowingConstraint<'db> {
                     let input = SharedGuardInput::new(db, env.program(db), subject, shared);
                     return NarrowingEvaluation::Guarded(input).evaluate(db);
                 }
-                shared.expand()
+                Self(NarrowingConstraintKind::SharedGuard(shared))
             }
             _ => self,
         };
@@ -1689,7 +1719,8 @@ impl<'db> NarrowingConstraint<'db> {
                 union.build()
             }
             NarrowingConstraintKind::Empty => Type::Never,
-            NarrowingConstraintKind::SharedGuard(_) => {
+            NarrowingConstraintKind::SharedGuard(_)
+            | NarrowingConstraintKind::GuardedDisjunction(_) => {
                 unreachable!("expanded when merged with the subject")
             }
             NarrowingConstraintKind::Combined(combined) => {
