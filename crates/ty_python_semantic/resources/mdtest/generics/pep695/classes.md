@@ -2829,6 +2829,18 @@ class Base[T]: ...
 class Sub(Base[Sub]): ...
 ```
 
+### Class objects in a recursive list base
+
+Indexing a `Node[str]` gives us a class object whose instances are either `Node[list[str]]` or
+`int`.
+
+```py
+class Node[T](list["type[Node[list[T]]] | type[int]"]): ...
+
+def check(node: Node[str]):
+    reveal_type(node[0])  # revealed: type[Node[list[str]] | int]
+```
+
 ### Cyclic inheritance as a generic parameter
 
 ```pyi
