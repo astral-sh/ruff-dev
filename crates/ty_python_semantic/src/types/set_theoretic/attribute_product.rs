@@ -35,6 +35,17 @@ impl<'db> AttributeProduct<'db> {
         base: Option<Self>,
         groups: impl Iterator<Item = Option<Box<[Type<'db>]>>>,
     ) -> Option<Self> {
+        if let Some(base) = base {
+            return base.extend(db, groups.collect::<Option<Box<[_]>>>()?);
+        }
+        Self::build(db, None, groups)
+    }
+
+    fn build(
+        db: &'db dyn Db,
+        base: Option<Self>,
+        groups: impl Iterator<Item = Option<Box<[Type<'db>]>>>,
+    ) -> Option<Self> {
         let mut positive = FxOrderSet::default();
         let mut negative = NegativeIntersectionElements::default();
         let mut names = FxHashSet::default();
@@ -169,6 +180,13 @@ impl<'db> AttributeProduct<'db> {
 
 #[salsa::tracked]
 impl<'db> AttributeProduct<'db> {
+    /// Reads under the same guard share the base and incoming groups. Check
+    /// for overlapping names and copy the base's columns only on a cache miss.
+    #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
+    fn extend(self, db: &'db dyn Db, groups: Box<[Box<[Type<'db>]>]>) -> Option<Self> {
+        Self::build(db, Some(self), groups.into_iter().map(Some))
+    }
+
     /// The representation depends only on the terms. Skipping normalization additionally
     /// requires that subclasses of `object` can independently supply or omit each attribute.
     #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]

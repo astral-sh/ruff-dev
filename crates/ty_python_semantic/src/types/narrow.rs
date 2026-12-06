@@ -1253,7 +1253,7 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
             .0
             .iter()
             .rev()
-            .map(|constraint| constraint.intersection_alternatives());
+            .map(|constraint| constraint.attribute_alternatives());
         let product = AttributeProduct::from_groups(db, base, groups)?;
         product
             .is_independent(db, env.program(db))
@@ -1262,13 +1262,17 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
 }
 
 impl<'db> NarrowingConstraint<'db> {
-    fn intersection_alternatives(&self) -> Option<Box<[Type<'db>]>> {
+    fn attribute_alternatives(&self) -> Option<Box<[Type<'db>]>> {
         if self.disjuncts(false).next().is_some() {
             return None;
         }
         self.disjuncts(true)
             .map(|disjunct| match disjunct.conjuncts.as_slice() {
-                [NarrowingOperation::Intersection(ty)] => Some(*ty),
+                [
+                    NarrowingOperation::Intersection(
+                        ty @ (Type::Intersection(_) | Type::ProtocolInstance(_)),
+                    ),
+                ] => Some(*ty),
                 _ => None,
             })
             .collect()
