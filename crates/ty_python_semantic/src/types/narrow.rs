@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry as BTreeEntry, hash_map::Entry};
+use std::sync::Arc;
 
 use crate::place::loop_header_reachability;
 use crate::reachability::{
@@ -1124,7 +1125,7 @@ enum NarrowingConstraintKind<'db> {
     Intersection(NarrowingOperation<'db>),
     Replacement(NarrowingOperation<'db>),
     Combined(Box<CombinedNarrowingConstraint<'db>>),
-    SharedGuard(Box<SharedGuard<'db>>),
+    SharedGuard(Arc<SharedGuard<'db>>),
 }
 
 /// A flat conjunction of clauses that permit `None` or exclude literal values.
@@ -1134,9 +1135,8 @@ enum NarrowingConstraintKind<'db> {
 struct SharedGuard<'db> {
     guard: Type<'db>,
     exclusions: FxOrderSet<Type<'db>>,
-    // While checking the literal comparison in the next operand, we also know
-    // that its guard succeeded.
-    non_none: Option<Type<'db>>,
+    // A final unguarded check excludes None or one more literal from every row.
+    trailing: Option<Type<'db>>,
 }
 
 /// Row expansion and duplicate checks can run for a long time between Salsa queries.
@@ -1201,23 +1201,30 @@ impl<'db> SharedGuard<'db> {
     /// Append a clause or nested group. Distinct exclusions preserve the order of the
     /// distributed rows when we flatten parenthesized groups.
     fn append(&mut self, db: &'db dyn Db, next: &NarrowingConstraint<'db>) -> bool {
-        if self.non_none.is_some() {
+        if self.trailing.is_some() {
             return false;
         }
         match &next.0 {
             NarrowingConstraintKind::SharedGuard(group)
-                if group.guard == self.guard && self.exclusions.is_disjoint(&group.exclusions) =>
+                if group.guard == self.guard
+                    && self.exclusions.is_disjoint(&group.exclusions)
+                    && group
+                        .trailing
+                        .is_none_or(|ty| !self.exclusions.contains(&ty)) =>
             {
                 self.exclusions.extend(group.exclusions.iter().copied());
-                self.non_none = group.non_none;
+                self.trailing = group.trailing;
                 true
             }
             NarrowingConstraintKind::Intersection(NarrowingOperation::Intersection(
                 Type::Intersection(ty),
             )) if ty.positive(db).is_empty()
-                && ty.iter_negative(db).exactly_one().ok() == Some(self.guard) =>
+                && ty.iter_negative(db).exactly_one().is_ok_and(|negative| {
+                    negative == self.guard || matches!(negative, Type::LiteralValue(_))
+                })
+                && !self.exclusions.contains(&Type::Intersection(*ty)) =>
             {
-                self.non_none = Some(Type::Intersection(*ty));
+                self.trailing = Some(Type::Intersection(*ty));
                 true
             }
             _ => Self::clause(db, next).is_some_and(|(guard, exclusion)| {
@@ -1254,11 +1261,11 @@ impl<'db> SharedGuard<'db> {
                 })
                 .collect();
         }
-        if let Some(non_none) = self.non_none {
+        if let Some(trailing) = self.trailing {
             for (index, row) in rows.iter_mut().enumerate() {
                 check_narrowing_cancellation(index + 1);
                 row.conjuncts
-                    .push(NarrowingOperation::Intersection(non_none));
+                    .push(NarrowingOperation::Intersection(trailing));
             }
         }
         CombinedNarrowingConstraint {
@@ -1302,12 +1309,13 @@ impl<'db> SharedGuard<'db> {
             }
             prefix = intersect(prefix, exclusion);
         }
-        if let Some(non_none) = self.non_none {
-            common = intersect(common, non_none);
-            if common != Type::Never {
+        if let Some(trailing) = self.trailing {
+            let narrowed = intersect(common, trailing);
+            if narrowed != common && narrowed != Type::Never {
                 return None;
             }
-            prefix = intersect(prefix, non_none);
+            common = narrowed;
+            prefix = intersect(prefix, trailing);
         }
         // All the leading contributions are identical. The union builder drops
         // Never and skips exact repetitions of a leading None or intersection.
@@ -1347,7 +1355,7 @@ struct SharedGuardInput<'db> {
     #[returns(copy)]
     subject: Type<'db>,
     #[returns(deref)]
-    shared: Box<SharedGuard<'db>>,
+    shared: Arc<SharedGuard<'db>>,
 }
 
 /// Successive reads under the same guard often evaluate the same conjunctions,
@@ -1515,7 +1523,7 @@ impl<'db> NarrowingConstraint<'db> {
     /// Combine compatible clauses for this place before distributing AND over OR.
     fn append_guarded(&mut self, db: &'db dyn Db, other: &Self) -> bool {
         if let NarrowingConstraintKind::SharedGuard(shared) = &mut self.0 {
-            return shared.append(db, other);
+            return Arc::make_mut(shared).append(db, other);
         }
         let Some((guard, first)) = SharedGuard::clause(db, self) else {
             return false;
@@ -1523,12 +1531,12 @@ impl<'db> NarrowingConstraint<'db> {
         let mut shared = SharedGuard {
             guard,
             exclusions: FxOrderSet::from_iter([first]),
-            non_none: None,
+            trailing: None,
         };
         if !shared.append(db, other) {
             return false;
         }
-        self.0 = NarrowingConstraintKind::SharedGuard(Box::new(shared));
+        self.0 = NarrowingConstraintKind::SharedGuard(Arc::new(shared));
         true
     }
 
@@ -1627,8 +1635,8 @@ impl<'db> NarrowingConstraint<'db> {
             NarrowingConstraintKind::SharedGuard(_) if subject.is_never() => return Type::Never,
             NarrowingConstraintKind::SharedGuard(mut shared) => {
                 // The subject already supplies this operation in every conjunction.
-                if shared.non_none == Some(subject) {
-                    shared.non_none = None;
+                if shared.trailing == Some(subject) {
+                    Arc::make_mut(&mut shared).trailing = None;
                 }
                 // A single clause has just two rows. Repeating the subject as
                 // an exclusion can collapse rows during the ordinary merge.

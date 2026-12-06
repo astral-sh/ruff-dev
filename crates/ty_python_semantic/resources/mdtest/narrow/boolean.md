@@ -110,6 +110,9 @@ def check(x: str | None):
         reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
         if x is not None:
             reveal_type(x)  # revealed: str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"]
+
+    if not (first_pair or x == "c"):
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
 ```
 
 ## Repeated guards on an unannotated parameter
