@@ -1253,7 +1253,7 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
             .0
             .iter()
             .rev()
-            .map(|constraint| constraint.attribute_alternatives());
+            .map(|constraint| constraint.attribute_alternatives(base.is_some()));
         let product = AttributeProduct::from_groups(db, base, groups)?;
         product
             .is_independent(db, env.program(db))
@@ -1262,13 +1262,13 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
 }
 
 impl<'db> NarrowingConstraint<'db> {
-    fn attribute_alternatives(&self) -> Option<Box<[Type<'db>]>> {
+    fn attribute_alternatives(&self, extending: bool) -> Option<Box<[Type<'db>]>> {
         if self.disjuncts(false).next().is_some() {
             return None;
         }
         // Aliased conditions can repeat the same alternative exponentially often.
         // Reject the group before each distinct extension interns its own copy.
-        let combined = matches!(self.0, NarrowingConstraintKind::Combined(_));
+        let check_duplicates = extending && matches!(self.0, NarrowingConstraintKind::Combined(_));
         let mut seen = FxHashSet::default();
         self.disjuncts(true)
             .map(|disjunct| match disjunct.conjuncts.as_slice() {
@@ -1276,7 +1276,7 @@ impl<'db> NarrowingConstraint<'db> {
                     NarrowingOperation::Intersection(
                         ty @ (Type::Intersection(_) | Type::ProtocolInstance(_)),
                     ),
-                ] if !combined || seen.insert(*ty) => Some(*ty),
+                ] if !check_duplicates || seen.insert(*ty) => Some(*ty),
                 _ => None,
             })
             .collect()
