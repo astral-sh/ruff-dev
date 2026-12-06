@@ -115,6 +115,15 @@ def check(x: str | None):
         reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
 ```
 
+Since `False == 0`, failing the final comparison rules out both literals.
+
+```py
+def check_numbers(x: int | None):
+    first_pair = (x is not None and x == 2) or (x is not None and x == 3)
+    if not (first_pair or x == 0):
+        reveal_type(x)  # revealed: None | (int & ~Literal[2] & ~Literal[3] & ~Literal[0] & ~Literal[False])
+```
+
 ## Checking for None alongside an aliased predicate
 
 `allowed` includes `None` in either ordering. After `present` excludes it, the separate `missing`

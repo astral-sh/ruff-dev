@@ -1135,7 +1135,7 @@ enum NarrowingConstraintKind<'db> {
 struct SharedGuard<'db> {
     guard: Type<'db>,
     exclusions: FxOrderSet<Type<'db>>,
-    // A final unguarded check excludes None or one more literal from every row.
+    // A final unguarded check can exclude None or a set of literals from every row.
     trailing: Option<Type<'db>>,
 }
 
@@ -1177,9 +1177,9 @@ impl<'db> SharedGuard<'db> {
 
     fn clause(
         db: &'db dyn Db,
-        constraint: &NarrowingConstraint<'db>,
+        constraint: &NarrowingConstraintKind<'db>,
     ) -> Option<(Type<'db>, Type<'db>)> {
-        let NarrowingConstraintKind::Combined(combined) = &constraint.0 else {
+        let NarrowingConstraintKind::Combined(combined) = constraint else {
             return None;
         };
         if !combined.replacement_disjuncts.is_empty() {
@@ -1198,39 +1198,10 @@ impl<'db> SharedGuard<'db> {
             .then_some((*guard, *exclusion))
     }
 
-    /// Append a clause or nested group. Distinct exclusions preserve the order of the
-    /// distributed rows when we flatten parenthesized groups.
-    fn append(&mut self, db: &'db dyn Db, next: &NarrowingConstraint<'db>) -> bool {
-        if self.trailing.is_some() {
-            return false;
-        }
-        match &next.0 {
-            NarrowingConstraintKind::SharedGuard(group)
-                if group.guard == self.guard
-                    && self.exclusions.is_disjoint(&group.exclusions)
-                    && group
-                        .trailing
-                        .is_none_or(|ty| !self.exclusions.contains(&ty)) =>
-            {
-                self.exclusions.extend(group.exclusions.iter().copied());
-                self.trailing = group.trailing;
-                true
-            }
-            NarrowingConstraintKind::Intersection(NarrowingOperation::Intersection(
-                Type::Intersection(ty),
-            )) if ty.positive(db).is_empty()
-                && ty.iter_negative(db).exactly_one().is_ok_and(|negative| {
-                    negative == self.guard || matches!(negative, Type::LiteralValue(_))
-                })
-                && !self.exclusions.contains(&Type::Intersection(*ty)) =>
-            {
-                self.trailing = Some(Type::Intersection(*ty));
-                true
-            }
-            _ => Self::clause(db, next).is_some_and(|(guard, exclusion)| {
-                self.guard == guard && self.exclusions.insert(exclusion)
-            }),
-        }
+    fn is_trailing_exclusion(db: &'db dyn Db, ty: Type<'db>, guard: Type<'db>) -> bool {
+        Self::is_literal_exclusion(db, ty)
+            || matches!(ty, Type::Intersection(exclusion)
+                if exclusion.positive(db).is_empty() && exclusion.iter_negative(db).eq([guard]))
     }
 
     fn expand(&self) -> NarrowingConstraint<'db> {
@@ -1522,21 +1493,63 @@ impl<'db> NarrowingConstraint<'db> {
 
     /// Combine compatible clauses for this place before distributing AND over OR.
     fn append_guarded(&mut self, db: &'db dyn Db, other: &Self) -> bool {
-        if let NarrowingConstraintKind::SharedGuard(shared) = &mut self.0 {
-            return Arc::make_mut(shared).append(db, other);
+        enum Prefix<'a, 'db> {
+            Clause(Type<'db>),
+            Group(&'a mut Arc<SharedGuard<'db>>),
         }
-        let Some((guard, first)) = SharedGuard::clause(db, self) else {
-            return false;
+
+        let (guard, prefix) = match &mut self.0 {
+            NarrowingConstraintKind::SharedGuard(group) if group.trailing.is_none() => {
+                (group.guard, Prefix::Group(group))
+            }
+            kind if let Some((guard, first)) = SharedGuard::clause(db, kind) => {
+                (guard, Prefix::Clause(first))
+            }
+            _ => return false,
         };
-        let mut shared = SharedGuard {
-            guard,
-            exclusions: FxOrderSet::from_iter([first]),
-            trailing: None,
+
+        let (additional, trailing) = match &other.0 {
+            NarrowingConstraintKind::SharedGuard(next) if next.guard == guard => {
+                (Either::Left(next.exclusions.iter().copied()), next.trailing)
+            }
+            NarrowingConstraintKind::Intersection(NarrowingOperation::Intersection(ty))
+                if SharedGuard::is_trailing_exclusion(db, *ty, guard) =>
+            {
+                (Either::Right(None), Some(*ty))
+            }
+            kind if let Some((next_guard, exclusion)) = SharedGuard::clause(db, kind)
+                && next_guard == guard =>
+            {
+                (Either::Right(Some(exclusion)), None)
+            }
+            _ => return false,
         };
-        if !shared.append(db, other) {
+
+        // Distinct exclusions preserve row order when we flatten parenthesized groups.
+        // Check before allocating a set for a single clause or copying a shared group.
+        let contains = |ty| match &prefix {
+            Prefix::Clause(first) => *first == ty,
+            Prefix::Group(group) => group.exclusions.contains(&ty),
+        };
+        let additional = additional.into_iter();
+        if additional.clone().chain(trailing).any(contains) {
             return false;
         }
-        self.0 = NarrowingConstraintKind::SharedGuard(Arc::new(shared));
+
+        match prefix {
+            Prefix::Clause(first) => {
+                self.0 = NarrowingConstraintKind::SharedGuard(Arc::new(SharedGuard {
+                    guard,
+                    exclusions: std::iter::once(first).chain(additional).collect(),
+                    trailing,
+                }));
+            }
+            Prefix::Group(group) => {
+                let group = Arc::make_mut(group);
+                group.exclusions.extend(additional);
+                group.trailing = trailing;
+            }
+        }
         true
     }
 
