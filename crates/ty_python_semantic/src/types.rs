@@ -2873,6 +2873,23 @@ impl<'db> Type<'db> {
         result.widen_growing_inference(db, env, previous)
     }
 
+    fn is_builtin_scalar(self, db: &'db dyn Db) -> bool {
+        match self {
+            Type::LiteralValue(literal) => literal.kind().known_class().is_some(),
+            Type::NominalInstance(instance) => matches!(
+                instance.known_class(db),
+                Some(
+                    KnownClass::Int
+                        | KnownClass::Bool
+                        | KnownClass::Str
+                        | KnownClass::Bytes
+                        | KnownClass::NoneType
+                )
+            ),
+            _ => false,
+        }
+    }
+
     pub fn is_none(&self, db: &'db dyn Db) -> bool {
         self.is_instance_of(db, KnownClass::NoneType)
     }
