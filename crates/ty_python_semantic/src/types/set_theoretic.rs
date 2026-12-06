@@ -110,8 +110,9 @@ impl<'db> OrderedUnionInput<'db> {
         // The builder ignores `Never`, but the original length determines which
         // prefix to try. Every member of that prefix survives compaction.
         let prefix_len = Self::nominal_prefix_len(&elements, recursively_defined);
-        if elements.len() > 2 && elements[prefix_len..].contains(&Type::Never) {
-            elements.to_mut().retain(|ty| *ty != Type::Never);
+        let is_exact_never = |ty: &Type<'db>| matches!(ty, Type::Never);
+        if elements.len() > 2 && elements[prefix_len..].iter().any(is_exact_never) {
+            elements.to_mut().retain(|ty| !is_exact_never(ty));
         }
         let members = match *elements {
             [] | [Type::Never] => UnionInputMembers::Empty,
