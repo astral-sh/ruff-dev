@@ -1237,23 +1237,28 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
         env: &ProgramEnvironment<'db>,
         base: Type<'db>,
     ) -> Option<AttributeProduct<'db>> {
-        let base = if base == Type::object() {
-            if !self
-                .0
+        let has_combined_constraint = || {
+            self.0
                 .iter()
                 .any(|c| matches!(c.0, NarrowingConstraintKind::Combined(_)))
-            {
+        };
+        let base = if base == Type::object() {
+            if !has_combined_constraint() {
                 return None;
             }
             None
         } else {
             Some(base.as_union()?.attribute_product(db)?)
         };
+        // An extension interns its entire path. Reject repeated terms within
+        // an aliased condition or across successive guards before storing the key.
+        let mut seen = (base.is_some() && (self.0.len() > 1 || has_combined_constraint()))
+            .then(FxHashSet::default);
         let groups = self
             .0
             .iter()
             .rev()
-            .map(|constraint| constraint.attribute_alternatives(base.is_some()));
+            .map(|constraint| constraint.attribute_alternatives(seen.as_mut()));
         let product = AttributeProduct::from_groups(db, base, groups)?;
         product
             .is_independent(db, env.program(db))
@@ -1262,21 +1267,20 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
 }
 
 impl<'db> NarrowingConstraint<'db> {
-    fn attribute_alternatives(&self, extending: bool) -> Option<Box<[Type<'db>]>> {
+    fn attribute_alternatives(
+        &self,
+        mut seen: Option<&mut FxHashSet<Type<'db>>>,
+    ) -> Option<Box<[Type<'db>]>> {
         if self.disjuncts(false).next().is_some() {
             return None;
         }
-        // Aliased conditions can repeat the same alternative exponentially often.
-        // Reject the group before each distinct extension interns its own copy.
-        let check_duplicates = extending && matches!(self.0, NarrowingConstraintKind::Combined(_));
-        let mut seen = FxHashSet::default();
         self.disjuncts(true)
             .map(|disjunct| match disjunct.conjuncts.as_slice() {
                 [
                     NarrowingOperation::Intersection(
                         ty @ (Type::Intersection(_) | Type::ProtocolInstance(_)),
                     ),
-                ] if !check_duplicates || seen.insert(*ty) => Some(*ty),
+                ] if seen.as_mut().is_none_or(|seen| seen.insert(*ty)) => Some(*ty),
                 _ => None,
             })
             .collect()
