@@ -1706,10 +1706,7 @@ def f(a: str, /, b: str, c: int = 1, *args, d: int = 2, **kwargs):
             for statement in &function.body {
                 reference.record_range_reachability(statement.range(), guarded);
             }
-            assert_eq!(
-                index.use_def_map(&db, scope),
-                &reference.finish(&mut crate::use_def::UseDefMapInterner::default())
-            );
+            assert_eq!(index.use_def_map(&db, scope), &reference.finish());
         }
     }
 
@@ -1750,10 +1747,7 @@ def f(a: str, /, b: str, c: int = 1, *args, d: int = 2, **kwargs):
                     );
                 }
             }
-            assert_eq!(
-                use_def,
-                &reference.finish(&mut crate::use_def::UseDefMapInterner::default())
-            );
+            assert_eq!(use_def, &reference.finish());
             for parameter in &function.parameters {
                 let definition = index.expect_single_definition(&db, parameter);
                 let symbol = table.symbol_id(parameter.name()).unwrap();
