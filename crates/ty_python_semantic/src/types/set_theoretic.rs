@@ -3,7 +3,6 @@ use itertools::{Either, Itertools};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
-use std::borrow::Cow;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -62,6 +61,46 @@ enum UnionInputMembers<'db> {
 }
 
 impl<'db> UnionInputMembers<'db> {
+    fn from_vec(
+        db: &'db dyn Db,
+        mut elements: Vec<Type<'db>>,
+        recursively_defined: RecursivelyDefined,
+    ) -> Self {
+        // Choose the prefix before filtering. It contains only nominal instances,
+        // so all of its members survive.
+        let prefix_len = Self::nominal_prefix_len(&elements, recursively_defined);
+        elements.retain(|ty| !matches!(ty, Type::Never));
+
+        match *elements {
+            [] => Self::Empty,
+            [ty] => Self::Single(ty),
+            [left, right] => Self::Pair([left, right]),
+            _ => Self::Shared {
+                members: UnionElements::new(db, elements.into_boxed_slice(), recursively_defined),
+                prefix_len,
+            },
+        }
+    }
+
+    fn nominal_prefix_len(
+        elements: &[Type<'db>],
+        recursively_defined: RecursivelyDefined,
+    ) -> usize {
+        let len = elements.len();
+        if len <= WIDE_UNION || recursively_defined.is_yes() {
+            return 0;
+        }
+        // A chain of dictionary merges often adds just one new member at each step.
+        // Clear the lowest set bit to reuse a shorter input while bounding recursion
+        // on a cache miss (e.g. 39 -> 38 -> 36 -> 32).
+        let split = len & (len - 1);
+        if elements[..split].iter().all(|ty| ty.is_nominal_instance()) {
+            split
+        } else {
+            0
+        }
+    }
+
     fn pair(left: Type<'db>, right: Type<'db>) -> Self {
         match (left, right) {
             (Type::Never, Type::Never) => Self::Empty,
@@ -96,53 +135,15 @@ struct OrderedUnionInput<'db> {
 }
 
 impl<'db> OrderedUnionInput<'db> {
-    fn new<'a>(
+    fn new(
         db: &'db dyn Db,
         program: Program<'db>,
-        elements: impl Into<Cow<'a, [Type<'db>]>>,
+        elements: impl Into<Vec<Type<'db>>>,
         unpack_aliases: bool,
         recursively_defined: RecursivelyDefined,
-    ) -> Self
-    where
-        'db: 'a,
-    {
-        let mut elements = elements.into();
-        // The builder ignores `Never`, but the original length determines which
-        // prefix to try. Every member of that prefix survives compaction.
-        let prefix_len = Self::nominal_prefix_len(&elements, recursively_defined);
-        let is_exact_never = |ty: &Type<'db>| matches!(ty, Type::Never);
-        if elements.len() > 2 && elements[prefix_len..].iter().any(is_exact_never) {
-            elements.to_mut().retain(|ty| !is_exact_never(ty));
-        }
-        let members = match *elements {
-            [] | [Type::Never] => UnionInputMembers::Empty,
-            [ty] => UnionInputMembers::Single(ty),
-            [left, right] => UnionInputMembers::pair(left, right),
-            _ => UnionInputMembers::Shared {
-                members: UnionElements::new(db, elements, recursively_defined),
-                prefix_len,
-            },
-        };
+    ) -> Self {
+        let members = UnionInputMembers::from_vec(db, elements.into(), recursively_defined);
         Self::new_internal(db, program, members, unpack_aliases, recursively_defined)
-    }
-
-    fn nominal_prefix_len(
-        elements: &[Type<'db>],
-        recursively_defined: RecursivelyDefined,
-    ) -> usize {
-        let len = elements.len();
-        if len <= WIDE_UNION || recursively_defined.is_yes() {
-            return 0;
-        }
-        // A chain of dictionary merges often adds just one new member at each step.
-        // Clear the lowest set bit to reuse a shorter input while bounding recursion
-        // on a cache miss (e.g. 39 -> 38 -> 36 -> 32).
-        let split = len & (len - 1);
-        if elements[..split].iter().all(|ty| ty.is_nominal_instance()) {
-            split
-        } else {
-            0
-        }
     }
 
     fn normalize(self, db: &'db dyn Db) -> Type<'db> {
