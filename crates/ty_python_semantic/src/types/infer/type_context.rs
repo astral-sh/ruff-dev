@@ -1,23 +1,9 @@
+use std::borrow::Cow;
+
 use crate::place::TypeOrigin;
 use crate::types::generics::Specialization;
-use crate::types::{DynamicType, KnownClass, Type, UnionType};
+use crate::types::{DynamicType, KnownClass, Type};
 use crate::{Db, ProgramEnvironment};
-
-/// The alternatives of an expected union after expanding aliases.
-pub(super) enum NarrowTargets<'db> {
-    Union(UnionType<'db>),
-    /// Expanding aliases can collapse a union to one type.
-    Single(Type<'db>),
-}
-
-impl<'db> NarrowTargets<'db> {
-    pub(super) fn as_slice(&self, db: &'db dyn Db) -> &[Type<'db>] {
-        match self {
-            Self::Union(union) => union.elements(db),
-            Self::Single(ty) => std::slice::from_ref(ty),
-        }
-    }
-}
 
 /// The kind of type context constraint being provided.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
@@ -191,18 +177,18 @@ impl<'db> TypeContext<'db> {
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-    ) -> Option<NarrowTargets<'db>> {
+    ) -> Option<Cow<'db, [Type<'db>]>> {
         let union = self.expected_type?.as_union_like(db)?;
 
         let targets = if union.has_aliases(db) {
             let expanded = union.expand_aliases(db, env);
             if let Some(union) = expanded.as_union_like(db) {
-                NarrowTargets::Union(union)
+                Cow::Borrowed(union.elements(db))
             } else {
-                NarrowTargets::Single(expanded)
+                Cow::Owned(vec![expanded])
             }
         } else {
-            NarrowTargets::Union(union)
+            Cow::Borrowed(union.elements(db))
         };
 
         // TODO: We could theoretically attempt to narrow to every element of

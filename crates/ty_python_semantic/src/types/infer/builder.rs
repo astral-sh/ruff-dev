@@ -110,7 +110,6 @@ use crate::types::infer::builder::binary_expressions::{
 use crate::types::infer::builder::expression_map::ExpressionMap;
 use crate::types::infer::builder::named_tuple::NamedTupleKind;
 use crate::types::infer::builder::paramspec_validation::validate_paramspec_components;
-use crate::types::infer::type_context::NarrowTargets;
 use crate::types::infer::{
     StatementInference, StatementInferenceInner, StatementInferenceInnerExtra, TruthinessAnalyzer,
     TypeAndRange, TypeContextKind, TypeExpressionFlags, infer_statement_types,
@@ -6311,7 +6310,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // fails we simply fall back to inferring against the entire union (i.e., the rank-n
         // expansion). This can lead to less correlated results for generic calls that themselves
         // return a union.
-        let targets = call_expression_tcx
+        let mut narrow_targets = call_expression_tcx
             .narrow_targets(db, env)
             // We only need to attempt narrowing on generic calls, otherwise the type
             // context has no effect.
@@ -6323,10 +6322,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 !self
                     .dataclass_field_specifiers
                     .contains(&bindings.callable_type())
-            });
-        let mut narrow_targets = targets
-            .as_ref()
-            .map(|targets| targets.as_slice(db))
+            })
             .unwrap_or_default();
 
         // Enable the expression cache if we are going to perform multi-inference.
@@ -6341,8 +6337,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // Inferred contexts can accept a full-union result from multiple single-target attempts.
         if !call_expression_tcx.is_inferred()
-            && let Some(NarrowTargets::Union(union)) = targets
-            && bindings.specialize_matching_self_returns(db, env, union, |parameter| {
+            && bindings.specialize_matching_self_returns(db, env, &narrow_targets, |parameter| {
                 // Even with a fixed parameter context, a supplied argument can carry
                 // the method's own `Self`. Only specialize when the solver would
                 // discard every argument relation except the receiver's.
@@ -6361,7 +6356,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 true
             })
         {
-            narrow_targets = &[];
+            narrow_targets = Cow::Borrowed(&[]);
         }
 
         let is_concrete_literal = |ty: &Type<'db>| {
@@ -7977,7 +7972,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let teardown_expression_cache = self.setup_expression_cache();
         let mut narrowed = Vec::new();
         let mode = TupleInferenceMode::for_literal(tuple);
-        for &candidate in narrowed_tys.as_slice(db).iter().filter(|ty| {
+        for &candidate in narrowed_tys.iter().filter(|ty| {
             ty.known_specialization(db, env, KnownClass::Tuple)
                 .is_some()
         }) {
@@ -8521,7 +8516,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // If the type context is a union, attempt to narrow to each element.
         let mut narrowed = narrowed_tys
-            .as_slice(db)
             .iter()
             .filter(|ty| ty.class_specialization(db, env).is_some())
             .filter_map(|ty| try_narrow(*ty))
