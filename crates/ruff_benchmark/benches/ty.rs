@@ -2892,19 +2892,24 @@ fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
     );
     benchmark_micro_case(criterion, "ty_micro[repeated_boolean_guard]", &code);
 
-    // Each read at the final return combines the guarded comparisons with earlier exclusions.
+    // Each read at the final return combines both groups and the non-None check.
+    // The earlier reserved values collapse many of the resulting conjunctions.
     let code = format!(
         r#"
         def flags(x: str | None):
             reserved = x == "s0" or x == "s1" or x == "s2" or x == "s3"
-            known = {}
+            first = {}
+            second = {} or x is None
             if reserved:
                 return
-            if known:
+            if first:
+                return
+            if second:
                 return
             return x == "a", x == "b", x == "c", x == "d"
         "#,
-        condition(0..12)
+        condition(0..6),
+        condition(6..12)
     );
     benchmark_micro_case(
         criterion,

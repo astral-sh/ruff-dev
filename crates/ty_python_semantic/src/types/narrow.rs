@@ -1219,18 +1219,30 @@ impl<'db> SharedGuard<'db> {
         }
     }
 
-    /// Replay the Boolean merge when a caller needs the individual conjunctions.
+    /// Enumerate conjunctions in the same order as the ordinary Boolean merge.
     fn expand(&self) -> NarrowingConstraint<'db> {
-        self.exclusions
-            .iter()
-            .map(|&exclusion| {
-                let mut clause = NarrowingConstraint::intersection(self.guard);
-                clause.merge_constraint_or(NarrowingConstraint::intersection(exclusion));
-                clause
-            })
-            .chain(self.non_none.map(NarrowingConstraint::intersection))
-            .reduce(|left, right| left.merge_constraint_and(right))
-            .expect("a shared guard has at least two clauses")
+        let guard = Conjunctions::singleton(self.guard);
+        let mut rows = vec![guard.clone(), Conjunctions::singleton(self.exclusions[0])];
+        // Each subset of the distinct exclusions identifies one row. Within a row,
+        // `and_with` keeps the first occurrence of the guard.
+        for &exclusion in self.exclusions.iter().skip(1) {
+            rows = rows
+                .into_iter()
+                .flat_map(|row| {
+                    [
+                        row.clone().and_with(guard.clone()),
+                        row.and_with(Conjunctions::singleton(exclusion)),
+                    ]
+                })
+                .collect();
+        }
+        if let Some(non_none) = self.non_none {
+            for row in &mut rows {
+                row.conjuncts
+                    .push(NarrowingOperation::Intersection(non_none));
+            }
+        }
+        NarrowingConstraint::from_disjuncts(rows.into(), smallvec![])
     }
 
     /// Evaluate just the first and last conjunctions when every path that takes
@@ -1298,8 +1310,8 @@ struct CombinedNarrowingConstraint<'db> {
     replacement_disjuncts: SmallVec<[Conjunctions<'db>; 1]>,
 }
 
-/// Reads share the proof for a given subject. If a read needs the ordinary
-/// conjunctions, their expansion depends only on the clauses.
+/// Reads share the proof for a given subject. Expanded rows are transient
+/// because merging an earlier predicate can collapse many rows into one.
 #[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
 struct SharedGuardInput<'db> {
     #[returns(deref)]
@@ -1308,11 +1320,6 @@ struct SharedGuardInput<'db> {
 
 #[salsa::tracked]
 impl<'db> SharedGuardInput<'db> {
-    #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-    fn expand(self, db: &'db dyn Db) -> NarrowingConstraint<'db> {
-        self.shared(db).expand()
-    }
-
     // Evaluate ordinary rows in the caller if a cycle prevents proving the reduction.
     #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
     fn try_apply(
@@ -1494,27 +1501,10 @@ impl<'db> NarrowingConstraint<'db> {
         true
     }
 
-    /// Cache expansions when a read needs to combine incompatible constraints.
-    pub(crate) fn merge_accumulated(mut self, db: &'db dyn Db, other: Self) -> Self {
-        if !other.has_intersection_disjuncts() {
-            return other;
+    pub(crate) fn intersect_with(&mut self, db: &'db dyn Db, other: Self) {
+        if !self.append_guarded(db, &other) {
+            *self = self.merge_constraint_and(other);
         }
-        if self.append_guarded(db, &other) {
-            return self;
-        }
-        let left = match &self.0 {
-            NarrowingConstraintKind::SharedGuard(shared) => {
-                SharedGuardInput::new(db, shared.clone()).expand(db)
-            }
-            _ => &self,
-        };
-        let right = match other.0 {
-            NarrowingConstraintKind::SharedGuard(shared) => {
-                SharedGuardInput::new(db, shared).expand(db).clone()
-            }
-            _ => other,
-        };
-        left.merge_constraint_and(right)
     }
 
     /// Merge two constraints, taking their intersection but respecting "replacement" semantics (with
@@ -1604,7 +1594,7 @@ impl<'db> NarrowingConstraint<'db> {
                 if let Some(ty) = input.try_apply(db, env.program(db), subject) {
                     return ty;
                 }
-                input.expand(db).clone()
+                input.shared(db).expand()
             }
             _ => self,
         };
@@ -1745,10 +1735,7 @@ fn merge_constraints_and<'db>(
     for (key, from_constraint) in from {
         match into.entry(key) {
             Entry::Occupied(mut entry) => {
-                let current = entry.get_mut();
-                if !current.append_guarded(db, &from_constraint) {
-                    *current = current.merge_constraint_and(from_constraint);
-                }
+                entry.get_mut().intersect_with(db, from_constraint);
             }
             Entry::Vacant(entry) => {
                 entry.insert(from_constraint);

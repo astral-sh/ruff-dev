@@ -587,7 +587,10 @@ fn accumulate_constraint<'db>(
     new: Option<NarrowingConstraint<'db>>,
 ) -> Option<NarrowingConstraint<'db>> {
     match (accumulated, new) {
-        (Some(acc), Some(new_c)) => Some(new_c.merge_accumulated(db, acc)),
+        (Some(acc), Some(mut new_c)) => {
+            new_c.intersect_with(db, acc);
+            Some(new_c)
+        }
         (None, Some(new_c)) => Some(new_c),
         (Some(acc), None) => Some(acc),
         (None, None) => None,
