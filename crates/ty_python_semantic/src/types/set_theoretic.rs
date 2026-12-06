@@ -731,18 +731,22 @@ impl<'db> UnionType<'db> {
     fn map_changed_elements(
         self,
         db: &'db dyn Db,
-        map: impl FnMut(&Type<'db>) -> Type<'db>,
+        mut map: impl FnMut(&Type<'db>) -> Type<'db>,
     ) -> Option<(usize, impl Iterator<Item = Type<'db>>)> {
         let elements = self.elements(db);
-        let mut mapped = elements.iter().map(map);
-        let (i, changed) = mapped
-            .by_ref()
-            .enumerate()
-            .find(|(i, ty)| *ty != elements[*i])?;
-        Some((
-            i,
-            elements[..i].iter().copied().chain([changed]).chain(mapped),
-        ))
+        // Calling `map` directly keeps the stack shallow when it recurses into nested unions.
+        for (i, element) in elements.iter().enumerate() {
+            let changed = map(element);
+            if changed != *element {
+                let mapped = elements[..i]
+                    .iter()
+                    .copied()
+                    .chain([changed])
+                    .chain(elements[i + 1..].iter().map(map));
+                return Some((i, mapped));
+            }
+        }
+        None
     }
 
     /// A fallible version of [`UnionType::map`].
