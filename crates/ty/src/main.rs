@@ -15,8 +15,66 @@ use ty::{ExitStatus, run};
         target_arch = "riscv64"
     )
 ))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+mod allocator {
+    use std::alloc::{GlobalAlloc, Layout};
+
+    use tikv_jemallocator::Jemalloc;
+
+    #[global_allocator]
+    static GLOBAL: Allocator = Allocator;
+
+    struct Allocator;
+
+    // SAFETY: All blocks are allocated and freed by Jemalloc using their original layouts.
+    #[expect(unsafe_code)]
+    unsafe impl GlobalAlloc for Allocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: The caller supplies a valid allocation layout.
+            unsafe { Jemalloc.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: The caller supplies a valid allocation layout.
+            unsafe { Jemalloc.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: ptr is a live Jemalloc allocation with this layout.
+            unsafe { Jemalloc.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // Small buffers that change size class must move. Allocating a replacement
+            // through the thread cache avoids looking up arena metadata for the old
+            // block. Limit the copy to small buffers, since nearby sizes can share a
+            // class and larger allocations may grow or shrink in place.
+            const MAX_COPY_SIZE: usize = 2048;
+            let copy_len = layout.size().min(new_size);
+            if copy_len > MAX_COPY_SIZE {
+                // SAFETY: The caller supplies a valid Jemalloc allocation and new size.
+                return unsafe { Jemalloc.realloc(ptr, layout, new_size) };
+            }
+
+            // SAFETY: GlobalAlloc::realloc requires new_size to be nonzero and
+            // representable when rounded up to the original alignment.
+            let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+            // SAFETY: new_layout is valid and has nonzero size.
+            let replacement = unsafe { Jemalloc.alloc(new_layout) };
+            if replacement.is_null() {
+                // Jemalloc may still be able to resize the existing allocation in place.
+                // SAFETY: ptr remains live with the original layout.
+                return unsafe { Jemalloc.realloc(ptr, layout, new_size) };
+            }
+
+            // SAFETY: Both allocations are live and disjoint. The prefix fits in both.
+            unsafe {
+                ptr.copy_to_nonoverlapping(replacement, copy_len);
+                Jemalloc.dealloc(ptr, layout);
+            }
+            replacement
+        }
+    }
+}
 
 fn main() -> ExitStatus {
     run().unwrap_or_else(|error| {
