@@ -353,7 +353,7 @@ pub(crate) fn typing_self<'db>(
 ///
 /// A generic context always contains at least one type variable. Use `Option<GenericContext>`
 /// to represent a context that may be absent or empty.
-#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct GenericContext<'db> {
     #[returns(copy)]
     pub(crate) program: Program<'db>,
@@ -1197,7 +1197,7 @@ impl<'db> GenericContext<'db> {
 ///
 /// TODO: Handle nested specializations better, with actual parent links to the specialization of
 /// the lexically containing context.
-#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct Specialization<'db> {
     #[returns(ref)]
     fields: SpecializationFields<'db>,
@@ -2864,7 +2864,7 @@ enum LegacyTypeMappings<'db> {
 ///
 /// A `None` entry means no type was inferred for that variable. Defaults are applied only when a
 /// consumer requests a specialization, after selecting its projection.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub(crate) struct TypeVarInference<'db> {
     #[returns(copy)]
     pub(crate) generic_context: GenericContext<'db>,

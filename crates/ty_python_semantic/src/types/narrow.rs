@@ -1140,7 +1140,7 @@ struct CombinedNarrowingConstraint<'db> {
 /// Successive reads under the same guard often evaluate the same conjunctions,
 /// including the type before narrowing. Memoize their complete ordered inputs
 /// to avoid interning every intermediate intersection and union comparison.
-#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, heap_size=ruff_memory_usage::heap_size)]
 struct NarrowingInput<'db> {
     #[returns(copy)]
     program: crate::Program<'db>,

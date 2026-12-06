@@ -199,7 +199,7 @@ impl<'db> Type<'db> {
 /// the typevar is defined and immediately bound to a single generic context. Just like in the
 /// legacy case, we will create a `TypeVarInstance` and [`BoundTypeVarInstance`], and the type of
 /// `T` at `[1]` and `[2]` will be that `TypeVarInstance` and `BoundTypeVarInstance`, respectively.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct TypeVarInstance<'db> {
     /// The identity of this typevar
     #[returns(copy)]
@@ -949,7 +949,7 @@ pub enum TypeVarFreshening<'db> {
 /// type uses `T`.
 ///
 /// [1]: https://github.com/astral-sh/ruff/pull/29027
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct CapturedBinding<'db> {
     #[returns(copy)]
     context: BindingContext<'db>,
@@ -1089,6 +1089,7 @@ pub(super) fn freshening_delta<'db>(
 /// A type variable that has been bound to a generic context, and which can be specialized to a
 /// concrete type.
 #[salsa::interned(
+    id = crate::types::CompactId,
     debug,
     constructor = new_internal,
     heap_size = ruff_memory_usage::heap_size
@@ -1816,7 +1817,7 @@ impl TypeVarKind<'_> {
 /// This represents the core identity of a typevar, independent of its bounds or constraints. Two
 /// typevars have the same identity if they represent the same logical typevar, even if their
 /// bounds have been materialized differently.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct TypeVarIdentity<'db> {
     /// The name of this TypeVar (e.g. `T`)
     #[returns(ref)]
@@ -2187,7 +2188,7 @@ impl<'db> TypeVarSet<'db> {
     }
 }
 
-#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub(crate) struct TypeVarSetInner<'db> {
     #[returns(ref)]
     typevars: FxOrderMap<BoundTypeVarIdentity<'db>, BoundTypeVarInstance<'db>>,
@@ -2358,7 +2359,7 @@ impl<'db> From<TypeVarBoundOrConstraints<'db>> for TypeVarBoundOrConstraintsEval
 
 /// Type variable constraints (e.g. `T: (int, str)`).
 /// This is structurally identical to [`UnionType`], except that it does not perform simplification and preserves the element types.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct TypeVarConstraints<'db> {
     #[returns(ref)]
     pub(super) elements: Box<[Type<'db>]>,

@@ -23,7 +23,7 @@ mod generic_gradual_intersections;
 
 pub(crate) use builder::{IntersectionBuilder, UnionBuilder};
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct UnionType<'db> {
     /// The union type includes values in any of these types.
     #[returns(deref)]
@@ -38,7 +38,7 @@ pub struct UnionType<'db> {
 // can avoid a quadratic number of pairwise comparisons.
 const WIDE_UNION: usize = 8;
 
-#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, heap_size=ruff_memory_usage::heap_size)]
 struct OrderedUnionInput<'db> {
     #[returns(copy)]
     program: Program<'db>,
@@ -907,7 +907,7 @@ impl KnownUnion {
     }
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct IntersectionType<'db> {
     /// The intersection type includes only values in all of these types.
     #[returns(ref)]

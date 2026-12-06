@@ -338,7 +338,7 @@ pub(super) struct ImplicitAttribute<'db> {
 }
 
 /// Augmented assignments deferred until MRO lookup finds the attribute they read.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub(super) struct AugmentedBindings<'db> {
     #[returns(deref)]
     pub(super) definitions: Box<[Definition<'db>]>,
@@ -347,7 +347,7 @@ pub(super) struct AugmentedBindings<'db> {
 // The Salsa heap is tracked separately.
 impl get_size2::GetSize for AugmentedBindings<'_> {}
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct ImplicitAttributeName<'db> {
     #[returns(copy)]
     class_body_scope: ScopeId<'db>,
