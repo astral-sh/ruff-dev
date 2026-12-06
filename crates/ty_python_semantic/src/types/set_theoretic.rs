@@ -86,12 +86,14 @@ impl<'db> UnionType<'db> {
     }
 }
 
-/// Finishing a builder preserves the ordered survivors for these members, including
-/// merged widening markers. Literal groups require additional builder state.
-fn is_mixed_prefix(elements: &[Type<'_>]) -> bool {
-    elements
-        .iter()
-        .all(|ty| matches!(ty, Type::NominalInstance(_) | Type::Dynamic(_)))
+/// Appending a variable must produce a wide input. Nominal and dynamic members
+/// can be restored from their ordered survivors. Literal groups need additional
+/// builder state, and all-nominal prefixes already share ordinary normalization.
+fn is_mapping_prefix(elements: &[Type<'_>]) -> bool {
+    elements.len() + 1 >= WIDE_UNION
+        && elements
+            .iter()
+            .all(|ty| matches!(ty, Type::NominalInstance(_) | Type::Dynamic(_)))
         && elements.iter().any(Type::is_dynamic)
 }
 
@@ -595,13 +597,14 @@ impl<'db> UnionType<'db> {
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
     ) -> Type<'db> {
-        let map = |ty: &Type<'db>| ty.apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+        let mut map = |ty: &Type<'db>| ty.apply_type_mapping_impl(db, type_mapping, tcx, visitor);
         if !type_mapping.can_preserve_set_structure() {
             return self.map_leave_aliases(db, visitor.env, map);
         }
         let (mapped, expanded) = visitor.track_alias_expansion(|| {
-            self.map_changed_elements(db, map)
-                .map(|(_, mapped)| mapped.collect::<Box<[_]>>())
+            let elements = self.elements(db);
+            let change = Self::first_change(elements, &mut map)?;
+            Some(Self::mapped_elements(elements, change, map).collect::<Box<[_]>>())
         });
         let Some(mapped) = mapped else {
             return Type::Union(self);
@@ -633,28 +636,38 @@ impl<'db> UnionType<'db> {
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        transform_fn: impl FnMut(&Type<'db>) -> Type<'db>,
+        mut transform_fn: impl FnMut(&Type<'db>) -> Type<'db>,
     ) -> Type<'db> {
-        let Some((index, mut mapped)) = self.map_changed_elements(db, transform_fn) else {
+        let elements = self.elements(db);
+        let Some((index, replacement)) = Self::first_change(elements, &mut transform_fn) else {
             return Type::Union(self);
         };
-        let elements = self.elements(db);
         let recursive = self.recursively_defined(db);
         // Binding the receiver of dict.__or__ substitutes T in T | U. Binding the
         // argument then substitutes U in the flattened union. Both substitutions
         // would replay all earlier pairwise comparisons in a long merge chain.
-        if !recursive.is_yes() && matches!(elements.last(), Some(Type::TypeVar(_))) {
-            if index == 0 && matches!(elements, [Type::TypeVar(_), _]) {
-                return Self::map_variable_pair(db, env, &mut mapped);
-            }
-            if index + 1 == elements.len()
-                && elements.len() >= WIDE_UNION
-                && is_mixed_prefix(&elements[..index])
-                && let Some(base) = self.previous_base(db, env.program(db))
-            {
-                return Self::map_trailing_variable(db, env, mapped.by_ref().collect(), base);
+        if !recursive.is_yes() {
+            match elements {
+                [Type::TypeVar(_), right @ Type::TypeVar(_)]
+                    if index == 0
+                        && let Type::Union(left) = replacement
+                        && !left.recursively_defined(db).is_yes()
+                        && is_mapping_prefix(left.elements(db)) =>
+                {
+                    return left.map_variable_pair(db, env, || transform_fn(right));
+                }
+                [prefix @ .., Type::TypeVar(_)]
+                    if index == prefix.len() && is_mapping_prefix(prefix) =>
+                {
+                    let program = env.program(db);
+                    if let Some(base) = self.previous_base(db, program) {
+                        return Self::map_trailing_variable(db, program, prefix, replacement, base);
+                    }
+                }
+                _ => {}
             }
         }
+        let mut mapped = Self::mapped_elements(elements, (index, replacement), transform_fn);
         Self::normalize_leave_aliases(db, env, &mut mapped, recursive)
     }
 
@@ -662,40 +675,26 @@ impl<'db> UnionType<'db> {
     /// second remains a variable. The next substitution requests the full input
     /// at this width and can use it as the base of subsequent extensions.
     fn map_variable_pair(
+        self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        mapped: &mut impl Iterator<Item = Type<'db>>,
+        map_last: impl FnOnce() -> Type<'db>,
     ) -> Type<'db> {
-        let first = mapped.next().unwrap();
         let mut builder = UnionBuilder::new(db, env).unpack_aliases(false);
-        let prefix = match first {
-            Type::Union(union)
-                if !union.recursively_defined(db).is_yes()
-                    && union.elements(db).len() + 1 >= WIDE_UNION
-                    && is_mixed_prefix(union.elements(db)) =>
-            {
-                union
-            }
-            _ => {
-                builder.add_in_place(first);
-                builder.add_in_place(mapped.next().unwrap());
-                return builder.build();
-            }
-        };
         let program = env.program(db);
-        let members = prefix.elements(db);
-        let base = if let Some(base) = prefix.previous_base(db, program)
+        let members = self.elements(db);
+        let base = if let Some(base) = self.previous_base(db, program)
             && let Some(seed) = normalize_in_blocks(db, program, members, base)
         {
             builder.restore_prefix(seed);
             base
         } else {
-            builder.add_in_place(first);
+            builder.add_in_place(Type::Union(self));
             members.len() + 1
         };
         // Add the second operand in the caller, preserving the query depth and
         // the order of comparisons relative to its substitution.
-        let last = mapped.next().unwrap();
+        let last = map_last();
         builder.add_in_place(last);
         let result = builder.build();
         if matches!(last, Type::TypeVar(_)) {
@@ -706,12 +705,12 @@ impl<'db> UnionType<'db> {
 
     fn map_trailing_variable(
         db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        elements: Box<[Type<'db>]>,
+        program: Program<'db>,
+        prefix: &[Type<'db>],
+        last: Type<'db>,
         base: usize,
     ) -> Type<'db> {
-        let program = env.program(db);
-        let (&last, prefix) = elements.split_last().unwrap();
+        let elements: Box<[_]> = prefix.iter().copied().chain([last]).collect();
         // A wide argument can be expensive to flatten. Share its comparisons
         // with annotations that normalize the same sequence. For a small
         // argument such as T | None, keep sharing the accumulated prefix.
@@ -727,26 +726,31 @@ impl<'db> UnionType<'db> {
         OrderedUnionInput::new(db, program, elements, false, RecursivelyDefined::No).normalize(db)
     }
 
-    /// Return the first changed index and the mapped sequence when a member changes.
-    fn map_changed_elements(
-        self,
-        db: &'db dyn Db,
-        mut map: impl FnMut(&Type<'db>) -> Type<'db>,
-    ) -> Option<(usize, impl Iterator<Item = Type<'db>>)> {
-        let elements = self.elements(db);
+    fn first_change(
+        elements: &[Type<'db>],
+        map: &mut impl FnMut(&Type<'db>) -> Type<'db>,
+    ) -> Option<(usize, Type<'db>)> {
         // Calling `map` directly keeps the stack shallow when it recurses into nested unions.
-        for (i, element) in elements.iter().enumerate() {
-            let changed = map(element);
-            if changed != *element {
-                let mapped = elements[..i]
-                    .iter()
-                    .copied()
-                    .chain([changed])
-                    .chain(elements[i + 1..].iter().map(map));
-                return Some((i, mapped));
+        for (index, element) in elements.iter().enumerate() {
+            let replacement = map(element);
+            if replacement != *element {
+                return Some((index, replacement));
             }
         }
         None
+    }
+
+    /// Resume a mapping after its first change, transforming each remaining member lazily.
+    fn mapped_elements(
+        elements: &'db [Type<'db>],
+        (index, replacement): (usize, Type<'db>),
+        map: impl FnMut(&Type<'db>) -> Type<'db>,
+    ) -> impl Iterator<Item = Type<'db>> {
+        elements[..index]
+            .iter()
+            .copied()
+            .chain([replacement])
+            .chain(elements[index + 1..].iter().map(map))
     }
 
     /// A fallible version of [`UnionType::map`].
