@@ -229,6 +229,8 @@ impl<'db> AttributeProduct<'db> {
             .map(|axis| axis.choices.iter().copied())
             .multi_cartesian_product()
         {
+            // Interning the arms can take exponential time without fetching a tracked query.
+            db.unwind_if_revision_cancelled();
             for (axis, choice) in axes.iter().zip(choices) {
                 terms[axis.negative_index] = choice;
             }
