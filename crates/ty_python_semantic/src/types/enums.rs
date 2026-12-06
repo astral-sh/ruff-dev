@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use bitvec::prelude::{BitSlice, Lsb0};
+use bitvec::view::BitView;
 use compact_str::ToCompactString;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::{Expr, ExprTuple, PythonVersion, helpers::is_sunder, name::Name};
@@ -376,15 +378,24 @@ impl<'db> EnumClassLiteral<'db> {
     }
 
     pub(crate) fn resolve_member(self, db: &'db dyn Db, name: &Name) -> Option<&'db Name> {
-        if let Some(member) = self.member_names(db).get(name) {
+        self.resolve_member_with_index(db, name)
+            .map(|(_, name)| name)
+    }
+
+    pub(super) fn resolve_member_with_index(
+        self,
+        db: &'db dyn Db,
+        name: &Name,
+    ) -> Option<(usize, &'db Name)> {
+        let members = self.member_names(db);
+        if let Some(member) = members.get_full(name) {
             return Some(member);
         }
-
         let aliases = self.aliases(db);
         let alias_index = aliases
             .binary_search_by(|(alias, _)| alias.cmp(name))
             .ok()?;
-        Some(&aliases[alias_index].1)
+        members.get_full(&aliases[alias_index].1)
     }
 
     pub(crate) fn member_type(
@@ -710,9 +721,10 @@ impl<'db> EnumMetadata<'db> {
 pub struct EnumComplementType<'db> {
     #[returns(copy)]
     pub(crate) enum_class_literal: EnumClassLiteral<'db>,
-    /// Canonical enum-member names excluded by this complement.
+    /// One bit per canonical member, set if the complement still admits it.
+    /// Padding bits are zero. Store words so Salsa can hash the whole buffer at once.
     #[returns(ref)]
-    pub(crate) excluded_names: FxOrderSet<Name>,
+    pub(crate) member_words: SmallVec<[usize; 2]>,
     /// The rest of the intersection's positive components, such as `Any`, that must be kept when
     /// expanding the complement.
     #[returns(ref)]
@@ -723,6 +735,12 @@ pub struct EnumComplementType<'db> {
 impl get_size2::GetSize for EnumComplementType<'_> {}
 
 pub(crate) type EnumComplement<'db> = EnumComplementType<'db>;
+
+/// Iterate the selected members in declaration order. Filtering keeps the lower size hint
+/// at zero, so projecting names and values doesn't intern the input of every wide union.
+pub(super) fn indices_of(bits: &BitSlice, value: bool) -> impl Iterator<Item = usize> {
+    (0..bits.len()).filter(move |&index| bits[index] == value)
+}
 
 #[salsa::tracked]
 impl<'db> EnumComplementType<'db> {
@@ -760,44 +778,47 @@ impl<'db> EnumComplementType<'db> {
         if !enum_class_literal.members_are_exhaustive(db) {
             return None;
         }
-        let mut excluded_names = FxHashSet::default();
+        let count = enum_class_literal.member_count(db);
+        let mut words =
+            SmallVec::<[usize; 2]>::from_elem(usize::MAX, count.div_ceil(usize::BITS as usize));
+        let members = words.view_bits_mut::<Lsb0>();
+        members[count..].fill(false);
         for negative in negative {
             let enum_literal = negative.resolve_type_alias(db).as_enum_literal()?;
             if enum_literal.enum_class_literal(db) != enum_class_literal {
                 return None;
             }
-
-            let name = enum_literal.name(db);
-            let canonical_name = enum_class_literal.resolve_member(db, name)?;
-            excluded_names.insert(canonical_name.clone());
+            let (index, _) =
+                enum_class_literal.resolve_member_with_index(db, enum_literal.name(db))?;
+            members.set(index, false);
         }
+        let rest: FxOrderSet<Type<'db>> = rest.into_iter().collect();
+        Some(Self::new(db, enum_class_literal, words, rest))
+    }
 
-        (!excluded_names.is_empty()).then(|| {
-            let excluded_names: FxOrderSet<Name> = enum_class_literal
-                .member_names(db)
-                .iter()
-                .filter(|name| excluded_names.contains(*name))
-                .cloned()
-                .collect();
-            let rest: FxOrderSet<Type<'db>> = rest.into_iter().collect();
-            Self::new(db, enum_class_literal, excluded_names, rest)
-        })
+    pub(super) fn remaining_members(self, db: &'db dyn Db) -> &'db BitSlice {
+        &self.member_words(db).view_bits::<Lsb0>()[..self.enum_class_literal(db).member_count(db)]
+    }
+
+    pub(super) fn excludes_name(self, db: &'db dyn Db, name: &Name) -> bool {
+        self.enum_class_literal(db)
+            .member_names(db)
+            .get_index_of(name)
+            .is_some_and(|index| !self.remaining_members(db)[index])
     }
 
     pub(crate) fn enum_class(self, db: &'db dyn Db) -> ClassLiteral<'db> {
         self.enum_class_literal(db).class_literal(db)
     }
 
-    fn remaining_member_names(self, db: &'db dyn Db) -> impl Iterator<Item = &'db Name> {
-        self.enum_class_literal(db)
-            .member_names(db)
-            .iter()
-            .filter(move |name| !self.excluded_names(db).contains(*name))
+    pub(super) fn remaining_member_names(self, db: &'db dyn Db) -> impl Iterator<Item = &'db Name> {
+        let members = self.enum_class_literal(db).member_names(db);
+        indices_of(self.remaining_members(db), true).map(move |index| &members[index])
     }
 
     /// Count the canonical enum members still represented by this complement.
-    fn remaining_member_count(self, db: &'db dyn Db) -> usize {
-        self.enum_class_literal(db).member_count(db) - self.excluded_names(db).len()
+    pub(super) fn remaining_member_count(self, db: &'db dyn Db) -> usize {
+        self.member_words(db).view_bits::<Lsb0>().count_ones()
     }
 
     /// Return `true` when this complement represents exactly one enum literal.
@@ -936,15 +957,8 @@ impl<'db> EnumComplementType<'db> {
             "value" | "_value_" => {
                 let class = self.enum_class_literal(db);
                 let all_values = value_types(db, class)?;
-                let all_names = class.member_names(db);
-                debug_assert_eq!(all_names.len(), all_values.len());
-                let excluded = self.excluded_names(db);
-
-                let values = all_names
-                    .iter()
-                    .zip(all_values)
-                    .filter(|(name, _)| !excluded.contains(*name))
-                    .map(|(_, value)| value);
+                let values =
+                    indices_of(self.remaining_members(db), true).map(|index| all_values[index]);
 
                 Some(UnionType::from_elements(db, env, values))
             }
@@ -973,7 +987,7 @@ impl<'db> EnumComplementType<'db> {
             Type::EnumComplement(EnumComplementType::new(
                 db,
                 self.enum_class_literal(db),
-                self.excluded_names(db).clone(),
+                self.member_words(db),
                 self.rest(db)
                     .iter()
                     .map(|ty| ty.apply_type_mapping_impl(db, type_mapping, tcx, visitor))
@@ -996,11 +1010,13 @@ impl<'db> EnumComplementType<'db> {
         positive.extend(self.rest(db).iter().copied());
 
         let mut negative = NegativeIntersectionElements::default();
-        for name in self.excluded_names(db) {
+        let class = self.enum_class_literal(db);
+        let names = class.member_names(db);
+        for index in indices_of(self.remaining_members(db), false) {
             negative.insert(Type::enum_literal(EnumLiteralType::new(
                 db,
-                self.enum_class_literal(db),
-                name,
+                class,
+                &names[index],
             )));
         }
 

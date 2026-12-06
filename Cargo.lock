@@ -4819,6 +4819,7 @@ version = "0.0.23"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
+ "bitvec",
  "camino",
  "char_str",
  "compact_str",

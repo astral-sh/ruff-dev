@@ -45,10 +45,13 @@ use std::convert::Infallible;
 use std::hint::cold_path;
 use std::ops::{ControlFlow, Range};
 
+use bitvec::prelude::Lsb0;
+use bitvec::view::BitView;
+
 use self::intersection_index::IntersectionIndex;
 use super::generic_gradual_intersections::{GenericIntersection, generic_gradual_intersection};
 use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
-use crate::types::enums::EnumComplement;
+use crate::types::enums::{EnumComplement, indices_of};
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
 use crate::types::visitor::any_over_type;
@@ -426,8 +429,9 @@ fn normalize_enum_complement_unions<'db>(
         };
         let enum_class = complement.enum_class(db);
         let enum_class_literal = complement.enum_class_literal(db);
-        let mut shared_excluded_names: FxHashSet<_> =
-            complement.excluded_names(db).iter().cloned().collect();
+        let names = enum_class_literal.member_names(db);
+        let mut words = complement.member_words(db).clone();
+        let remaining = &mut words.view_bits_mut::<Lsb0>()[..names.len()];
 
         let mut remove_indices = Vec::new();
         for (index, ty) in types.iter().enumerate() {
@@ -439,8 +443,16 @@ fn normalize_enum_complement_unions<'db>(
                 if other_complement.enum_class(db) == enum_class
                     && other_complement.rest(db) == complement.rest(db)
                 {
-                    shared_excluded_names
-                        .retain(|name| other_complement.excluded_names(db).contains(name));
+                    if other_complement.enum_class_literal(db) == enum_class_literal {
+                        *remaining |= other_complement.remaining_members(db);
+                    } else {
+                        // Two views of the same class can have different member positions during inference.
+                        for (index, name) in names.iter().enumerate() {
+                            if !other_complement.excludes_name(db, name) {
+                                remaining.set(index, true);
+                            }
+                        }
+                    }
                     remove_indices.push(index);
                 }
                 continue;
@@ -457,11 +469,12 @@ fn normalize_enum_complement_unions<'db>(
                 continue;
             }
 
-            let Some(canonical_name) = enum_class_literal.resolve_member(db, enum_literal.name(db))
+            let Some((member_index, _)) =
+                enum_class_literal.resolve_member_with_index(db, enum_literal.name(db))
             else {
                 continue;
             };
-            shared_excluded_names.remove(canonical_name);
+            remaining.set(member_index, true);
             remove_indices.push(index);
         }
 
@@ -471,15 +484,11 @@ fn normalize_enum_complement_unions<'db>(
             for rest in complement.rest(db) {
                 builder.add_positive_in_place(*rest);
             }
-            for name in enum_class_literal
-                .member_names(db)
-                .iter()
-                .filter(|name| shared_excluded_names.contains(*name))
-            {
+            for index in indices_of(remaining, false) {
                 builder.add_negative_in_place(Type::enum_literal(EnumLiteralType::new(
                     db,
                     enum_class_literal,
-                    name,
+                    &names[index],
                 )));
             }
             types[complement_index] = builder.build();

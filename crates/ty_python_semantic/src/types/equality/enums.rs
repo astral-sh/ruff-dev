@@ -646,9 +646,7 @@ impl<'db> EnumValueSet<'db> {
             EnumValueSetMembers::All => self.enum_class.member_count(db),
             EnumValueSetMembers::One { .. } => 1,
             EnumValueSetMembers::Included(names) => names.len(),
-            EnumValueSetMembers::AllExcept(complement) => {
-                self.enum_class.member_count(db) - complement.excluded_names(db).len()
-            }
+            EnumValueSetMembers::AllExcept(complement) => complement.remaining_member_count(db),
         }
     }
 
@@ -668,7 +666,7 @@ impl<'db> EnumValueSet<'db> {
         self.member_count(db) == 1 && self.is_closed(members_are_exhaustive)
     }
 
-    fn member_promotability(&self, db: &'db dyn Db, name: &Name) -> Option<bool> {
+    fn member_promotability(&self, db: &'db dyn Db, index: usize, name: &Name) -> Option<bool> {
         match &self.members {
             EnumValueSetMembers::All => Some(true),
             EnumValueSetMembers::One {
@@ -677,7 +675,7 @@ impl<'db> EnumValueSet<'db> {
             } => (*member == name).then_some(*promotable),
             EnumValueSetMembers::Included(members) => members.get(name).copied(),
             EnumValueSetMembers::AllExcept(complement) => {
-                (!complement.excluded_names(db).contains(name)).then_some(true)
+                complement.remaining_members(db)[index].then_some(true)
             }
         }
     }
@@ -704,21 +702,23 @@ impl<'db> EnumValueSet<'db> {
             }
             (EnumValueSetMembers::One { name, .. }, EnumValueSetMembers::AllExcept(complement))
             | (EnumValueSetMembers::AllExcept(complement), EnumValueSetMembers::One { name, .. }) => {
-                !complement.excluded_names(db).contains(*name)
+                !complement.excludes_name(db, name)
             }
             (EnumValueSetMembers::Included(names), EnumValueSetMembers::AllExcept(complement))
             | (EnumValueSetMembers::AllExcept(complement), EnumValueSetMembers::Included(names)) => {
-                names
-                    .keys()
-                    .any(|name| !complement.excluded_names(db).contains(*name))
+                let members = self.enum_class.member_names(db);
+                let remaining = complement.remaining_members(db);
+                names.keys().any(|name| {
+                    members
+                        .get_index_of(*name)
+                        .is_none_or(|index| remaining[index])
+                })
             }
-            (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => {
-                let left = left.excluded_names(db);
-                let right = right.excluded_names(db);
-                let excluded =
-                    left.len() + right.iter().filter(|name| !left.contains(*name)).count();
-                excluded < self.enum_class.member_count(db)
-            }
+            (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => left
+                .member_words(db)
+                .iter()
+                .zip(right.member_words(db))
+                .any(|(left, right)| left & right != 0),
         }
     }
 
@@ -745,7 +745,7 @@ impl<'db> EnumValueSet<'db> {
                     Type::EnumComplement(EnumComplementType::new(
                         db,
                         self.enum_class,
-                        complement.excluded_names(db),
+                        complement.member_words(db),
                         FxOrderSet::default(),
                     ))
                 }
@@ -768,13 +768,9 @@ impl<'db> EnumValueSet<'db> {
                 let (name, promotable) = members.first()?;
                 (*name, *promotable)
             }
-            EnumValueSetMembers::AllExcept(complement) => (
-                self.enum_class
-                    .member_names(db)
-                    .iter()
-                    .find(|name| !complement.excluded_names(db).contains(*name))?,
-                true,
-            ),
+            EnumValueSetMembers::AllExcept(complement) => {
+                (complement.remaining_member_names(db).next()?, true)
+            }
         };
         Some(self.member_type(db, name, promotable))
     }
@@ -1149,8 +1145,8 @@ impl<'db> EnumValueSet<'db> {
         let semantics = profile.semantics?;
         let key_domain = EnumComparisonKeyDomain::new(self.enum_class, semantics);
 
-        for (name, scalar_key) in &profile.members {
-            if self.member_promotability(db, name).is_none() {
+        for (index, (name, scalar_key)) in profile.members.iter().enumerate() {
+            if self.member_promotability(db, index, name).is_none() {
                 continue;
             }
             let key = if semantics == KnownComparisonSemantics::Object {
@@ -1183,8 +1179,8 @@ impl<'db> EnumValueSet<'db> {
         let profile = enum_class_key_profile(db, self.enum_class, operator);
         let semantics = profile.semantics.ok_or(())?;
         let mut included = FxOrderMap::default();
-        for (name, scalar_key) in &profile.members {
-            let Some(promotable) = self.member_promotability(db, name) else {
+        for (index, (name, scalar_key)) in profile.members.iter().enumerate() {
+            let Some(promotable) = self.member_promotability(db, index, name) else {
                 continue;
             };
             let key = if semantics == KnownComparisonSemantics::Object {
