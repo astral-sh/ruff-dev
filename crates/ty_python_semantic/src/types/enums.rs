@@ -380,11 +380,7 @@ impl<'db> EnumClassLiteral<'db> {
             .map(|(_, name)| name)
     }
 
-    pub(super) fn resolve_member_with_index(
-        self,
-        db: &'db dyn Db,
-        name: &Name,
-    ) -> Option<(usize, &'db Name)> {
+    fn resolve_member_with_index(self, db: &'db dyn Db, name: &Name) -> Option<(usize, &'db Name)> {
         let members = self.member_names(db);
         if let Some(member) = members.get_full(name) {
             return Some(member);
@@ -794,15 +790,19 @@ impl EnumExclusions {
             .take(member_count - self.count)
     }
 
-    /// Count members excluded by either set, given the same declaration order.
-    pub(super) fn union_count(&self, other: &Self) -> usize {
+    /// Check whether the two sets together exclude every member of the same enum.
+    pub(super) fn covers_all_with(&self, other: &Self, member_count: usize) -> bool {
+        let total = self.count + other.count;
+        if total < member_count {
+            return false;
+        }
         let shared = self
             .words
             .iter()
             .zip(&other.words)
             .map(|(left, right)| (left & right).count_ones() as usize)
             .sum::<usize>();
-        self.count + other.count - shared
+        total - shared == member_count
     }
 
     /// Retain the exclusions common to both sets in the same declaration order.
@@ -867,6 +867,7 @@ impl<'db> EnumComplementType<'db> {
                 enum_class_literal.resolve_member_with_index(db, enum_literal.name(db))?;
             exclusions.insert(index);
         }
+        exclusions.words.shrink_to_fit();
         let rest: FxOrderSet<Type<'db>> = rest.into_iter().collect();
         Some(Self::new(db, enum_class_literal, exclusions, rest))
     }
@@ -2390,13 +2391,14 @@ mod tests {
             })
             .collect();
         for (left_mask, left) in sets.iter().enumerate() {
+            let outside_left = exclusions(left.remaining_indices(257));
             for (right_mask, right) in sets.iter().enumerate() {
                 let mut shared = left.clone();
                 shared.intersect(right);
                 assert_eq!(shared, sets[left_mask & right_mask]);
                 assert_eq!(
-                    left.union_count(right),
-                    (left_mask | right_mask).count_ones() as usize
+                    outside_left.covers_all_with(right, 257),
+                    left_mask & right_mask == left_mask
                 );
             }
         }

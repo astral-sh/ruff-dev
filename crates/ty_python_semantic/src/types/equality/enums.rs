@@ -746,10 +746,9 @@ impl<'db> EnumValueSet<'db> {
                         .is_none_or(|index| !exclusions.contains(index))
                 })
             }
-            (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => {
-                left.exclusions(db).union_count(right.exclusions(db))
-                    < self.enum_class.member_count(db)
-            }
+            (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => !left
+                .exclusions(db)
+                .covers_all_with(right.exclusions(db), self.enum_class.member_count(db)),
         }
     }
 
