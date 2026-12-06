@@ -879,10 +879,14 @@ impl<'db> UnionType<'db> {
     /// Identify some specific unions of known classes, currently the ones that `float` and
     /// `complex` expand into in type position.
     pub(crate) fn known(self, db: &'db dyn Db) -> Option<KnownUnion> {
+        // Every arm of an attribute product is an intersection.
+        let UnionStorage::Elements(elements) = self.storage(db) else {
+            return None;
+        };
         let mut has_int = false;
         let mut has_float = false;
         let mut has_complex = false;
-        for element in self.elements(db) {
+        for element in elements {
             match element.as_nominal_instance()?.known_class(db)? {
                 KnownClass::Int => has_int = true,
                 KnownClass::Float => has_float = true,

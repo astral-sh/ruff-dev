@@ -164,7 +164,7 @@ impl<'db> AttributeProduct<'db> {
         Some(Self::new(db, first, axes.into_boxed_slice()))
     }
 
-    fn attributes(self, db: &'db dyn Db) -> impl Iterator<Item = Type<'db>> {
+    pub(crate) fn attributes(self, db: &'db dyn Db) -> impl Iterator<Item = Type<'db>> {
         let first = self.first(db);
         first
             .iter_positive(db)
@@ -174,6 +174,40 @@ impl<'db> AttributeProduct<'db> {
                     .iter()
                     .flat_map(|axis| axis.choices[1..].iter().copied()),
             )
+    }
+
+    /// The number of arms, if it fits in a `usize`.
+    pub(crate) fn checked_len(self, db: &'db dyn Db) -> Option<usize> {
+        self.axes(db)
+            .iter()
+            .try_fold(1usize, |n, axis| n.checked_mul(axis.choices.len()))
+    }
+
+    /// Construct arms in union order as they are requested.
+    pub(crate) fn iter(self, db: &'db dyn Db) -> impl Iterator<Item = Type<'db>> {
+        let first = self.first(db);
+        let axes = self.axes(db);
+        let mut terms: Vec<_> = first.iter_negative(db).collect();
+        axes.iter()
+            .map(|axis| axis.choices.iter().copied())
+            .multi_cartesian_product()
+            .map(move |choices| {
+                // Interning the arms can take exponential time without fetching a tracked query.
+                db.unwind_if_revision_cancelled();
+                for (axis, choice) in axes.iter().zip(choices) {
+                    terms[axis.negative_index] = choice;
+                }
+                let mut negative = NegativeIntersectionElements::default();
+                for &term in &terms {
+                    negative.insert(term);
+                }
+                negative.shrink_to_fit();
+                Type::Intersection(IntersectionType::new(
+                    db,
+                    first.positive(db).clone(),
+                    negative,
+                ))
+            })
     }
 }
 
@@ -212,32 +246,11 @@ impl<'db> AttributeProduct<'db> {
 
     #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
     pub(super) fn elements(self, db: &'db dyn Db) -> Box<[Type<'db>]> {
-        let first = self.first(db);
-        let axes = self.axes(db);
-        let mut terms: Vec<_> = first.iter_negative(db).collect();
         // Grow incrementally because the Cartesian product's size hint can exceed
         // the maximum allocation size even for a short sequence of guards.
         let mut arms = Vec::new();
-        for choices in axes
-            .iter()
-            .map(|axis| axis.choices.iter().copied())
-            .multi_cartesian_product()
-        {
-            // Interning the arms can take exponential time without fetching a tracked query.
-            db.unwind_if_revision_cancelled();
-            for (axis, choice) in axes.iter().zip(choices) {
-                terms[axis.negative_index] = choice;
-            }
-            let mut negative = NegativeIntersectionElements::default();
-            for &term in &terms {
-                negative.insert(term);
-            }
-            negative.shrink_to_fit();
-            arms.push(Type::Intersection(IntersectionType::new(
-                db,
-                first.positive(db).clone(),
-                negative,
-            )));
+        for arm in self.iter(db) {
+            arms.push(arm);
         }
         arms.into_boxed_slice()
     }
@@ -245,9 +258,46 @@ impl<'db> AttributeProduct<'db> {
 
 #[cfg(test)]
 mod tests {
+    use ruff_db::testing::find_will_execute_event_by_name;
+
     use super::{AttributeProduct, Type};
     use crate::db::tests::setup_db;
+    use crate::types::UnionType;
     use crate::types::set_theoretic::IntersectionBuilder;
+
+    #[test]
+    fn abbreviated_display_skips_full_expansion() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let exclude = |name| {
+            Type::protocol_with_readonly_members(&db, &env, [(name, Type::object())])
+                .negate(&db, &env)
+        };
+        let groups = [["a", "b"], ["c", "d"], ["e", "f"]]
+            .into_iter()
+            .map(|pair| Some(pair.map(exclude).into()));
+        let product = AttributeProduct::from_groups(&db, None, groups).unwrap();
+        let ty = Type::Union(UnionType::from_attribute_product(&db, product));
+        let display = ty.display(&db, &env).to_string();
+        assert!(
+            display.ends_with("... omitted 5 union elements"),
+            "{display}"
+        );
+        let expanded = || {
+            let events = db.clone().take_salsa_events();
+            find_will_execute_event_by_name(
+                &db,
+                "AttributeProduct < 'db >::elements_",
+                None,
+                &events,
+            )
+            .is_some()
+        };
+        assert!(!expanded());
+        let full = ty.display(&db, &env).preserve_long_unions().to_string();
+        assert!(!full.contains("omitted"), "{full}");
+        assert!(expanded());
+    }
 
     #[test]
     fn eager_recognition_preserves_checkpoint_order() {

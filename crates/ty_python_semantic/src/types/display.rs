@@ -730,6 +730,17 @@ impl<'db> TypeVisitor<'db> for AmbiguousNameCollector<'_, 'db> {
             walk_specialization_types(db, arguments, self);
         }
     }
+
+    fn visit_union_type(&self, db: &'db dyn Db, union: UnionType<'db>) {
+        if let Some(product) = union.attribute_product(db) {
+            // Every arm draws from these same terms. Visit each once to collect its names.
+            for term in product.attributes(db) {
+                self.visit_type(db, term);
+            }
+        } else {
+            crate::types::set_theoretic::walk_union(db, union, self);
+        }
+    }
 }
 
 impl<'db> Type<'db> {
@@ -3089,20 +3100,33 @@ impl TruncationPolicy {
 
 #[derive(Debug)]
 struct DisplayOmitted {
-    count: usize,
+    count: Option<usize>,
     singular: &'static str,
     plural: &'static str,
 }
 
+impl DisplayOmitted {
+    fn union(count: Option<usize>) -> Self {
+        Self {
+            count,
+            singular: "union element",
+            plural: "union elements",
+        }
+    }
+}
+
 impl<'db> FmtDetailed<'db> for DisplayOmitted {
     fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
-        let noun = if self.count == 1 {
+        f.set_invalid_type_annotation();
+        let Some(count) = self.count else {
+            return write!(f, "... omitted {}", self.plural);
+        };
+        let noun = if count == 1 {
             self.singular
         } else {
             self.plural
         };
-        f.set_invalid_type_annotation();
-        write!(f, "... omitted {} {}", self.count, noun)
+        write!(f, "... omitted {count} {noun}")
     }
 }
 
@@ -3253,6 +3277,28 @@ impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
         }
         let db = self.db;
 
+        if !self.settings.preserve_full_unions
+            && let Some(product) = self.ty.attribute_product(db)
+        {
+            // Each intersection of attribute protocols displays as a single entry.
+            // Its own attributes determine its label, so we can format the prefix in isolation.
+            let total = product.checked_len(db);
+            let limit = UNION_POLICY.display_limit(total.unwrap_or(usize::MAX), false);
+            let mut join = f.join(" | ");
+            for ty in product.iter(db).take(limit) {
+                join.entry(&DisplayMaybeParenthesizedType {
+                    ty,
+                    db,
+                    env: self.env,
+                    settings: self.settings.singleline(),
+                });
+            }
+            if total != Some(limit) {
+                join.entry(&DisplayOmitted::union(total.map(|n| n - limit)));
+            }
+            return join.finish();
+        }
+
         let elements = self.ty.elements(db);
         let numeric_tower = matches!(
             self.settings.numeric_tower_display,
@@ -3389,11 +3435,7 @@ impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
         if !self.settings.preserve_full_unions {
             let omitted_entries = total_entries.saturating_sub(display_limit);
             if omitted_entries > 0 {
-                join.entry(&DisplayOmitted {
-                    count: omitted_entries,
-                    singular: "union element",
-                    plural: "union elements",
-                });
+                join.entry(&DisplayOmitted::union(Some(omitted_entries)));
             }
         }
         join.finish()
@@ -3536,7 +3578,7 @@ impl<'db> FmtDetailed<'db> for DisplaySubclassOfGroup<'_, 'db> {
             let omitted_entries = total_entries.saturating_sub(displayed_entries);
             if omitted_entries > 0 {
                 join.entry(&DisplayOmitted {
-                    count: omitted_entries,
+                    count: Some(omitted_entries),
                     singular: "type",
                     plural: "types",
                 });
@@ -3588,7 +3630,7 @@ impl<'db> FmtDetailed<'db> for DisplayLiteralGroup<'_, 'db> {
             let omitted_entries = total_entries.saturating_sub(display_limit);
             if omitted_entries > 0 {
                 join.entry(&DisplayOmitted {
-                    count: omitted_entries,
+                    count: Some(omitted_entries),
                     singular: "literal",
                     plural: "literals",
                 });
