@@ -666,8 +666,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             db,
             env,
             InferenceRegion::Definition(definition),
-            program_file.file(db),
-            program_file,
             semantic_index(db, program_file),
             module,
         )
@@ -678,14 +676,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         db: &'db dyn Db,
         env: &'ast ProgramEnvironment<'db>,
         region: InferenceRegion<'db>,
-        file: File,
-        program_file: ProgramFile<'db>,
         index: &'db SemanticIndex<'db>,
         module: &'ast ParsedModuleRef,
     ) -> Self {
         let scope = region.scope(db);
         Self {
-            context: InferContext::new(db, env, scope, file, program_file, module),
+            context: InferContext::new(db, env, scope, index.file, index.program_file, module),
             index,
             region,
             scope,
@@ -13231,15 +13227,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             type_expression_flags: _,
         } = *self;
 
-        let mut builder = TypeInferenceBuilder::new(
-            db,
-            self.program_environment(),
-            region,
-            self.file(),
-            self.program_file(),
-            index,
-            self.module(),
-        );
+        let mut builder =
+            TypeInferenceBuilder::new(db, self.program_environment(), region, index, self.module());
 
         // Speculated builders are often discarded immediately.
         builder.context.defuse();
