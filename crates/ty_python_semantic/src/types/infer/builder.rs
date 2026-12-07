@@ -27,13 +27,15 @@ use ty_module_resolver::{ModuleName, resolve_module};
 use ty_python_core::ast_ids::HasScopedUseId;
 use ty_python_core::statement::StatementInner;
 
+use super::expected_types::{
+    ExpectedTypeRequest, ExpectedTypes, ExpectedTypesBuilder, collects_expected_types,
+};
 use super::{
     CollectionUseConstraints, DeferredAndUndecorated, DefinitionInference,
-    DefinitionInferenceExtra, DefinitionTypes, ExpectedTypeRequest, ExpectedTypesBuilder,
-    ExpressionInference, ExpressionInferenceExtra, FrozenMap, FrozenSet, FrozenValueMap,
-    FunctionDecoratorInference, InferenceRegion, OtherDefinitionInferenceExtra, ScopeInference,
-    ScopeInferenceExtra, collects_expected_types, infer_deferred_types, infer_definition_types,
-    infer_expression_types, infer_unpack_types,
+    DefinitionInferenceExtra, DefinitionTypes, ExpressionInference, ExpressionInferenceExtra,
+    FrozenMap, FrozenSet, FrozenValueMap, FunctionDecoratorInference, InferenceRegion,
+    OtherDefinitionInferenceExtra, ScopeInference, ScopeInferenceExtra, infer_deferred_types,
+    infer_definition_types, infer_expression_types, infer_unpack_types,
 };
 use crate::diagnostic::format_enumeration;
 use crate::place::{
@@ -364,6 +366,9 @@ pub(super) struct TypeInferenceBuilder<'db, 'ast> {
 
     /// Expected types for expression nodes tracked for IDE completion.
     expected_types: ExpectedTypesBuilder<'db>,
+
+    /// The string whose deferred contexts we're inferring for completion.
+    expected_type_request: Option<&'ast ExpectedTypeRequest<'db>>,
 
     /// The scope this region is part of.
     scope: ScopeId<'db>,
@@ -699,6 +704,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             string_annotations: FxHashSet::default(),
             deferred_name_loads: FxHashSet::default(),
             expected_types: ExpectedTypesBuilder::default(),
+            expected_type_request: None,
             bindings: VecMap::default(),
             declarations: VecMap::default(),
             typevar_binding_context: None,
@@ -806,7 +812,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         .extend(called_functions.iter().copied());
                 }
                 DefinitionInferenceExtra::ExpectedTypes(expected_types) => {
-                    self.expected_types.extend_frozen(self.db(), expected_types);
+                    self.extend_expected_types(expected_types);
                 }
                 DefinitionInferenceExtra::StringAnnotations(string_annotations) => {
                     self.string_annotations
@@ -832,8 +838,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         .extend(extra.string_annotations.iter().copied());
                     self.deferred_name_loads
                         .extend(extra.deferred_name_loads.iter().copied());
-                    self.expected_types
-                        .extend_frozen(self.db(), &extra.expected_types);
+                    self.extend_expected_types(&extra.expected_types);
                     self.qualifiers.extend(extra.qualifiers.iter().copied());
                     self.type_expression_flags
                         .extend(extra.type_expression_flags.iter().copied());
@@ -889,8 +894,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .extend(extra.string_annotations.iter().copied());
             self.deferred_name_loads
                 .extend(extra.deferred_name_loads.iter().copied());
-            self.expected_types
-                .extend_frozen(self.db(), &extra.expected_types);
+            self.extend_expected_types(&extra.expected_types);
             self.qualifiers.extend(extra.qualifiers.iter().copied());
             self.type_expression_flags
                 .extend(extra.type_expression_flags.iter().copied());
@@ -958,8 +962,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .extend(extra.string_annotations.iter().copied());
             self.deferred_name_loads
                 .extend(extra.deferred_name_loads.iter().copied());
-            self.expected_types
-                .extend_frozen(self.db(), &extra.expected_types);
+            self.extend_expected_types(&extra.expected_types);
             self.type_expression_flags
                 .extend(extra.type_expression_flags.iter().copied());
 
@@ -1038,8 +1041,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .extend(extra.string_annotations.iter().copied());
             self.deferred_name_loads
                 .extend(extra.deferred_name_loads.iter().copied());
-            self.expected_types
-                .extend_frozen(self.db(), &extra.expected_types);
+            self.extend_expected_types(&extra.expected_types);
             self.type_expression_flags
                 .extend(extra.type_expression_flags.iter().copied());
 
@@ -1306,38 +1308,20 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
-    pub(super) fn finish_expected_type(
+    pub(super) fn finish_expected_types(
         mut self,
-        request: Rc<ExpectedTypeRequest<'db>>,
-    ) -> Option<Type<'db>> {
-        let key = request.key;
-        let location =
-            matches!(self.region, InferenceRegion::Scope(..)).then_some(request.location);
-        self.expected_types.request = Some(request);
+        request: &'ast ExpectedTypeRequest<'db>,
+        statement: Option<&ast::Stmt>,
+    ) -> ExpectedTypesBuilder<'db> {
+        self.expected_type_request = Some(request);
         self.context.defuse();
-
-        // The enclosing statement supplies the context for all its expressions.
-        // Replay child regions using the type contexts supplied by the statement.
-        let statement = location.and_then(|range| {
-            let module = self.module();
-            let covering = ast::find_node::covering_node(module.syntax().into(), range);
-            let scope_node = self.scope().node(self.db()).node_index();
-            let statement = covering
-                .ancestors()
-                .take_while(|node| Some(node.node_index().load()) != scope_node)
-                .find_map(AnyNodeRef::as_stmt_ref)?;
-            module
-                .get_by_index(statement.node_index().load())
-                .try_into()
-                .ok()
-        });
         if let Some(statement) = statement {
             self.infer_maybe_standalone_statement(statement);
             self.infer_deferred_definitions();
         } else {
             self.infer_region();
         }
-        self.expected_types.types.get(&key).copied().flatten()
+        self.expected_types
     }
 
     /// Infers types in the given [`InferenceRegion`].
@@ -6771,7 +6755,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     None,
                 );
                 pending.finish(&checked_argument_types);
-            } else if self.expected_types.request.is_none() {
+            } else if self.expected_type_request.is_none() {
                 for (argument, contexts) in ast_arguments.clone().zip(&arguments_tcx) {
                     if let Some(MatchingArgumentTypeContext::Many(deferred)) = contexts
                         && !deferred.is_empty()
@@ -7147,9 +7131,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     let deferred = direct
                         .as_ref()
                         .filter(|_| {
-                            self.expected_types.request.as_ref().is_none_or(|request| {
-                                !ast_argument.range().contains_range(request.location)
-                            })
+                            self.expected_type_request
+                                .is_none_or(|request| !request.is_in(ast_argument))
                         })
                         .map(|direct| direct.defer_contexts(argument_index, argument_tcx))
                         .unwrap_or_default();
@@ -7815,7 +7798,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         }
 
-        self.expected_types.insert(expression.into(), Some(ty));
+        self.expected_types.record(expression.into(), ty);
     }
 
     fn has_string_literal_completion_candidates(&self, ty: Type<'db>) -> bool {
@@ -7833,28 +7816,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
-    fn union_expected_types(&mut self, expected_types: &ExpectedTypesBuilder<'db>) {
-        let db = self.db();
-        let env = self.program_environment();
-        if expected_types.is_empty() {
-            return;
-        }
+    fn extend_expected_types(&mut self, other: &ExpectedTypes<'db>) {
+        self.expected_types
+            .extend_frozen(self.db(), self.expected_type_request, other);
+    }
 
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "expected types for distinct expressions are unioned independently"
-        )]
-        for (expression, ty) in &expected_types.types {
-            self.expected_types
-                .types
-                .entry(*expression)
-                .and_modify(|existing| {
-                    *existing = existing
-                        .zip(*ty)
-                        .map(|(existing, ty)| UnionType::from_two_elements(db, env, existing, ty));
-                })
-                .or_insert(*ty);
-        }
+    fn union_expected_types(&mut self, expected_types: &ExpectedTypesBuilder<'db>) {
+        self.expected_types
+            .union(self.db(), self.program_environment(), expected_types);
     }
 
     fn union_narrowed_types(&mut self, narrowed: Vec<(Type<'db>, Self)>) -> Type<'db> {
@@ -12887,6 +12856,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             discards_dict_key_assignments: _,
 
             // builder only state
+            expected_type_request: _,
             expression_cache: _,
             reachability_cache: _,
             typevar_binding_context: _,
@@ -12955,6 +12925,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             discards_dict_key_assignments: _,
 
             // builder only state
+            expected_type_request: _,
             expression_cache: _,
             reachability_cache: _,
             dataclass_field_specifiers: _,
@@ -13077,6 +13048,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             string_annotations: _,
             deferred_name_loads,
             expected_types: _,
+            expected_type_request: _,
             return_types_and_ranges: _,
             collection_use_constraints: _,
             dataclass_field_specifiers: _,
@@ -13140,6 +13112,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             called_functions,
 
             // builder only state
+            expected_type_request: _,
             expression_cache: _,
             reachability_cache: _,
             dataclass_field_specifiers: _,
@@ -13349,6 +13322,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             discards_dict_key_assignments: _,
 
             // Builder only state
+            expected_type_request: _,
             expression_cache: _,
             reachability_cache: _,
             dataclass_field_specifiers: _,
@@ -13412,6 +13386,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             cycle_recovery,
             deferred_state,
             typevar_binding_context,
+            expected_type_request,
             ref expression_cache,
             ref reachability_cache,
             ref return_types_and_ranges,
@@ -13453,10 +13428,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         builder.context.defuse();
 
         // Ensure the speculative builder has the same inference context as the current one.
-        builder
-            .expected_types
-            .request
-            .clone_from(&self.expected_types.request);
+        builder.expected_type_request = expected_type_request;
         builder.cycle_recovery = cycle_recovery;
         builder.deferred_state = deferred_state;
         builder.typevar_binding_context = typevar_binding_context;
@@ -13512,6 +13484,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             discards_dict_key_assignments: _,
 
             // builder only state
+            expected_type_request: _,
             expression_cache: _,
             reachability_cache: _,
             typevar_binding_context: _,

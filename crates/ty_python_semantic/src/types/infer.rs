@@ -43,15 +43,10 @@
 //! of iterations, so if we fail to converge, Salsa will eventually panic. (This should of course
 //! be considered a bug.)
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use crate::ProgramEnvironment;
 use itertools::Either;
-use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
-use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
 use salsa;
@@ -81,6 +76,8 @@ mod builder;
 mod legacy_type_alias;
 pub(super) use legacy_type_alias::legacy_type_alias_parameters;
 mod comparisons;
+mod expected_types;
+use expected_types::ExpectedTypes;
 mod expression_truthiness;
 pub(crate) use expression_truthiness::TruthinessAnalyzer;
 #[cfg(test)]
@@ -989,39 +986,6 @@ pub(crate) fn nearest_enclosing_function<'db>(
         })
 }
 
-#[derive(Debug)]
-struct ExpectedTypeRequest<'db> {
-    key: ExpressionNodeKey,
-    location: TextRange,
-    /// Different overload contexts can visit the same nested definition or
-    /// standalone expression. Replay each region once for this string.
-    regions: RefCell<FxHashMap<InferenceRegion<'db>, Option<Type<'db>>>>,
-}
-
-impl<'db> ExpectedTypeRequest<'db> {
-    fn replay(self: &Rc<Self>, db: &'db dyn Db, region: InferenceRegion<'db>) -> Option<Type<'db>> {
-        if let Some(&ty) = self.regions.borrow().get(&region) {
-            return ty;
-        }
-
-        let program_file = region.scope(db).program_file(db);
-        let module = parsed_module(db, program_file.python_file(db)).load(db);
-        let env = ProgramEnvironment::from_file(program_file);
-        let ty = TypeInferenceBuilder::new(
-            db,
-            &env,
-            region,
-            program_file.file(db),
-            program_file,
-            semantic_index(db, program_file),
-            &module,
-        )
-        .finish_expected_type(Rc::clone(self));
-        self.regions.borrow_mut().insert(region, ty);
-        ty
-    }
-}
-
 /// A region within which we can infer types.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) enum InferenceRegion<'db> {
@@ -1057,88 +1021,6 @@ impl<'db> InferenceRegion<'db> {
             | InferenceRegion::FunctionDefaults(definition)
             | InferenceRegion::Deferred(definition) => definition.scope(db),
             InferenceRegion::Scope(scope, _) => scope,
-        }
-    }
-}
-
-/// Expected types for string completions are only read for files open in the editor.
-fn collects_expected_types(db: &dyn Db, file: File) -> bool {
-    db.is_open_file(file)
-}
-
-/// An entry with value `None` marks a string whose enclosing argument has
-/// deferred overload contexts. Store the region once for all marked strings.
-#[derive(Debug, Default, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
-struct ExpectedTypes<'db> {
-    types: FrozenMap<ExpressionNodeKey, Option<Type<'db>>>,
-    region: Option<Box<InferenceRegion<'db>>>,
-}
-
-#[derive(Default, Debug)]
-struct ExpectedTypesBuilder<'db> {
-    types: FxHashMap<ExpressionNodeKey, Option<Type<'db>>>,
-    request: Option<Rc<ExpectedTypeRequest<'db>>>,
-}
-
-impl<'db> ExpectedTypesBuilder<'db> {
-    fn is_empty(&self) -> bool {
-        self.types.is_empty()
-    }
-
-    fn insert(&mut self, key: ExpressionNodeKey, ty: Option<Type<'db>>) {
-        // A deferred context can contribute more choices even if we already
-        // know the expected type from another context. Keep the marker.
-        self.types
-            .entry(key)
-            .and_modify(|current| *current = current.and(ty))
-            .or_insert(ty);
-    }
-
-    fn defer_strings(&mut self, argument: &ast::Expr) {
-        struct DeferredStrings<'a, 'db>(&'a mut ExpectedTypesBuilder<'db>);
-
-        impl<'ast> Visitor<'ast> for DeferredStrings<'_, '_> {
-            fn visit_expr(&mut self, expr: &'ast ast::Expr) {
-                if expr.is_string_literal_expr() {
-                    self.0.types.insert(expr.into(), None);
-                } else {
-                    walk_expr(self, expr);
-                }
-            }
-        }
-
-        DeferredStrings(self).visit_expr(argument);
-    }
-
-    fn extend(&mut self, other: &Self) {
-        #[expect(clippy::iter_over_hash_type, reason = "each expression is independent")]
-        for (&key, &ty) in &other.types {
-            self.insert(key, ty);
-        }
-    }
-
-    fn extend_frozen(&mut self, db: &'db dyn Db, other: &ExpectedTypes<'db>) {
-        if let Some(request) = &self.request {
-            if let Some(ty) = other.types.get(&request.key)
-                && let Some(ty) = ty.or_else(|| request.replay(db, *other.region.as_deref()?))
-            {
-                self.insert(request.key, Some(ty));
-            }
-        } else {
-            for &(key, ty) in &other.types {
-                self.insert(key, ty);
-            }
-        }
-    }
-
-    fn finish(self, region: InferenceRegion<'db>) -> ExpectedTypes<'db> {
-        ExpectedTypes {
-            region: self
-                .types
-                .values()
-                .any(Option::is_none)
-                .then(|| Box::new(region)),
-            types: self.types.into(),
         }
     }
 }
@@ -1293,21 +1175,7 @@ impl<'db> ScopeInference<'db> {
         db: &'db dyn Db,
         expression: ast::ExprRef<'_>,
     ) -> Option<Type<'db>> {
-        let expected = &self.extra.as_ref()?.expected_types;
-        let key = expression.into();
-        if let Some(ty) = *expected.types.get(&key)? {
-            return Some(ty);
-        }
-        let region = *expected.region.as_deref()?;
-        if !collects_expected_types(db, region.scope(db).file(db)) {
-            return None;
-        }
-        Rc::new(ExpectedTypeRequest {
-            key,
-            location: expression.range(),
-            regions: RefCell::default(),
-        })
-        .replay(db, region)
+        self.extra.as_ref()?.expected_types.get(db, expression)
     }
 
     fn fallback_type(&self) -> Option<Type<'db>> {
