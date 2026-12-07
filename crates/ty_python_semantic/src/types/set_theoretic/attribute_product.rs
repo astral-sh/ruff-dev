@@ -184,10 +184,10 @@ impl<'db> AttributeProduct<'db> {
     }
 
     /// Construct arms in union order as they are requested.
-    pub(crate) fn iter(self, db: &'db dyn Db) -> impl Iterator<Item = Type<'db>> {
+    pub(crate) fn iter(self, db: &'db dyn salsa::Database) -> impl Iterator<Item = Type<'db>> {
         let first = self.first(db);
         let axes = self.axes(db);
-        let mut terms: Vec<_> = first.iter_negative(db).collect();
+        let mut terms: Vec<_> = first.negative(db).iter().copied().collect();
         axes.iter()
             .map(|axis| axis.choices.iter().copied())
             .multi_cartesian_product()
@@ -245,7 +245,7 @@ impl<'db> AttributeProduct<'db> {
     }
 
     #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
-    pub(super) fn elements(self, db: &'db dyn Db) -> Box<[Type<'db>]> {
+    pub(super) fn elements(self, db: &'db dyn salsa::Database) -> Box<[Type<'db>]> {
         // Grow incrementally because the Cartesian product's size hint can exceed
         // the maximum allocation size even for a short sequence of guards.
         let mut arms = Vec::new();

@@ -138,10 +138,10 @@ impl<'db> UnionType<'db> {
     }
 
     /// The union type includes values in any of these types.
-    pub fn elements(self, db: &'db dyn Db) -> &'db [Type<'db>] {
+    pub fn elements<D: salsa::Database + ?Sized>(self, db: &'db D) -> &'db [Type<'db>] {
         match self.storage(db) {
             UnionStorage::Elements(elements) => elements,
-            UnionStorage::Attributes(product) => product.elements(db),
+            UnionStorage::Attributes(product) => product.elements(db.as_dyn_database()),
         }
     }
 
