@@ -57,6 +57,7 @@ use super::equality::{
 };
 use super::literal::{LiteralComparisonKind, WideLiteralComparison};
 use super::match_pattern::is_typed_dict_runtime_domain;
+use super::set_theoretic::WIDE_UNION;
 use super::{NegativeIntersectionElements, UnionType};
 use itertools::{Either, Itertools};
 use ruff_python_ast as ast;
@@ -1371,8 +1372,18 @@ impl<'db> NarrowingEvaluation<'db> {
             Self::Guarded(input) => {
                 let env = ProgramEnvironment::from_program(input.program(db));
                 let subject = Conjunctions::singleton(input.subject(db));
-                let mut types = Vec::new();
-                input.shared(db).for_each_row(subject, |row| {
+                let shared = input.shared(db);
+                // Each exclusion doubles the row count. Once it exceeds WIDE_UNION,
+                // normalize_place_types feeds the types directly into a union builder.
+                if shared.exclusions.len() > WIDE_UNION.ilog2() as usize {
+                    let mut builder = UnionBuilder::new(db, &env);
+                    shared.for_each_row(subject, |row| {
+                        builder.add_in_place(row.evaluate_constraint_type(db, &env));
+                    });
+                    return builder.build();
+                }
+                let mut types = Vec::with_capacity(1 << shared.exclusions.len());
+                shared.for_each_row(subject, |row| {
                     types.push(row.evaluate_constraint_type(db, &env));
                 });
                 UnionType::normalize_place_types(db, &env, &types)
