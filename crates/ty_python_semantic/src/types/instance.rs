@@ -1613,11 +1613,10 @@ struct ExplicitAnyInstanceClass<'db> {
 // The Salsa heap is tracked separately.
 impl get_size2::GetSize for ExplicitAnyInstanceClass<'_> {}
 
-/// Store the instance kind and the concrete class kind in one discriminant. Each
-/// payload is a naturally aligned Salsa handle. The four-byte discriminant and
-/// eight-byte handle leave four bytes for the enclosing [`Type`] discriminant.
+/// Store the instance kind and the concrete class kind in one discriminant.
+/// A single discriminant and a naturally aligned Salsa handle fit in twelve
+/// bytes, leaving room for the enclosing [`Type`] to have its own discriminant.
 #[derive(Copy, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
-#[repr(u32)]
 enum NominalInstanceRepr<'db> {
     Object,
     SysVersionInfo,
