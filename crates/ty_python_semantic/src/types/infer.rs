@@ -43,12 +43,16 @@
 //! of iterations, so if we fail to converge, Salsa will eventually panic. (This should of course
 //! be considered a bug.)
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::ProgramEnvironment;
 use itertools::Either;
+use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa;
 use salsa::plumbing::AsId;
 pub(super) use ty_python_core::frozen::{FrozenMap, FrozenSet, FrozenValueMap};
@@ -58,7 +62,8 @@ use crate::types::diagnostic::TypeCheckDiagnostics;
 use crate::types::function::{FunctionDecorators, FunctionType};
 use crate::types::unpacker::{UnpackResult, Unpacker};
 use crate::types::{
-    ClassLiteral, DeclaredType, KnownClass, RecursiveType, StaticClassLiteral, Type, TypeQualifiers,
+    ClassLiteral, DeclaredType, KnownClass, RecursiveType, StaticClassLiteral, Type,
+    TypeQualifiers, UnionType,
 };
 use crate::{Db, FxIndexSet};
 
@@ -984,8 +989,84 @@ pub(crate) fn nearest_enclosing_function<'db>(
         })
 }
 
+/// Replay targets are owned by the scope so that edits can retire their cached results.
+/// We create them on demand, after ordinary scope inference has converged.
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn deferred_completions<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+) -> FrozenMap<ExpressionNodeKey, DeferredCompletion<'db>> {
+    let inference = infer_complete_scope_types(db, scope);
+    let Some(deferred) = inference
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.expected_types.deferred.as_ref())
+    else {
+        return FrozenMap::default();
+    };
+    deferred
+        .strings
+        .iter()
+        .map(|&key| (key, DeferredCompletion::new(db, deferred.region, key)))
+        .collect()
+}
+
+#[salsa::tracked(debug, heap_size=ruff_memory_usage::heap_size)]
+struct DeferredCompletion<'db> {
+    #[returns(copy)]
+    region: InferenceRegion<'db>,
+    #[returns(copy)]
+    key: ExpressionNodeKey,
+}
+
+impl get_size2::GetSize for DeferredCompletion<'_> {}
+
+#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
+fn infer_expected_type<'db>(
+    db: &'db dyn Db,
+    completion: DeferredCompletion<'db>,
+) -> Option<Type<'db>> {
+    Rc::new(ExpectedTypeRequest {
+        key: completion.key(db),
+        regions: RefCell::default(),
+    })
+    .replay(db, completion.region(db))
+}
+
+#[derive(Debug)]
+struct ExpectedTypeRequest<'db> {
+    key: ExpressionNodeKey,
+    /// Different overload contexts can visit the same nested definition or
+    /// standalone expression. Replay each region once for this string.
+    regions: RefCell<FxHashMap<InferenceRegion<'db>, Option<Type<'db>>>>,
+}
+
+impl<'db> ExpectedTypeRequest<'db> {
+    fn replay(self: &Rc<Self>, db: &'db dyn Db, region: InferenceRegion<'db>) -> Option<Type<'db>> {
+        if let Some(&ty) = self.regions.borrow().get(&region) {
+            return ty;
+        }
+
+        let program_file = region.scope(db).program_file(db);
+        let module = parsed_module(db, program_file.python_file(db)).load(db);
+        let env = ProgramEnvironment::from_file(program_file);
+        let ty = TypeInferenceBuilder::new(
+            db,
+            &env,
+            region,
+            program_file.file(db),
+            program_file,
+            semantic_index(db, program_file),
+            &module,
+        )
+        .finish_expected_type(Rc::clone(self));
+        self.regions.borrow_mut().insert(region, ty);
+        ty
+    }
+}
+
 /// A region within which we can infer types.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) enum InferenceRegion<'db> {
     // infer types for a [`Statement`].
     Statement(StatementInner<'db>),
@@ -1023,6 +1104,110 @@ impl<'db> InferenceRegion<'db> {
     }
 }
 
+/// Expected types for string completions are only read for files open in the editor.
+fn collects_expected_types(db: &dyn Db, file: File) -> bool {
+    db.is_open_file(file)
+}
+
+/// String completion metadata for a region. Its known types are complete outside
+/// arguments whose inference skipped one or more overload contexts.
+#[derive(Debug, Default, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+struct ExpectedTypes<'db> {
+    known: FrozenMap<ExpressionNodeKey, Type<'db>>,
+    deferred: Option<Box<DeferredExpectedTypes<'db>>>,
+}
+
+#[derive(Debug, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+struct DeferredExpectedTypes<'db> {
+    region: InferenceRegion<'db>,
+    strings: FrozenSet<ExpressionNodeKey>,
+}
+
+impl<'db> ExpectedTypes<'db> {
+    fn deferred_region(&self, key: ExpressionNodeKey) -> Option<InferenceRegion<'db>> {
+        let deferred = self.deferred.as_ref()?;
+        deferred.strings.contains(&key).then_some(deferred.region)
+    }
+}
+
+#[derive(Default, Debug)]
+struct ExpectedTypesBuilder<'db> {
+    known: FxHashMap<ExpressionNodeKey, Type<'db>>,
+    request: Option<Rc<ExpectedTypeRequest<'db>>>,
+    deferred: FxHashSet<ExpressionNodeKey>,
+}
+
+impl<'db> ExpectedTypesBuilder<'db> {
+    fn has_request_in(&self, argument: &ast::Expr) -> bool {
+        self.request.as_ref().is_some_and(|request| {
+            ast::helpers::any_over_expr(argument, |expr| {
+                ExpressionNodeKey::from(expr) == request.key
+            })
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.known.is_empty() && self.deferred.is_empty()
+    }
+
+    fn extend(&mut self, other: &Self) {
+        self.deferred.extend(&other.deferred);
+        self.known.extend(&other.known);
+    }
+
+    fn union(&mut self, db: &'db dyn Db, env: &ProgramEnvironment<'db>, other: &Self) {
+        if other.is_empty() {
+            return;
+        }
+
+        self.deferred.extend(&other.deferred);
+
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "expected types for distinct expressions are unioned independently"
+        )]
+        for (expression, ty) in &other.known {
+            self.known
+                .entry(*expression)
+                .and_modify(|existing| {
+                    *existing = UnionType::from_two_elements(db, env, *existing, *ty);
+                })
+                .or_insert(*ty);
+        }
+    }
+
+    fn extend_frozen(&mut self, db: &'db dyn Db, other: &ExpectedTypes<'db>) {
+        if let Some(request) = &self.request {
+            let ty = if let Some(region) = other.deferred_region(request.key) {
+                request.replay(db, region)
+            } else {
+                other.known.get(&request.key).copied()
+            };
+            if let Some(ty) = ty {
+                self.known.insert(request.key, ty);
+            }
+            return;
+        }
+
+        if let Some(deferred) = &other.deferred {
+            self.deferred.extend(&deferred.strings);
+        }
+        self.known.extend(other.known.iter().copied());
+    }
+
+    fn finish(self, region: InferenceRegion<'db>) -> ExpectedTypes<'db> {
+        ExpectedTypes {
+            known: FrozenMap::from(self.known),
+            deferred: (!self.deferred.is_empty()).then(|| {
+                Box::new(DeferredExpectedTypes {
+                    region,
+                    strings: self.deferred.into(),
+                })
+            }),
+        }
+    }
+}
+
 /// The inferred types for a scope region.
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub struct ScopeInference<'db> {
@@ -1048,7 +1233,7 @@ struct ScopeInferenceExtra<'db> {
     qualifiers: FrozenMap<ExpressionNodeKey, TypeQualifiers>,
 
     /// Expected types for expression nodes tracked for IDE completion.
-    expected_types: FrozenMap<ExpressionNodeKey, Type<'db>>,
+    expected_types: ExpectedTypes<'db>,
 
     /// Metadata for type expressions in this region.
     type_expression_flags: FrozenMap<ExpressionNodeKey, TypeExpressionFlags>,
@@ -1170,11 +1355,21 @@ impl<'db> ScopeInference<'db> {
 
     pub(crate) fn try_expected_type(
         &self,
-        expression: impl Into<ExpressionNodeKey>,
+        db: &'db dyn Db,
+        expression: ast::ExprRef<'_>,
     ) -> Option<Type<'db>> {
-        self.extra
-            .as_deref()
-            .and_then(|extra| extra.expected_types.get(&expression.into()).copied())
+        let expected = &self.extra.as_ref()?.expected_types;
+        let key = expression.into();
+        if let Some(region) = expected.deferred_region(key) {
+            let scope = region.scope(db);
+            if !collects_expected_types(db, scope.file(db)) {
+                return None;
+            }
+            let completion = deferred_completions(db, scope).get(&key)?;
+            infer_expected_type(db, *completion)
+        } else {
+            expected.known.get(&key).copied()
+        }
     }
 
     fn fallback_type(&self) -> Option<Type<'db>> {
@@ -1469,7 +1664,7 @@ enum DefinitionInferenceExtra<'db> {
 
     CalledFunctions(Box<[FunctionType<'db>]>),
 
-    ExpectedTypes(FrozenMap<ExpressionNodeKey, Type<'db>>),
+    ExpectedTypes(ExpectedTypes<'db>),
 
     StringAnnotations(FrozenSet<ExpressionNodeKey>),
 
@@ -1502,7 +1697,7 @@ struct OtherDefinitionInferenceExtra<'db> {
     deferred_name_loads: FrozenSet<ExpressionNodeKey>,
 
     /// Expected types for expression nodes tracked for IDE completion.
-    expected_types: FrozenMap<ExpressionNodeKey, Type<'db>>,
+    expected_types: ExpectedTypes<'db>,
 
     /// Functions called while inferring this definition.
     called_functions: Box<[FunctionType<'db>]>,
@@ -2005,7 +2200,7 @@ struct ExpressionInferenceExtra<'db> {
     deferred_name_loads: FrozenSet<ExpressionNodeKey>,
 
     /// Expected types for expression nodes tracked for IDE completion.
-    expected_types: FrozenMap<ExpressionNodeKey, Type<'db>>,
+    expected_types: ExpectedTypes<'db>,
 
     /// Metadata for type expressions in this region.
     type_expression_flags: FrozenMap<ExpressionNodeKey, TypeExpressionFlags>,
@@ -2262,7 +2457,7 @@ struct StatementInferenceInnerExtra<'db> {
     deferred_name_loads: FrozenSet<ExpressionNodeKey>,
 
     /// Expected types for expression nodes tracked for IDE completion.
-    expected_types: FrozenMap<ExpressionNodeKey, Type<'db>>,
+    expected_types: ExpectedTypes<'db>,
 
     /// Functions called while inferring this statement.
     called_functions: Box<[FunctionType<'db>]>,
