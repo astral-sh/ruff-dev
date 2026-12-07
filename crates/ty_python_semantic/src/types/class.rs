@@ -406,7 +406,7 @@ impl<'db> CodeGeneratorKind<'db> {
 }
 
 /// A specialization of a generic class with a particular assignment of types to typevars.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct GenericAlias<'db> {
     #[returns(copy)]
     pub(crate) origin: StaticClassLiteral<'db>,
