@@ -533,21 +533,21 @@ impl<'db> SequentMap<'db> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ReplacementSource {
     is_equivalence: bool,
-    provenance: ConstraintProvenance,
+    preserve_captured_parameters: bool,
 }
 
 impl ReplacementSource {
     fn from_concrete_bound<'db>(bound: impl ProvidesConcreteBound<'db>) -> Self {
         Self {
             is_equivalence: bound.is_equivalence(),
-            provenance: bound.provenance(),
+            preserve_captured_parameters: bound.provenance() == ConstraintProvenance::VALIDITY,
         }
     }
 
     fn from_typevar_bound<'db>(bound: impl ProvidesTypeVarBound<'db>) -> Self {
         Self {
             is_equivalence: bound.is_equivalence(),
-            provenance: bound.provenance(),
+            preserve_captured_parameters: bound.provenance() == ConstraintProvenance::VALIDITY,
         }
     }
 }
@@ -903,7 +903,7 @@ impl<'db> AtomicConstraint<'db> {
     }
 
     /// Substitutes `replacement_bound` for `replacement_typevar`, avoiding recursive bounds and
-    /// preserving captured generic parameters when substituting validity bounds.
+    /// preserving captured generic parameters when the bound adds no evidence about them.
     ///
     /// A replacement containing `replacement_typevar`, such as substituting `G[U]` for `U`, can be
     /// fed back into the same substitution to produce `G[G[U]]`. A replacement containing
@@ -968,14 +968,12 @@ impl<'db> AtomicConstraint<'db> {
             replacement_bound,
             AliasPolicy::Expand,
         ));
-        if replacement_source.provenance == ConstraintProvenance::VALIDITY
+        if replacement_source.preserve_captured_parameters
             && let Type::Callable(callable) = needle_bound
             && callable.kind(db) == CallableTypeKind::ParamSpecValue
         {
-            // A captured signature already retains its typevars' declared bounds. Substituting
-            // those bounds for its local generic parameters would enumerate combinations of
-            // specialized overloads without providing any new call-site evidence. Free typevars
-            // still participate in substitution, as do evidence-backed bounds on local typevars.
+            // A captured overload binds its own parameters and retains their declarations.
+            // If the bound doesn't further specialize them, only substitute free occurrences.
             let visitor = ApplyTypeMappingVisitor::new(env);
             let signatures = CallableSignature::from_overloads(
                 callable.signatures(db).iter().flat_map(|signature| {
@@ -1330,6 +1328,21 @@ impl<'db> AtomicConstraint<'db> {
         {
             return;
         }
+        // Capturing an overload `[T](x: T) -> T` as `Callable[P, R]` yields both
+        // `[T](x: T) ≤ P` and `T ≤ R`. While solving for R, that inequality doesn't
+        // fix T. Substituting R for each local T in turn creates variants of the entire
+        // overload set that the solver then compares pairwise. Keep the range constraint
+        // on R and specialize free occurrences of T as usual.
+        let mut source = ReplacementSource::from_typevar_bound(right);
+        if !source.is_equivalence
+            && let Type::Callable(callable) = left.bound()
+            && callable.kind(db) == CallableTypeKind::ParamSpecValue
+            && callable.signatures(db).iter().len() > 1
+            && right.right().is_inferable(db, map.inferable)
+            && right.right().binding_context(db) == left.typevar().binding_context(db)
+        {
+            source.preserve_captured_parameters = true;
+        }
         let Some(replacement) = AtomicConstraint::substitute_if_not_recursive(
             db,
             env,
@@ -1337,7 +1350,7 @@ impl<'db> AtomicConstraint<'db> {
             left.bound(),
             right.left(),
             Type::TypeVar(right.right()),
-            ReplacementSource::from_typevar_bound(right),
+            source,
         ) else {
             return;
         };
@@ -2304,6 +2317,43 @@ mod tests {
                     }));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn inferring_a_wrapper_result_preserves_overload_local_parameters() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let p = create_typevar(db, "P");
+        let r = create_typevar(db, "R");
+        let t = create_typevar(db, "T");
+        let evidence = ConstraintProvenance::INFERRED;
+        let local = paramspec_signature(db, Type::TypeVar(t), Some(t));
+        let free = paramspec_signature(db, Type::TypeVar(t), None);
+        let substituted = paramspec_signature(db, Type::TypeVar(r), None);
+        let lower = |first, second| {
+            let bound = Type::Callable(CallableType::paramspec_value_from_signatures(
+                db,
+                CallableSignature::from_overloads([first, second]),
+            ));
+            AtomicConstraint::from(ConcreteLowerBound::new(evidence, p, bound))
+        };
+        let captured = lower(local.clone(), free);
+        let range = TypeVarRangeBound::new(db, evidence, t, r);
+        // The same T is free in the second signature. A fixed R can replace both.
+        for (vars, first) in [
+            (TypeVarSet::from_typevars(db, [p, r]), local),
+            (TypeVarSet::from_typevars(db, [p]), substituted.clone()),
+        ] {
+            let expected = lower(first, substituted.clone());
+            let map = SequentMap::for_constraint_pair(db, &env, captured, range.into(), vars);
+            assert!(map.is_some_and(|map| {
+                map.all_sequents().any(|sequent| {
+                    matches!(sequent, Sequent::PairImplication { post, .. }
+                        if post.constraint(db) == expected)
+                })
+            }));
         }
     }
 

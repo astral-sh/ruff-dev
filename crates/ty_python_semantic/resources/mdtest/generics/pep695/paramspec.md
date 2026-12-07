@@ -1871,6 +1871,34 @@ def apply[F, R](transform: Callable[[F], F | R], fn: F) -> F | R:
 apply(run, lambda *args, **kwargs: 1)  # ok
 ```
 
+### Forwarding overloaded callbacks with generic return types
+
+Each overload binds its own type parameter. Capturing the parameter lists together must still
+enforce the bounds and the keyword parameter of each overload.
+
+```py
+from typing import Callable, Literal, overload
+
+type Mode = str | int
+
+@overload
+def get[T: int](value: T, tag: Literal[0], /, *, mode: Mode = ...) -> T: ...
+@overload
+def get[S: str](value: S, tag: Literal[1], /, *, mode: Mode = ...) -> S: ...
+def get(value, tag, /, *, mode=0):
+    return value
+
+def invoke[**P, R](f: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+    return f(*args, **kwargs)
+
+def check(n: int, s: str):
+    number: int | str = invoke(get, n, 0, mode="check")
+    text: int | str = invoke(get, s, 1)
+    invoke(get, n, 1)  # error: [invalid-argument-type]
+    invoke(get, s, 1, mode=b"bad")  # error: [invalid-argument-type]
+    invalid: bytes = invoke(get, n, 0)  # error: [invalid-assignment]
+```
+
 ### A fixed type variable in the callback's parameter and return types
 
 The callback can return `None`, but it only accepts `T` as an argument. Capturing its parameter list

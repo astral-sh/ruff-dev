@@ -2087,32 +2087,8 @@ impl<'db> Type<'db> {
                     }
                 }
 
-                fn visit_protocol_instance_type(
-                    &self,
-                    db: &'db dyn Db,
-                    protocol: super::instance::ProtocolInstanceType<'db>,
-                ) {
-                    if let Some(class) = protocol.class_origin(db)
-                        && class
-                            .definition(db)
-                            .is_some_and(|def| def.file_scope(db).is_global())
-                    {
-                        // A module-level protocol cannot capture a variable from an enclosing
-                        // scope. Its arguments account for all the free variables in this use.
-                        if let Some(specialization) = class.specialization(db) {
-                            walk_specialization_types(db, specialization, self);
-                        }
-                    } else {
-                        super::instance::walk_protocol_instance_type(db, protocol, self);
-                    }
-                }
-
                 fn visit_type_alias_type(&self, db: &'db dyn Db, alias: TypeAliasType<'db>) {
-                    // A nested alias can also refer to the type parameters of its enclosing
-                    // function or class without mentioning them in its specialization.
-                    if !alias.definition(db).file_scope(db).is_global() {
-                        self.notify_skipped_lazy_type_attributes();
-                    }
+                    self.notify_skipped_lazy_type_attributes();
                     let Some(specialization) = alias.specialization(db) else {
                         return;
                     };
