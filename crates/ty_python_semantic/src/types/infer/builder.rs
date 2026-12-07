@@ -13,7 +13,6 @@ use ruff_db::source::source_text;
 use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::is_dotted_name;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{
     self as ast, AnyNodeRef, ArgOrKeyword, ArgumentsSourceOrder, ExprContext, HasNodeIndex,
     PythonVersion,
@@ -1311,22 +1310,34 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         mut self,
         request: Rc<ExpectedTypeRequest<'db>>,
     ) -> Option<Type<'db>> {
-        let requested = request.key;
+        let key = request.key;
+        let location =
+            matches!(self.region, InferenceRegion::Scope(..)).then_some(request.location);
         self.expected_types.request = Some(request);
         self.context.defuse();
-        // A statement supplies all contexts for its strings, including a shared
-        // RHS inferred against multiple assignment targets. Replaying the whole
-        // scope would record dependencies on every sibling for each string.
-        if let InferenceRegion::Scope(scope, _) = self.region
-            && let Some(statement) =
-                requested.enclosing_statement(self.module(), scope.node(self.db()))
-        {
+
+        // The enclosing statement supplies the context for all its expressions.
+        // Replay child regions using the type contexts supplied by the statement.
+        let statement = location.and_then(|range| {
+            let module = self.module();
+            let covering = ast::find_node::covering_node(module.syntax().into(), range);
+            let scope_node = self.scope().node(self.db()).node_index();
+            let statement = covering
+                .ancestors()
+                .take_while(|node| Some(node.node_index().load()) != scope_node)
+                .find_map(AnyNodeRef::as_stmt_ref)?;
+            module
+                .get_by_index(statement.node_index().load())
+                .try_into()
+                .ok()
+        });
+        if let Some(statement) = statement {
             self.infer_maybe_standalone_statement(statement);
             self.infer_deferred_definitions();
         } else {
             self.infer_region();
         }
-        self.expected_types.known.get(&requested).copied()
+        self.expected_types.types.get(&key).copied().flatten()
     }
 
     /// Infers types in the given [`InferenceRegion`].
@@ -6760,8 +6771,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     None,
                 );
                 pending.finish(&checked_argument_types);
-            } else {
-                speculative_builder.defer_expected_types(&ast_arguments, &arguments_tcx);
+            } else if self.expected_types.request.is_none() {
+                for (argument, contexts) in ast_arguments.clone().zip(&arguments_tcx) {
+                    if let Some(MatchingArgumentTypeContext::Many(deferred)) = contexts
+                        && !deferred.is_empty()
+                    {
+                        speculative_builder
+                            .expected_types
+                            .defer_strings(argument.value());
+                    }
+                }
             }
             bindings.finalize_argument_inference(
                 db,
@@ -7127,7 +7146,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
                     let deferred = direct
                         .as_ref()
-                        .filter(|_| !self.expected_types.has_request_in(ast_argument))
+                        .filter(|_| {
+                            self.expected_types.request.as_ref().is_none_or(|request| {
+                                !ast_argument.range().contains_range(request.location)
+                            })
+                        })
                         .map(|direct| direct.defer_contexts(argument_index, argument_tcx))
                         .unwrap_or_default();
 
@@ -7774,40 +7797,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         assert_eq!(previous, None);
     }
 
-    /// Record strings whose outstanding argument contexts may contribute completions.
-    /// Checking whether the file is open here would cause Salsa to invalidate the
-    /// enclosing inference when the file opens or closes. Check at completion lookup.
-    fn defer_expected_types(
-        &mut self,
-        arguments: &ArgumentsIter<'_>,
-        outstanding: &[Option<MatchingArgumentTypeContext<'db>>],
-    ) {
-        struct DeferredStrings<'a>(&'a mut FxHashSet<ExpressionNodeKey>);
-
-        impl<'ast> Visitor<'ast> for DeferredStrings<'_> {
-            fn visit_expr(&mut self, expr: &'ast ast::Expr) {
-                if expr.is_string_literal_expr() {
-                    self.0.insert(expr.into());
-                } else {
-                    walk_expr(self, expr);
-                }
-            }
-        }
-
-        if self.expected_types.request.is_some() {
-            return;
-        }
-
-        let mut strings = DeferredStrings(&mut self.expected_types.deferred);
-        for (argument, contexts) in arguments.clone().zip(outstanding) {
-            if let Some(MatchingArgumentTypeContext::Many(deferred)) = contexts
-                && !deferred.is_empty()
-            {
-                strings.visit_expr(argument.value());
-            }
-        }
-    }
-
     fn store_maybe_expected_type(
         &mut self,
         expression: impl Into<ExpressionNodeKey>,
@@ -7826,7 +7815,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         }
 
-        self.expected_types.known.insert(expression.into(), ty);
+        self.expected_types.insert(expression.into(), Some(ty));
     }
 
     fn has_string_literal_completion_candidates(&self, ty: Type<'db>) -> bool {
@@ -7845,8 +7834,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     fn union_expected_types(&mut self, expected_types: &ExpectedTypesBuilder<'db>) {
-        self.expected_types
-            .union(self.db(), self.program_environment(), expected_types);
+        let db = self.db();
+        let env = self.program_environment();
+        if expected_types.is_empty() {
+            return;
+        }
+
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "expected types for distinct expressions are unioned independently"
+        )]
+        for (expression, ty) in &expected_types.types {
+            self.expected_types
+                .types
+                .entry(*expression)
+                .and_modify(|existing| {
+                    *existing = existing
+                        .zip(*ty)
+                        .map(|(existing, ty)| UnionType::from_two_elements(db, env, existing, ty));
+                })
+                .or_insert(*ty);
+        }
     }
 
     fn union_narrowed_types(&mut self, narrowed: Vec<(Type<'db>, Self)>) -> Type<'db> {

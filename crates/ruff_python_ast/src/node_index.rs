@@ -76,19 +76,6 @@ impl NodeIndex {
             Some(self.0.get() - 1)
         }
     }
-
-    /// Index of this node in the root AST, or of the outermost string literal
-    /// if the node belongs to a parsed string annotation.
-    pub fn root(self) -> Option<Self> {
-        let index = self.as_u32()?;
-        let offset = index & !LEVEL_MASK;
-        match sub_ast_level(index) {
-            0 => Some(self),
-            1 => Some(Self::from(offset / SUB_NODES)),
-            2 => Some(Self::from(offset / (SUB_NODES * SUB_SUB_NODES))),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Copy, Clone)]

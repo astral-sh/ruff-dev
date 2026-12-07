@@ -412,12 +412,8 @@ impl HasScopedUseId for ast::ExprRef<'_> {
 
 /// Node key that can only be constructed for expressions.
 pub(crate) mod node_key {
-    use ruff_db::parsed::ParsedModuleRef;
     use ruff_python_ast as ast;
-    use ruff_python_ast::HasNodeIndex;
-    use ruff_text_size::Ranged;
 
-    use crate::scope::NodeWithScopeKind;
     use crate::{ast_node_ref::AstNodeRef, node_key::NodeKey};
 
     #[derive(
@@ -437,27 +433,6 @@ pub(crate) mod node_key {
     impl ExpressionNodeKey {
         pub(super) fn index(self) -> ast::NodeIndex {
             self.0.index()
-        }
-
-        /// The innermost statement containing this expression within the given
-        /// enclosing scope. An expression in a lambda body, for example, has
-        /// an enclosing statement in the outer scope but none in the lambda.
-        pub fn enclosing_statement<'ast>(
-            self,
-            module: &'ast ParsedModuleRef,
-            scope: &NodeWithScopeKind,
-        ) -> Option<&'ast ast::Stmt> {
-            let range = module.get_by_index(self.index().root()?).range();
-            let covering = ast::find_node::covering_node(module.syntax().into(), range);
-            let scope_node = scope.node_index();
-            let statement = covering
-                .ancestors()
-                .take_while(|node| Some(node.node_index().load()) != scope_node)
-                .find_map(ast::AnyNodeRef::as_stmt_ref)?;
-            module
-                .get_by_index(statement.node_index().load())
-                .try_into()
-                .ok()
         }
     }
 
