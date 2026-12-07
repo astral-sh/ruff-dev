@@ -1786,7 +1786,7 @@ impl KnownClass {
     }
 }
 
-#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, heap_size=ruff_memory_usage::heap_size)]
 struct KnownClassArgument {
     #[returns(copy)]
     class: KnownClass,

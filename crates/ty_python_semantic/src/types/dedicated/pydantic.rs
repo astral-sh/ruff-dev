@@ -40,7 +40,7 @@ pub(in crate::types) fn is_private_attribute(name: &str) -> bool {
 }
 
 /// Metadata that controls Pydantic-specific model synthesis.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub(crate) struct ModelMetadata<'db> {
     #[returns(deref)]
     pub(in crate::types) field_specifiers: Box<[Type<'db>]>,

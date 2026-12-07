@@ -394,7 +394,7 @@ impl std::cmp::PartialOrd for IntLiteralType {
     }
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct StringLiteralType<'db> {
     #[returns(deref)]
     pub(crate) value: CompactString,
@@ -410,7 +410,7 @@ impl<'db> StringLiteralType<'db> {
     }
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct BytesLiteralType<'db> {
     #[returns(deref)]
     pub(crate) value: Box<[u8]>,
@@ -434,7 +434,7 @@ impl<'db> BytesLiteralType<'db> {
 ///     NO = 0
 ///     YES = 1
 /// ```
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct EnumLiteralType<'db> {
     /// The enum class this literal belongs to.
     #[returns(copy)]

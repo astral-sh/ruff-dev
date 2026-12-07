@@ -31,7 +31,7 @@ use crate::{Db, Program, ProgramEnvironment};
 
 /// A constraint can occur in many cached pairs and their derived sequents. Intern it once instead
 /// of retaining a full copy in every query key and sequent.
-#[salsa::interned(debug, heap_size = ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size = ruff_memory_usage::heap_size)]
 pub(super) struct InternedSequentConstraint<'db> {
     #[returns(copy)]
     pub(super) constraint: AtomicConstraint<'db>,

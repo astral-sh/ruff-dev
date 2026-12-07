@@ -150,7 +150,7 @@ impl From<TypeVarVariance> for VarianceTerm<'_> {
     }
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub(crate) struct VarianceSum<'db> {
     #[returns(ref)]
     terms: Box<[VarianceTerm<'db>]>,
@@ -158,7 +158,7 @@ pub(crate) struct VarianceSum<'db> {
 
 impl get_size2::GetSize for VarianceSum<'_> {}
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub(crate) struct VarianceProduct<'db> {
     #[returns(copy)]
     left: VarianceTerm<'db>,
@@ -185,7 +185,7 @@ pub(crate) enum VarianceOrigin<'db> {
 
 /// One unknown in the equation graph. Generic references use the origin's formal parameters;
 /// specialization arguments contribute separate terms instead of expanding definition bodies.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub(crate) struct VarianceVariable<'db> {
     #[returns(copy)]
     origin: VarianceOrigin<'db>,
@@ -307,7 +307,7 @@ impl<'db> VarianceVariable<'db> {
 }
 
 /// A recursive component, ordered by variable ID so every member uses the same cached solution.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct VarianceComponent<'db> {
     #[returns(ref)]
     variables: Box<[VarianceVariable<'db>]>,

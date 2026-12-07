@@ -3662,7 +3662,7 @@ fn requires_plain_object<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
 }
 
 /// The specialized argument and parameter types that affect step 5 of overload resolution.
-#[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, heap_size=ruff_memory_usage::heap_size)]
 struct OverloadFilter<'db> {
     #[returns(copy)]
     program: Program<'db>,
@@ -6239,7 +6239,7 @@ enum ParameterContextKey<'db> {
     Explicit(ExplicitParameterContext<'db>),
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct ExplicitParameterContext<'db> {
     #[returns(copy)]
     generic_context: GenericContext<'db>,
@@ -6445,7 +6445,7 @@ fn parameter_context_specialization<'db>(
 
 /// Inputs to generic inference, including the source and strength of any
 /// constraint supplied by the expected return type.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct GenericArguments<'db> {
     #[returns(copy)]
     context: GenericContext<'db>,
@@ -10083,7 +10083,7 @@ impl<'db> Binding<'db> {
         }
         // Synthesized overloads, such as those for TypedDict.get, often need the
         // same renaming at many call sites. Keep nonce selection local to the call.
-        #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+        #[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
         struct Freshening<'db> {
             #[returns(copy)]
             program: crate::Program<'db>,

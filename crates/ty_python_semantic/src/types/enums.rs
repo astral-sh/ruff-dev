@@ -310,7 +310,7 @@ pub(super) fn enum_attribute_override<'db>(
 /// `list[Literal[Node.LEAF]] | None`, the literal `Node.LEAF` carries `Node`'s `EnumClassLiteral`.
 /// Storing the value type here would give each iteration of the cycle a new `EnumClassLiteral`
 /// containing the previous one, preventing Salsa from reaching a fixed point.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct EnumClassLiteral<'db> {
     #[returns(copy)]
     pub(crate) class_literal: ClassLiteral<'db>,
@@ -706,7 +706,7 @@ impl<'db> EnumMetadata<'db> {
 ///     if color is not Color.RED:
 ///         reveal_type(color)  # Color, excluding Color.RED
 /// ```
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct EnumComplementType<'db> {
     #[returns(copy)]
     pub(crate) enum_class_literal: EnumClassLiteral<'db>,

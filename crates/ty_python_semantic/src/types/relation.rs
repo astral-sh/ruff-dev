@@ -5278,7 +5278,7 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
 
 /// Union simplification usually asks about both directions of a pair. Share the
 /// operands, but keep the answers lazy and independent, including during cycles.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct RedundancyPair<'db> {
     #[returns(copy)]
     program: Program<'db>,

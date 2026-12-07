@@ -9,7 +9,11 @@ use std::marker::PhantomData;
 
 use itertools::Itertools;
 
-use super::class::ClassInstanceFlags;
+use super::GenericAlias;
+use super::class::{
+    ClassInstanceFlags, DynamicClassLiteral, DynamicEnumLiteral, DynamicNamedTupleLiteral,
+    DynamicTypedDictLiteral, StaticClassLiteral,
+};
 use super::protocol_class::{ProtocolInterface, ProtocolInterfaceView, StructuralMemberPriority};
 use super::{
     BoundTypeVarInstance, ClassType, DivergentType, KnownClass, MaterializationKind,
@@ -1607,7 +1611,7 @@ impl<'c, 'db> DisjointnessChecker<'_, 'c, 'db> {
 }
 
 /// The class of a nominal instance whose MRO contains an explicit `Any` base.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct ExplicitAnyInstanceClass<'db> {
     #[returns(copy)]
     class: ClassType<'db>,
@@ -1620,18 +1624,73 @@ impl get_size2::GetSize for ExplicitAnyInstanceClass<'_> {}
 ///
 /// Interning the uncommon explicit-`Any` case lets this type store the additional semantic bit
 /// without increasing the size of [`Type`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+#[repr(u16)]
 enum NominalInstanceClass<'db> {
+    Generic(GenericAlias<'db>),
+    Static(StaticClassLiteral<'db>),
+    Dynamic(DynamicClassLiteral<'db>),
+    DynamicNamedTuple(DynamicNamedTupleLiteral<'db>),
+    DynamicTypedDict(DynamicTypedDictLiteral<'db>),
+    DynamicEnum(DynamicEnumLiteral<'db>),
+    InheritsFromExplicitAny(ExplicitAnyInstanceClass<'db>),
+}
+
+/// Preserve the structural hash that determines Salsa's interner shard.
+#[derive(Hash)]
+enum InstanceClass<'db> {
     Plain(ClassType<'db>),
     InheritsFromExplicitAny(ExplicitAnyInstanceClass<'db>),
 }
 
+impl std::hash::Hash for NominalInstanceClass<'_> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.view().hash(state);
+    }
+}
+
 impl<'db> NominalInstanceClass<'db> {
+    #[inline]
+    fn plain(class: ClassType<'db>) -> Self {
+        match class {
+            ClassType::Generic(value) => Self::Generic(value),
+            ClassType::NonGeneric(ClassLiteral::Static(value)) => Self::Static(value),
+            ClassType::NonGeneric(ClassLiteral::Dynamic(value)) => Self::Dynamic(value),
+            ClassType::NonGeneric(ClassLiteral::DynamicNamedTuple(value)) => {
+                Self::DynamicNamedTuple(value)
+            }
+            ClassType::NonGeneric(ClassLiteral::DynamicTypedDict(value)) => {
+                Self::DynamicTypedDict(value)
+            }
+            ClassType::NonGeneric(ClassLiteral::DynamicEnum(value)) => Self::DynamicEnum(value),
+        }
+    }
+
+    #[inline]
+    fn view(self) -> InstanceClass<'db> {
+        InstanceClass::Plain(match self {
+            Self::Generic(value) => ClassType::Generic(value),
+            Self::Static(value) => ClassType::NonGeneric(ClassLiteral::Static(value)),
+            Self::Dynamic(value) => ClassType::NonGeneric(ClassLiteral::Dynamic(value)),
+            Self::DynamicNamedTuple(value) => {
+                ClassType::NonGeneric(ClassLiteral::DynamicNamedTuple(value))
+            }
+            Self::DynamicTypedDict(value) => {
+                ClassType::NonGeneric(ClassLiteral::DynamicTypedDict(value))
+            }
+            Self::DynamicEnum(value) => ClassType::NonGeneric(ClassLiteral::DynamicEnum(value)),
+            Self::InheritsFromExplicitAny(value) => {
+                return InstanceClass::InheritsFromExplicitAny(value);
+            }
+        })
+    }
+
     fn from_class(db: &'db dyn Db, class: ClassType<'db>, flags: ClassInstanceFlags) -> Self {
         if flags.contains(ClassInstanceFlags::INHERITS_FROM_EXPLICIT_ANY) {
             Self::InheritsFromExplicitAny(ExplicitAnyInstanceClass::new(db, class))
         } else {
-            Self::Plain(class)
+            Self::plain(class)
         }
     }
 
@@ -1642,18 +1701,18 @@ impl<'db> NominalInstanceClass<'db> {
     // Most protocol member annotations take the plain-class path when checking for `Self`.
     #[inline]
     fn class(self, db: &'db dyn Db) -> ClassType<'db> {
-        match self {
-            Self::Plain(class) => class,
-            Self::InheritsFromExplicitAny(class) => class.class(db),
+        match self.view() {
+            InstanceClass::Plain(class) => class,
+            InstanceClass::InheritsFromExplicitAny(class) => class.class(db),
         }
     }
 
     fn with_class(self, db: &'db dyn Db, class: ClassType<'db>) -> Self {
         match self {
-            Self::Plain(_) => Self::Plain(class),
             Self::InheritsFromExplicitAny(_) => {
                 Self::InheritsFromExplicitAny(ExplicitAnyInstanceClass::new(db, class))
             }
+            _ => Self::plain(class),
         }
     }
 }
@@ -1662,6 +1721,7 @@ impl<'db> NominalInstanceClass<'db> {
 /// avoid having to materialize the [`ClassType`] for tuple instances where it would be unnecessary
 /// (this is somewhat expensive!).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+#[repr(u16)]
 enum NominalInstanceInner<'db> {
     /// An instance of `object`.
     ///
@@ -1796,7 +1856,7 @@ impl<'db> ProtocolInstanceType<'db> {
         db: &'db dyn Db,
     ) -> Option<NominalInstanceType<'db>> {
         self.class_origin(db).map(|origin| {
-            NominalInstanceType(NominalInstanceInner::NonTuple(NominalInstanceClass::Plain(
+            NominalInstanceType(NominalInstanceInner::NonTuple(NominalInstanceClass::plain(
                 *origin,
             )))
         })
@@ -2126,7 +2186,7 @@ impl<'db> VarianceInferable<'db> for ProtocolInstanceType<'db> {
 }
 
 /// A class-backed protocol materialization whose member requirements remain lazy.
-#[salsa::interned(debug, heap_size = ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size = ruff_memory_usage::heap_size)]
 pub(super) struct MaterializedProtocolType<'db> {
     #[returns(copy)]
     pub(super) origin: ProtocolClass<'db>,

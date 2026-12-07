@@ -816,7 +816,7 @@ pub(super) enum InferExpression<'db> {
     WithContext(ExpressionWithContext<'db>),
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub(super) struct ExpressionWithContext<'db> {
     #[returns(copy)]
     expression: Expression<'db>,
@@ -855,7 +855,7 @@ pub(super) enum InferScope<'db> {
     WithContext(ScopeWithContext<'db>),
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub(super) struct ScopeWithContext<'db> {
     #[returns(copy)]
     scope: ScopeId<'db>,

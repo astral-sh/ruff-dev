@@ -894,7 +894,7 @@ impl AttributeKind {
 /// Member lookup carries this compact context through unions and fallbacks. Expression inference
 /// reconstructs the concrete [`CallError`] if the invalid access remains after applying lookup
 /// fallbacks and local assignment information.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct DescriptorGetCallContext<'db> {
     #[returns(copy)]
     descriptor_type: Type<'db>,
@@ -987,7 +987,7 @@ enum MemberLookupErrorKind<'db> {
 }
 
 /// A failed member lookup together with the member used to recover from the error.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct MemberLookupError<'db> {
     #[returns(copy)]
     fallback_member: ResolvedMember<'db>,
@@ -1128,7 +1128,7 @@ enum ResolvedMember<'db> {
 }
 
 /// Only members with deprecated property accessors need this additional storage.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct DeprecatedMember<'db> {
     #[returns(copy)]
     member: PlaceAndQualifiers<'db>,
@@ -1140,7 +1140,7 @@ impl get_size2::GetSize for DeprecatedMember<'_> {}
 
 /// Deprecated property accessors retained independently of descriptor types. Distinct property
 /// objects are disjoint types, but either can implement an attribute on an intersection.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct PropertyDeprecations<'db> {
     #[returns(ref)]
     getters: Box<[OverloadLiteral<'db>]>,
@@ -1513,7 +1513,7 @@ impl Default for MemberLookupPolicy {
 }
 
 /// The common key for class-member and instance-member lookup.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct MemberLookupKey<'db> {
     #[returns(copy)]
     program: Program<'db>,
@@ -1708,7 +1708,7 @@ pub struct PropertyAccessorDefinitions<'db> {
 }
 
 /// Represents a property with known accessors and the standard descriptor behavior.
-#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct PropertyInstanceType<'db> {
     #[returns(copy)]
     pub getter: Option<Type<'db>>,
@@ -2103,7 +2103,7 @@ impl From<DataclassTransformerFlags> for DataclassFlags {
 /// Metadata for a dataclass. Stored inside a `Type::DataclassDecorator(…)`
 /// instance that we use as the return type of a `dataclasses.dataclass` and
 /// dataclass-transformer decorator calls.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct DataclassParams<'db> {
     #[returns(copy)]
     flags: DataclassFlags,
@@ -2166,9 +2166,53 @@ fn normalize_field_specifiers<'db>(
         .collect()
 }
 
+/// A two-byte-aligned Salsa handle for nested class types. Keeping each of
+/// the class, protocol, and dynamic payloads within ten bytes leaves room
+/// for their enclosing tags in a sixteen-byte Type.
+#[repr(Rust, packed(2))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CompactId(std::num::NonZeroU64);
+
+impl salsa::plumbing::AsId for CompactId {
+    #[inline]
+    #[expect(unsafe_code)]
+    fn as_id(&self) -> salsa::Id {
+        // SAFETY: from_id is the only constructor and stores the unmodified
+        // bits of a valid ID, including its generation.
+        unsafe { salsa::Id::from_bits_unchecked(self.0.get()) }
+    }
+}
+
+impl salsa::plumbing::FromId for CompactId {
+    #[inline]
+    fn from_id(id: salsa::Id) -> Self {
+        Self(std::num::NonZeroU64::new(id.as_bits()).expect("nonzero Salsa ID"))
+    }
+}
+
+impl std::fmt::Debug for CompactId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&salsa::plumbing::AsId::as_id(self), f)
+    }
+}
+
+impl PartialOrd for CompactId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompactId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use salsa::plumbing::AsId;
+        self.as_id().cmp(&other.as_id())
+    }
+}
+
 /// Representation of a type: a set of possible values at runtime.
 ///
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+#[repr(u32)]
 pub enum Type<'db> {
     /// The dynamic type: a statically unknown set of values
     Dynamic(DynamicType<'db>),
@@ -2445,7 +2489,7 @@ impl<T> InstanceProjection<T> {
 }
 
 /// An ordered pair of types and the program in which they are interpreted.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 struct TypePair<'db> {
     #[returns(copy)]
     program: Program<'db>,
@@ -4979,7 +5023,7 @@ impl<'db> Type<'db> {
         }
 
         // A dedicated key keeps Salsa's memo slot off ordinary member lookups.
-        #[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
+        #[salsa::interned(id = crate::types::CompactId, heap_size=ruff_memory_usage::heap_size)]
         struct MetaclassMemberKey<'db> {
             #[returns(copy)]
             program: Program<'db>,
@@ -12945,7 +12989,7 @@ impl<'db> AwaitError<'db> {
     }
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct ModuleLiteralType<'db> {
     /// The imported module.
     #[returns(copy)]
@@ -13230,7 +13274,7 @@ pub(super) struct MetaclassTransformInfo<'db> {
     from_explicit_metaclass: bool,
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct TypeIsType<'db> {
     #[returns(copy)]
     type_argument: Type<'db>,
@@ -13373,7 +13417,7 @@ impl<'db> VarianceInferable<'db> for TypeIsType<'db> {
     }
 }
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct TypeGuardType<'db> {
     #[returns(copy)]
     return_type: Type<'db>,

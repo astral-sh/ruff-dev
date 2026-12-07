@@ -18,7 +18,7 @@ use ty_python_core::definition::Definition;
 use ty_python_core::scope::ScopeId;
 
 /// Functional enum namespace captured from the call site.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct EnumSpec<'db> {
     #[returns(deref)]
     pub(crate) members: Box<[(Name, Type<'db>)]>,
@@ -104,7 +104,7 @@ impl<'db> DynamicEnumAnchor<'db> {
 }
 
 /// A class created via the functional enum syntax, e.g. `Enum("Color", "RED GREEN BLUE")`.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct DynamicEnumLiteral<'db> {
     #[returns(ref)]
     pub name: Name,
