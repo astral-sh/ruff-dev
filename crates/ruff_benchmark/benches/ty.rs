@@ -22,7 +22,7 @@ use ty_project::metadata::options::{AnalysisOptions, EnvironmentOptions, Options
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
 use ty_project::watch::{ChangeEvent, ChangedKind};
-use ty_project::{CheckMode, Db, ProjectDatabase, ProjectMetadata};
+use ty_project::{CheckMode, Db, OneShotOptions, ProjectDatabase, ProjectMetadata};
 use ty_python_semantic::lint::Level;
 
 mod ty_shared;
@@ -3560,22 +3560,28 @@ impl<'a> PreparedProject<'a> {
             ..Options::default()
         });
 
-        let mut db = ProjectDatabase::fallible(metadata, system).unwrap();
-
-        db.project().set_included_paths(
-            &mut db,
-            self.project
-                .check_paths()
-                .iter()
-                .map(|path| SystemPathBuf::from(*path))
-                .collect(),
-        );
+        let included_paths = self
+            .project
+            .check_paths()
+            .iter()
+            .map(|path| SystemPathBuf::from(*path))
+            .collect();
 
         if matches!(variant, ProjectVariant::FrozenInputs) {
-            db.freeze();
+            ProjectDatabase::one_shot(
+                metadata,
+                system,
+                OneShotOptions {
+                    included_paths,
+                    ..OneShotOptions::default()
+                },
+            )
+            .unwrap()
+        } else {
+            let mut db = ProjectDatabase::fallible(metadata, system).unwrap();
+            db.project().set_included_paths(&mut db, included_paths);
+            db
         }
-
-        db
     }
 }
 

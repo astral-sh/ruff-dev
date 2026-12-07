@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use dashmap::mapref::entry::Entry;
 pub use directory::{
@@ -66,7 +65,7 @@ pub struct Files {
 #[derive(Default)]
 struct FilesInner {
     /// Whether inputs on newly created files should be frozen.
-    frozen: AtomicBool,
+    frozen: bool,
 
     /// Lookup table that maps [`SystemPathBuf`]s to salsa interned [`File`] instances.
     ///
@@ -85,22 +84,23 @@ struct FilesInner {
 }
 
 impl Files {
-    /// Freezes all inputs on files created from now on.
-    ///
-    /// Existing files retain their current durability. Callers should therefore call this before
-    /// discovering any files if they need the freeze to apply to the entire project.
-    pub fn freeze(&self) {
-        self.inner.frozen.store(true, Ordering::Relaxed);
+    /// Creates a registry in which every file input is immutable.
+    pub fn frozen() -> Self {
+        Self {
+            inner: Arc::new(FilesInner {
+                frozen: true,
+                ..FilesInner::default()
+            }),
+        }
     }
 
-    /// Whether any system file (including virtual and missing files) has been registered.
-    /// Those inputs keep their durability across [`Self::freeze`].
-    pub fn has_system_files(&self) -> bool {
-        !self.inner.system_by_path.is_empty() || !self.inner.system_virtual_by_path.is_empty()
+    /// Whether all file inputs have never-changing durability.
+    pub fn is_frozen(&self) -> bool {
+        self.inner.frozen
     }
 
     fn input_durability(&self, default: Durability) -> Durability {
-        if self.inner.frozen.load(Ordering::Relaxed) {
+        if self.is_frozen() {
             Durability::NEVER_CHANGE
         } else {
             default
@@ -735,7 +735,7 @@ mod tests {
 
     use crate::Db as _;
     use crate::file_revision::FileRevision;
-    use crate::files::{File, FileError, system_path_to_file, vendored_path_to_file};
+    use crate::files::{File, FileError, Files, system_path_to_file, vendored_path_to_file};
     use crate::source::source_text;
     use crate::system::{DbWithWritableSystem as _, SystemPath};
     use crate::tests::TestDb;
@@ -795,8 +795,8 @@ mod tests {
     #[should_panic]
     fn freeze_applies_to_new_file_overrides() {
         let mut db = TestDb::new();
+        db.files = Files::frozen();
         db.write_file("test.py", "x = 1").unwrap();
-        db.files().freeze();
 
         let file = system_path_to_file(&db, "test.py").unwrap();
         let source = source_text(&db, file);
@@ -804,13 +804,10 @@ mod tests {
     }
 
     #[test]
-    fn freeze_does_not_change_existing_files() {
+    fn default_files_allow_source_overrides() {
         let mut db = TestDb::new();
         db.write_file("test.py", "x = 1").unwrap();
-
         let file = system_path_to_file(&db, "test.py").unwrap();
-        db.files().freeze();
-
         let source = source_text(&db, file);
         file.set_source_text_override(&mut db)
             .to(Some(source.clone()));

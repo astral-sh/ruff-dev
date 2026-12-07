@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashSet};
-use salsa::{Durability, Setter};
+use salsa::Setter;
 
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::File;
@@ -56,21 +56,6 @@ impl IndexedFiles {
 
     pub(super) fn is_lazy(&self) -> bool {
         matches!(*self.state.lock(), State::Lazy)
-    }
-
-    /// Permanently freezes the project's file-set input without cloning the indexed files.
-    pub(super) fn freeze(db: &mut dyn Db, project: Project) {
-        let state = {
-            let files = project.file_set(db);
-            std::mem::replace(&mut *files.state.lock(), State::Lazy)
-        };
-
-        project
-            .set_file_set(db)
-            .with_durability(Durability::NEVER_CHANGE)
-            .to(Self {
-                state: Mutex::new(state),
-            });
     }
 
     /// Returns a mutable view on the index that allows cheap in-place mutations.

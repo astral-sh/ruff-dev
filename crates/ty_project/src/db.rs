@@ -1,7 +1,7 @@
 use std::fmt::Formatter;
 use std::panic::RefUnwindSafe;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::{cmp, fmt};
 
 pub use self::changes::ChangeResult;
@@ -14,7 +14,7 @@ use get_size2::StandardTracker;
 use ruff_db::Db as SourceDb;
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::{File, Files};
-use ruff_db::system::{DbWithWritableSystem, System, SystemPath, WritableSystem};
+use ruff_db::system::{DbWithWritableSystem, System, SystemPath, SystemPathBuf, WritableSystem};
 use ruff_db::vendored::VendoredFileSystem;
 use salsa::{Database, Event, Setter};
 use ty_module_resolver::system_module_search_paths;
@@ -95,6 +95,14 @@ fn is_open_file_impl(db: &dyn Db, file: File) -> bool {
     db.project().open_files(db).contains(&file)
 }
 
+/// Check settings that must be set before a one-shot database freezes its inputs.
+#[derive(Default)]
+pub struct OneShotOptions {
+    pub included_paths: Vec<SystemPathBuf>,
+    pub verbose: bool,
+    pub force_exclude: bool,
+}
+
 #[salsa::db]
 #[derive(Clone)]
 pub struct ProjectDatabase {
@@ -110,8 +118,6 @@ pub struct ProjectDatabase {
     project: Option<Project>,
     /// Shared across snapshots and full walks because the database can reuse cached checks.
     has_completed_full_check: Arc<AtomicBool>,
-    /// The first semantic index, or freezing before it, fixes the mode for all snapshots.
-    one_shot_check: Arc<OnceLock<bool>>,
     files: Files,
     uv_environments: UvEnvironments,
 
@@ -132,7 +138,7 @@ impl ProjectDatabase {
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
     {
-        Self::new(project_metadata, system, &FallibleStrategy)
+        Self::new(project_metadata, system, &FallibleStrategy, None)
     }
 
     /// Creates a new database, substituting default values for any misconfigured settings.
@@ -140,25 +146,23 @@ impl ProjectDatabase {
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
     {
-        let Ok(db) = Self::new(project_metadata, system, &UseDefaultStrategy);
+        let Ok(db) = Self::new(project_metadata, system, &UseDefaultStrategy, None);
         db
     }
 
-    /// Permanently freezes the most heavily read inputs that are immutable during a one-shot check.
+    /// Creates a database for a single check. Files and project settings are
+    /// immutable, so scopes can share their completed semantic index.
     ///
-    /// This is intentionally not exhaustive. It includes the program, the most heavily
-    /// read immutable [`Project`] inputs, and every field on files created after this call. Existing
-    /// files retain their durability. This must not be used by incremental consumers or checks that
-    /// apply fixes.
-    ///
-    /// Initial script synchronization only updates `ScriptEnvironment` inputs, which remain mutable.
-    pub fn freeze(&mut self) {
-        self.project().freeze(self);
-        self.files.freeze();
-        // Files discovered before freezing can still be edited. Share an index with
-        // its scopes only if all source inputs were frozen at creation.
-        self.one_shot_check
-            .get_or_init(|| !self.files.has_system_files());
+    /// Incremental checks and checks that apply fixes must use [`Self::fallible`].
+    pub fn one_shot<S>(
+        project_metadata: ProjectMetadata,
+        system: S,
+        options: OneShotOptions,
+    ) -> anyhow::Result<Self>
+    where
+        S: System + 'static + Send + Sync + RefUnwindSafe,
+    {
+        Self::new(project_metadata, system, &FallibleStrategy, Some(options))
     }
 
     /// Permanently marks the project as never having open files.
@@ -177,6 +181,7 @@ impl ProjectDatabase {
         project_metadata: ProjectMetadata,
         system: S,
         strategy: &Strategy,
+        one_shot: Option<OneShotOptions>,
     ) -> Result<Self, Strategy::Error<anyhow::Error>>
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
@@ -184,7 +189,6 @@ impl ProjectDatabase {
         let mut db = Self {
             project: None,
             has_completed_full_check: Arc::new(AtomicBool::new(false)),
-            one_shot_check: Arc::default(),
             storage: salsa::Storage::new(if tracing::enabled!(tracing::Level::TRACE) {
                 Some(Box::new({
                     move |event: Event| {
@@ -198,7 +202,12 @@ impl ProjectDatabase {
             } else {
                 None
             }),
-            files: Files::default(),
+            // Settings diagnostics can register configuration files before we create the project.
+            files: if one_shot.is_some() {
+                Files::frozen()
+            } else {
+                Files::default()
+            },
             uv_environments: UvEnvironments::default(),
             system: Arc::new(system),
         };
@@ -236,6 +245,7 @@ impl ProjectDatabase {
             settings,
             program_settings,
             settings_diagnostics,
+            one_shot,
         ));
 
         Ok(db)
@@ -687,7 +697,7 @@ impl SemanticDb for ProjectDatabase {
 #[salsa::db]
 impl ty_python_core::Db for ProjectDatabase {
     fn is_one_shot(&self) -> bool {
-        *self.one_shot_check.get_or_init(|| false)
+        self.files.is_frozen()
     }
 
     fn should_check_file(&self, file: File) -> bool {
@@ -840,6 +850,7 @@ pub(crate) mod testing {
                 settings,
                 program_settings,
                 settings_diagnostics,
+                None,
             );
             db.project = Some(project);
             db
@@ -987,6 +998,7 @@ mod tests {
     use ruff_db::system::{DbWithWritableSystem as _, SystemPathBuf, TestSystem};
     use ruff_db::testing::assert_function_query_was_not_run_by_name;
     use ruff_python_trivia::textwrap::dedent;
+    use salsa::Setter;
     use salsa::plumbing::current_revision;
     use ty_module_resolver::list_modules;
     use ty_python_semantic::Db as _;
@@ -1115,29 +1127,22 @@ mod tests {
     }
 
     #[test]
-    fn freezing_after_indexing_preserves_scope_identity() -> anyhow::Result<()> {
-        use salsa::plumbing::AsId;
-        use ty_python_core::global_scope;
-
+    #[should_panic(expected = "never-changing inputs cannot be mutated")]
+    fn one_shot_freezes_files_registered_by_settings_diagnostics() {
         let system = TestSystem::default();
-        let fs = system.memory_file_system().clone();
         let root = SystemPathBuf::from("/project");
-        let path = root.join("main.py");
-        fs.write_file_all(&path, "x = 1")?;
-        let metadata = ProjectMetadata::discover(&root, &system)?;
-        let mut db = ProjectDatabase::fallible(metadata, system)?;
-        let file = system_path_to_file(&db, &path)?;
-        let before = {
-            let snapshot = db.clone();
-            global_scope(&snapshot, snapshot.program_file(file)).as_id()
-        };
+        let config = root.join("ty.toml");
+        system
+            .memory_file_system()
+            .write_file_all(&config, "[src]\ninclude = []")
+            .unwrap();
+        let metadata = ProjectMetadata::from_config_file(config.clone(), &root, &system).unwrap();
+        let mut db = ProjectDatabase::one_shot(metadata, system, Default::default()).unwrap();
 
-        fs.write_file_all(&path, "x = 2")?;
-        db.apply_changes(&[ChangeEvent::file_content_changed(path)]);
-        db.freeze();
-
-        assert_eq!(before, global_scope(&db, db.program_file(file)).as_id());
-        Ok(())
+        let file = db.files().try_system(&db, &config).unwrap();
+        assert_eq!(db.project().check_settings(&db).len(), 1);
+        assert!(ty_python_core::Db::is_one_shot(&db));
+        file.set_source_text_override(&mut db).to(None);
     }
 
     #[test]
@@ -1149,12 +1154,31 @@ mod tests {
             .write_file_all(project.join("main.py"), "x: int = 'not an int'")?;
 
         let metadata = ProjectMetadata::discover(&project, &system)?;
-        let mut db = ProjectDatabase::fallible(metadata, system)?;
-        db.freeze();
+        let db = ProjectDatabase::one_shot(metadata, system, Default::default())?;
 
+        assert!(ty_python_core::Db::is_one_shot(&db));
         assert_eq!(db.check().len(), 1);
 
         Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "never-changing inputs cannot be mutated")]
+    fn one_shot_check_freezes_open_files() {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/project");
+        let path = root.join("main.py");
+        system
+            .memory_file_system()
+            .write_file_all(&path, "x = 1")
+            .unwrap();
+
+        let metadata = ProjectMetadata::discover(&root, &system).unwrap();
+        let mut db = ProjectDatabase::one_shot(metadata, system, Default::default()).unwrap();
+
+        let file = system_path_to_file(&db, path).unwrap();
+        db.project()
+            .set_open_files(&mut db, [file].into_iter().collect());
     }
 
     #[test]

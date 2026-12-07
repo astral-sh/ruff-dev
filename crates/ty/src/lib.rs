@@ -37,7 +37,7 @@ use ty_project::{
     ChangeResult, CollectReporter, Db, ProgressReporter, Project, ScriptEnvironmentAvailability,
     UseUv, UvSyncProgress, UvWorkspace, watch,
 };
-use ty_project::{ProjectDatabase, ProjectMetadata, ProjectReloadResult};
+use ty_project::{OneShotOptions, ProjectDatabase, ProjectMetadata, ProjectReloadResult};
 use ty_python_semantic::{
     FixAllResult, FixProgress, fix_all_diagnostics, suppress_all_diagnostics,
 };
@@ -196,42 +196,48 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         project_metadata.apply_uv_workspace(&system, workspace)?;
     }
 
-    let mut db = ProjectDatabase::fallible(project_metadata, system)?;
-    let project = db.project();
+    // Baseline updates write their output after checking. Watch and fix modes change
+    // inputs, and memory reports measure the database with dependency tracking enabled.
+    let freeze_inputs = match mode {
+        MainLoopMode::Check | MainLoopMode::UpdateBaseline => !watch && memory_report.is_none(),
+        MainLoopMode::Fix(_) => false,
+    };
+    let verbose = verbosity >= VerbosityLevel::Verbose;
+    let mut db = if freeze_inputs {
+        ProjectDatabase::one_shot(
+            project_metadata,
+            system,
+            OneShotOptions {
+                included_paths: check_paths,
+                verbose,
+                force_exclude,
+            },
+        )?
+    } else {
+        let mut db = ProjectDatabase::fallible(project_metadata, system)?;
+        let project = db.project();
+        project.set_verbose(&mut db, verbose);
+        project.set_force_exclude(&mut db, force_exclude);
+        if !check_paths.is_empty() {
+            project.set_included_paths(&mut db, check_paths);
+        }
+        // The CLI never opens files, even when the other inputs remain mutable.
+        db.freeze_open_files();
+        db
+    };
 
-    if matches!(mode, MainLoopMode::UpdateBaseline) && project.settings(&db).baseline().is_none() {
+    if matches!(mode, MainLoopMode::UpdateBaseline)
+        && db.project().settings(&db).baseline().is_none()
+    {
         return Err(anyhow!(
             "`--update-baseline` requires a baseline path from `--baseline` or configuration"
         ));
-    }
-
-    project.set_verbose(&mut db, verbosity >= VerbosityLevel::Verbose);
-    project.set_force_exclude(&mut db, force_exclude);
-
-    if !check_paths.is_empty() {
-        project.set_included_paths(&mut db, check_paths);
     }
 
     // Eviction can be disabled for a short-lived database even if its inputs
     // can still change.
     if !watch {
         ruff_db::disable_eviction(&mut db);
-    }
-
-    // The CLI never opens files, so this is safe even where the freeze below isn't
-    db.freeze_open_files();
-
-    // A one-shot check never mutates these heavily read inputs, so freezing them avoids recording
-    // unnecessary Salsa dependencies. Baseline updates write the output only after checking and
-    // never feed it back to the database. Watch mode updates inputs incrementally, fix modes apply
-    // source-text overrides, and memory reports measure the database without this optimization, so
-    // they must keep the inputs mutable.
-    let freeze_inputs = match mode {
-        MainLoopMode::Check | MainLoopMode::UpdateBaseline => !watch && memory_report.is_none(),
-        MainLoopMode::Fix(_) => false,
-    };
-    if freeze_inputs {
-        db.freeze();
     }
 
     let (main_loop, main_loop_cancellation_token) = MainLoop::new(mode, printer, progress);

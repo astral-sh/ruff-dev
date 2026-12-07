@@ -9,7 +9,7 @@ use crate::script::Script;
 use crate::walk::{ProjectFilesFilter, ProjectFilesWalker};
 #[cfg(feature = "testing")]
 pub use db::testing::TestDb;
-pub use db::{ChangeResult, CheckMode, Db, ProjectDatabase, SalsaMemoryDump};
+pub use db::{ChangeResult, CheckMode, Db, OneShotOptions, ProjectDatabase, SalsaMemoryDump};
 use files::{Index, Indexed, IndexedFiles};
 
 use metadata::settings::Settings;
@@ -219,57 +219,30 @@ impl Project {
         settings: Settings,
         program_settings: ProgramSettings,
         settings_diagnostics: Vec<OptionDiagnostic>,
+        one_shot: Option<OneShotOptions>,
     ) -> Self {
         program_settings.search_paths.try_register_static_roots(db);
 
-        Project::builder(
+        let builder = Project::builder(
             Box::new(metadata),
             Box::new(settings),
             program_settings,
             settings_diagnostics,
-        )
-        .durability(Durability::MEDIUM)
-        .open_fileset_durability(Durability::LOW)
-        .file_set_durability(Durability::LOW)
-        .new(db)
-    }
-
-    /// Permanently freezes the most heavily read immutable project and program inputs.
-    ///
-    /// This is intentionally not exhaustive.
-    fn freeze(self, db: &mut dyn Db) {
-        let durability = Durability::NEVER_CHANGE;
-        let program_settings = self.program_settings(db).clone();
-        let metadata = Box::new(self.metadata(db).clone());
-        let settings = Box::new(self.settings(db).clone());
-        let included_paths = self.included_paths_list(db).to_vec();
-        let check_mode = self.check_mode(db);
-        let verbose = self.verbose_flag(db);
-        let force_exclude = self.force_exclude_flag(db);
-
-        self.set_metadata(db)
-            .with_durability(durability)
-            .to(metadata);
-        self.set_settings(db)
-            .with_durability(durability)
-            .to(settings);
-        self.set_program_settings(db)
-            .with_durability(durability)
-            .to(program_settings);
-        self.set_included_paths_list(db)
-            .with_durability(durability)
-            .to(included_paths);
-        self.set_check_mode(db)
-            .with_durability(durability)
-            .to(check_mode);
-        self.set_verbose_flag(db)
-            .with_durability(durability)
-            .to(verbose);
-        self.set_force_exclude_flag(db)
-            .with_durability(durability)
-            .to(force_exclude);
-
-        IndexedFiles::freeze(db, self);
+        );
+        if let Some(options) = one_shot {
+            builder
+                .included_paths_list(options.included_paths)
+                .verbose_flag(options.verbose)
+                .force_exclude_flag(options.force_exclude)
+                .durability(Durability::NEVER_CHANGE)
+                .new(db)
+        } else {
+            builder
+                .durability(Durability::MEDIUM)
+                .open_fileset_durability(Durability::LOW)
+                .file_set_durability(Durability::LOW)
+                .new(db)
+        }
     }
 
     #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]

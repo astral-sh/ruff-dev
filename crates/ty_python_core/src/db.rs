@@ -7,10 +7,10 @@ use crate::program::{Program, ProgramSettings};
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
 pub trait Db: ModuleResolverDb {
-    /// Whether this database has been reserved for a single check.
+    /// Whether a completed semantic index can be reused for the lifetime of the database.
     ///
-    /// When enabled, an index can publish its contents to its scope identities.
-    /// Incremental consumers rely on those identities surviving subsequent edits.
+    /// This must stay fixed from the first index onward. When enabled, indexes can
+    /// publish their contents to their scope identities and bypass tracked reads.
     fn is_one_shot(&self) -> bool {
         false
     }
