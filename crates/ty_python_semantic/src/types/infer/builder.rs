@@ -6392,20 +6392,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             None
         };
 
-        let is_compatible_target = |target| {
-            bindings.satisfies(|overload| {
-                let inferable = overload
-                    .signature
-                    .generic_context
-                    .map(|generic_context| generic_context.inferable_typevars(db))
-                    .unwrap_or(TypeVarSet::None);
-
-                overload
-                    .return_ty
-                    .when_assignable_to_owned(db, env, target, inferable)
-                    .query(|_, when| !when.is_never_satisfied(db, env, inferable))
-            })
-        };
+        // Annotated assignments can use failed attempts as evidence to widen a result.
+        // In inferred contexts the result only needs to match the full expected type.
+        let probe_budget = LazyCell::new(|| {
+            if narrow_targets.len() > 1
+                && !should_retry_union
+                && !call_expression_tcx.is_inferred()
+                && generic_arguments.is_empty()
+                && !ast_arguments.clone().any(ArgOrKeyword::is_variadic)
+            {
+                bindings.narrowing_probe_budget(db, env)
+            } else {
+                0
+            }
+        });
+        let mut probe = None;
 
         let mut try_infer = |target_ty| {
             let mut speculative_builder = self.speculate();
@@ -6453,6 +6454,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 target_ty
             };
 
+            let mut is_compatible_target = |target| {
+                bindings.is_compatible_target(
+                    db,
+                    env,
+                    &constraints,
+                    call_expression_tcx.with_expected_type(Some(target)),
+                    &self.dataclass_field_specifiers,
+                    &mut probe,
+                )
+            };
+
             // If there is a possibility that we will retry inference against the full declared
             // union, we must attempt to narrow to all eligible members whenever the call's return
             // type is compatible with the full union.
@@ -6491,6 +6503,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             if return_ty.is_assignable_to(db, env, compatible_ty) {
                 // Successfully inferred a result compatible with the type context.
                 return Some(attempt);
+            }
+
+            // This attempt checked every alternative and still failed to narrow.
+            // Reuse its arguments for at most as many individual checks on later
+            // targets, so inconclusive probes cost at most one extra check per
+            // alternative of a failed attempt.
+            if *probe_budget > 0 {
+                probe = Some((attempt.1, *probe_budget));
             }
 
             // If we fail to narrow to the chosen union member but the resulting type is assignable

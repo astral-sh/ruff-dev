@@ -2490,6 +2490,53 @@ x2: tuple[list[str] | list[int]] = wrap_tuple((
 ))
 ```
 
+## Narrowing generic calls on a union of receivers
+
+Each receiver determines its own specialization of `read`. The declared type must accommodate both
+results, even when they match different members of the union.
+
+```py
+class Reader[T]:
+    _items: tuple[T, ...]
+
+    def read[U](self: "Reader[U]", index: int, fallback: object = None) -> U:
+        return self._items[index]
+
+def _(reader: Reader[int] | Reader[str]) -> int | bytes:
+    item: int | str | bytes
+    item = reader.read(0)
+    reveal_type(item)  # revealed: int | str
+    return reader.read(0)  # error: [invalid-explicit-return]
+```
+
+When the second reader gets its result from the expected type, `int` works for both readers. Trying
+`str` produces `int | str`, which prompts an annotated assignment to retry with the full union.
+
+```py
+class ContextualReader:
+    def read[T](self, index: int, fallback: list[T] | None = None) -> T:
+        raise NotImplementedError
+
+def _(reader: Reader[int] | ContextualReader):
+    selected: str | int
+    selected = reader.read(0)
+    reveal_type(selected)  # revealed: int
+
+    item: int | str = reader.read(0)
+    reveal_type(item)  # revealed: int | str
+```
+
+When a fallback list is supplied, its element type depends on the expected result. Each attempt
+infers the empty list in its own context, so trying `str` first still allows `list[int]` when trying
+`int`.
+
+```py
+def _(reader: Reader[int] | ContextualReader):
+    selected: str | int
+    selected = reader.read(0, [])
+    reveal_type(selected)  # revealed: int
+```
+
 ## Narrowing generic calls with gradual types
 
 When inferring a generic call with gradual arguments, we avoid inferring overly narrow results that

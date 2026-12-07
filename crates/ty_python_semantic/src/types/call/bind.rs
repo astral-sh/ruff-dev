@@ -518,6 +518,12 @@ impl<'db> BindingsElement<'db> {
         self.items.iter_mut().map(CallableItem::callable_mut)
     }
 
+    fn satisfies(&self, f: impl Fn(&Binding<'db>) -> bool) -> bool {
+        self.callables()
+            .flat_map(CallableBinding::matching_overloads)
+            .any(|(_, overload)| f(overload))
+    }
+
     /// Returns true if this element is an intersection of multiple callables.
     fn is_intersection(&self) -> bool {
         self.items.len() > 1
@@ -1205,12 +1211,125 @@ impl<'db> Bindings<'db> {
     /// Returns `true` if every element of the union contains an intersection element with a matching
     /// overload that satisfies the provided closure, or `false` otherwise.
     pub(crate) fn satisfies(&self, f: impl Fn(&Binding<'db>) -> bool) -> bool {
-        self.elements.iter().all(|element| {
-            element
-                .callables()
-                .flat_map(CallableBinding::matching_overloads)
-                .any(|(_, overload)| f(overload))
-        })
+        self.elements.iter().all(|element| element.satisfies(&f))
+    }
+
+    /// How many callable alternatives can be checked with arguments from a previous attempt?
+    /// For a single signature with fixed parameter types, inferring the arguments against
+    /// another expected return type gives the same argument types.
+    pub(crate) fn narrowing_probe_budget(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> usize {
+        if self.elements.len() < 2 {
+            return 0;
+        }
+        for element in &self.elements {
+            let [CallableItem::Regular(binding)] = element.items.as_slice() else {
+                return 0;
+            };
+            if !matches!(
+                binding.callable_type,
+                Type::BoundMethod(_) | Type::FunctionLiteral(_) | Type::Callable(_)
+            ) {
+                return 0;
+            }
+            let [overload] = binding.overloads() else {
+                return 0;
+            };
+            // The bound receiver's type is already known. Only arguments inferred at
+            // the call site need the same parameter contexts for every attempt.
+            let receiver_offset = usize::from(binding.bound_type.is_some());
+            for matched in overload.argument_matches().iter().skip(receiver_offset) {
+                let [parameter] = matched.parameters.as_slice() else {
+                    return 0;
+                };
+                let annotation = overload.signature.parameters()[parameter.index].annotated_type();
+                let (free, skipped_lazy) = annotation.free_typevars(db, env);
+                if parameter.expected_type.is_some() || free != TypeVarSet::None || skipped_lazy {
+                    return 0;
+                }
+            }
+        }
+        self.elements.len()
+    }
+
+    /// Whether checking the call may produce a result compatible with the expected type.
+    /// When available, use previously inferred arguments to check one alternative at
+    /// a time. A result incompatible by class ancestry can rule out the whole attempt.
+    pub(crate) fn is_compatible_target(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        constraints: &ConstraintSetBuilder<'db>,
+        tcx: TypeContext<'db>,
+        field_specifiers: &[Type<'db>],
+        probe: &mut Option<(CallArguments<'_, 'db>, usize)>,
+    ) -> bool {
+        let Some(target) = tcx.expected_type() else {
+            return true;
+        };
+        let accepts_return = |overload: &Binding<'db>| {
+            let inferable = overload
+                .signature
+                .generic_context
+                .map(|generic_context| generic_context.inferable_typevars(db))
+                .unwrap_or(TypeVarSet::None);
+
+            overload
+                .return_ty
+                .when_assignable_to_owned(db, env, target, inferable)
+                .query(|_, when| !when.is_never_satisfied(db, env, inferable))
+        };
+
+        // Combining the results can remove a subtype that fails a structural check
+        // within a type argument. Use class ancestry only for ordinary class targets.
+        if let Some((arguments, remaining)) = probe
+            && *remaining > 0
+            && let Some(instance) = target.as_nominal_instance()
+            && instance
+                .ordinary_class(db)
+                .is_some_and(|class| !class.is_generic())
+        {
+            for element in &self.elements {
+                if !element.satisfies(accepts_return) {
+                    return false;
+                }
+                if *remaining == 0 {
+                    continue;
+                }
+                *remaining -= 1;
+                let mut alternative = Self {
+                    elements: vec![element.clone()],
+                    ..*self
+                };
+                if alternative
+                    .check_types_impl(
+                        db,
+                        env,
+                        constraints,
+                        arguments,
+                        tcx,
+                        field_specifiers,
+                        CheckTypesMode::Finalize,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                let result = alternative.return_type(db, env);
+                if result
+                    .as_nominal_instance()
+                    .is_some_and(|ty| ty.has_unrelated_class(db, instance))
+                    && !result.is_assignable_to(db, env, target)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        self.satisfies(accepts_return)
     }
 
     /// Maps each `CallableBinding` to a type and combines results while preserving
