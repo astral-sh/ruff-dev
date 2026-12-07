@@ -140,6 +140,17 @@ pub struct NarrowingConstraintsBuilder {
 }
 
 impl NarrowingConstraintsBuilder {
+    pub(crate) fn interior_count(&self) -> usize {
+        self.interiors.len()
+    }
+
+    pub(crate) fn build_dense(self) -> NarrowingConstraints {
+        NarrowingConstraints {
+            used_interiors: self.interiors.into_all_nodes(),
+            used_indices: None,
+        }
+    }
+
     /// Whether uncached combinations may lose precision at the arena limit.
     pub(crate) fn is_saturated(&self) -> bool {
         self.interiors.len() >= MAX_INTERIOR_NODES

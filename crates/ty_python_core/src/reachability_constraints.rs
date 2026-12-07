@@ -102,7 +102,7 @@ impl ScopedReachabilityConstraintId {
     pub const ALWAYS_FALSE: ScopedReachabilityConstraintId =
         ScopedReachabilityConstraintId(0xffff_fffd);
 
-    pub(crate) fn is_terminal(self) -> bool {
+    fn is_terminal(self) -> bool {
         self.0 >= SMALLEST_TERMINAL.0
     }
 
@@ -150,7 +150,7 @@ const MAX_INTERIOR_NODES: usize = 512 * 1024;
 /// A collection of reachability constraints for a given scope.
 #[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
 pub struct ReachabilityConstraints {
-    /// The interior TDD nodes that were marked as used when being built.
+    /// The retained interior TDD nodes. Small use-def maps retain the entire graph.
     used_interiors: Box<[InteriorNode]>,
     /// A bit vector indicating which interior TDD nodes were marked as used. This is indexed by
     /// the node's [`ScopedReachabilityConstraintId`]. The rank of the corresponding bit gives the
@@ -177,6 +177,7 @@ impl ReachabilityConstraints {
         }
     }
 
+    /// The retained nodes, including intermediates in small uncompacted graphs.
     pub fn used_interiors(&self) -> &[InteriorNode] {
         &self.used_interiors
     }
@@ -191,6 +192,17 @@ pub struct ReachabilityConstraintsBuilder {
 }
 
 impl ReachabilityConstraintsBuilder {
+    pub(crate) fn interior_count(&self) -> usize {
+        self.interiors.len()
+    }
+
+    pub(crate) fn build_dense(self) -> ReachabilityConstraints {
+        ReachabilityConstraints {
+            used_interiors: self.interiors.into_all_nodes(),
+            used_indices: None,
+        }
+    }
+
     /// Returns whether new constraint combinations may lose precision at the arena limit.
     pub(crate) fn is_saturated(&self) -> bool {
         self.interiors.len() >= MAX_INTERIOR_NODES

@@ -53,7 +53,7 @@
 
 use itertools::{EitherOrBoth, Itertools};
 use ruff_index::newtype_index;
-use thin_vec::{ThinVec, thin_vec};
+use std::sync::Arc;
 
 use crate::ReachabilityConstraintsBuilder;
 use crate::narrowing_constraints::{NarrowingConstraintsBuilder, ScopedNarrowingConstraint};
@@ -81,16 +81,17 @@ impl ScopedDefinitionId {
 /// A place usually has one live definition, even after merging branches that only
 /// change its constraints. Keep that value inline to make branch snapshots cheap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, get_size2::GetSize)]
-enum LiveDefinitions<T> {
+pub(super) enum LiveDefinitions<T> {
     #[default]
     Empty,
     Single(T),
     // Always contains at least two definitions so equality is independent of history.
-    Multiple(ThinVec<T>),
+    #[expect(clippy::rc_buffer, reason = "a shared row can grow after a write")]
+    Multiple(Arc<Vec<T>>),
 }
 
 impl<T: Copy> LiveDefinitions<T> {
-    fn as_slice(&self) -> &[T] {
+    pub(super) fn as_slice(&self) -> &[T] {
         match self {
             Self::Empty => &[],
             Self::Single(value) => std::slice::from_ref(value),
@@ -102,15 +103,15 @@ impl<T: Copy> LiveDefinitions<T> {
         match self {
             Self::Empty => &mut [],
             Self::Single(value) => std::slice::from_mut(value),
-            Self::Multiple(values) => values,
+            Self::Multiple(values) => Arc::make_mut(values).as_mut_slice(),
         }
     }
 
     fn push(&mut self, value: T) {
         match self {
             Self::Empty => *self = Self::Single(value),
-            Self::Single(first) => *self = Self::Multiple(thin_vec![*first, value]),
-            Self::Multiple(values) => values.push(value),
+            Self::Single(first) => *self = Self::Multiple(Arc::new(vec![*first, value])),
+            Self::Multiple(values) => Arc::make_mut(values).push(value),
         }
     }
 
@@ -118,6 +119,7 @@ impl<T: Copy> LiveDefinitions<T> {
         match self {
             Self::Single(value) if !keep(value) => *self = Self::Empty,
             Self::Multiple(values) => {
+                let values = Arc::make_mut(values);
                 values.retain(keep);
                 match values.as_slice() {
                     [] => *self = Self::Empty,
@@ -139,9 +141,9 @@ fn merge_definitions<T: Copy>(
 ) {
     // Branches often change only the constraints on a place. When the
     // definitions line up, keep the existing list and update it in place.
-    let current = left.as_mut_slice();
+    let current = left.as_slice();
     if current.len() == right.len() && current.iter().zip(right).all(|(a, b)| id(a) == id(b)) {
-        for (a, b) in current.iter_mut().zip(right) {
+        for (a, b) in left.as_mut_slice().iter_mut().zip(right) {
             combine(a, b);
         }
         return;
@@ -265,9 +267,7 @@ impl PreviousDefinitions {
 }
 
 impl Declarations {
-    pub(super) fn undeclared_reachability_constraint(
-        &self,
-    ) -> Option<ScopedReachabilityConstraintId> {
+    fn undeclared_reachability_constraint(&self) -> Option<ScopedReachabilityConstraintId> {
         let [declaration] = self.live_declarations.as_slice() else {
             return None;
         };
@@ -384,7 +384,7 @@ pub(super) struct Bindings {
     /// "unbound" binding.
     unbound_narrowing_constraint: Option<ScopedNarrowingConstraint>,
     /// A list of live bindings for this place, sorted by their `ScopedDefinitionId`
-    live_bindings: LiveDefinitions<LiveBinding>,
+    pub(super) live_bindings: LiveDefinitions<LiveBinding>,
 }
 
 impl Bindings {
@@ -409,7 +409,9 @@ impl Bindings {
         narrowing_constraints: &mut NarrowingConstraintsBuilder,
         reachability_constraints: &mut ReachabilityConstraintsBuilder,
     ) {
-        if let LiveDefinitions::Multiple(bindings) = &mut self.live_bindings {
+        if let LiveDefinitions::Multiple(bindings) = &mut self.live_bindings
+            && let Some(bindings) = Arc::get_mut(bindings)
+        {
             bindings.shrink_to_fit();
         }
         for binding in self.live_bindings.as_slice() {
@@ -614,6 +616,13 @@ pub(crate) struct PlaceState {
 }
 
 impl PlaceState {
+    pub(super) fn into_retained(self) -> super::RetainedPlaceState {
+        super::RetainedPlaceState {
+            bindings: self.bindings.live_bindings,
+            declarations: self.declarations,
+        }
+    }
+
     /// Return a new [`PlaceState`] representing an unbound, undeclared place.
     pub(super) fn undefined(reachability: ScopedReachabilityConstraintId) -> Self {
         Self {
@@ -658,7 +667,7 @@ impl PlaceState {
         &mut self,
         narrowing_constraints: &mut NarrowingConstraintsBuilder,
         constraint: ScopedNarrowingConstraint,
-        bindings_at_use: &Bindings,
+        bindings_at_use: &[LiveBinding],
     ) {
         for binding in self.bindings.live_bindings.as_mut_slice() {
             if bindings_at_use

@@ -62,6 +62,10 @@ impl<I: Idx, N> InternedNodes<I, N> {
         true
     }
 
+    pub(crate) fn into_all_nodes(self) -> Box<[N]> {
+        self.nodes.raw.into_boxed_slice()
+    }
+
     /// Returns the used nodes in ID order and a rank index if any nodes were removed.
     pub(crate) fn into_used_nodes(self) -> (Box<[N]>, Option<RankBitBox>) {
         drop(self.ids);

@@ -169,8 +169,7 @@
 //! this in the future for some closures, but for now this is where we start.)
 //!
 //! The data structure we build to answer these questions is the `UseDefMap`. It has a
-//! `bindings_by_use` table of reaching bindings indexed by [`ScopedUseId`]
-//! (plus an interned bindings table), a
+//! `bindings_by_use` table of reaching bindings indexed by [`ScopedUseId`], a
 //! `definitions_by_definition` map of [`DefinitionsAtDefinition`], and `symbol_states` and
 //! `member_states` vectors indexed by [`ScopedSymbolId`]/[`ScopedMemberId`]. The values are (in
 //! principle) a list of live bindings at that use/definition, or at the end of the scope for that
@@ -247,22 +246,19 @@
 //! visits a `StmtIf` node.
 
 use bitvec::slice::BitSlice;
-use hashbrown::hash_table::Entry;
-use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
-use std::ops::Index;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
-use ruff_index::{FrozenIndexVec, Idx, IndexSlice, IndexVec, newtype_index};
+use ruff_index::{FrozenIndexVec, Idx, IndexVec, newtype_index};
 use ruff_python_ast::NodeIndex;
 use ruff_text_size::TextRange;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use thin_vec::ThinVec;
 
 use crate::ast_ids::ScopedUseId;
 use crate::definition::{Definition, DefinitionCategory, DefinitionState};
-use crate::frozen::{FrozenMap, PackedIds};
+use crate::frozen::FrozenMap;
 use crate::member::ScopedMemberId;
 use crate::narrowing_constraints::{
     ConstraintKey, NarrowingConstraints, NarrowingConstraintsBuilder, ScopedNarrowingConstraint,
@@ -278,7 +274,7 @@ use crate::scope::{FileScopeId, ScopeId, ScopeKind, ScopeLaziness};
 use crate::symbol::ScopedSymbolId;
 use crate::use_def::place_state::{
     Bindings, Declarations, EnclosingSnapshot, LiveBindingsIterator, LiveDeclaration,
-    LiveDeclarationsIterator, PlaceState,
+    LiveDeclarationsIterator, LiveDefinitions, PlaceState,
 };
 use crate::{
     BoundnessAnalysis, Db, EnclosingSnapshotResult, LoopHeader, PossiblyNarrowedPlaces,
@@ -323,361 +319,29 @@ pub(super) enum ImportedQualifierAction {
 #[derive(get_size2::GetSize)]
 pub struct LoopHeaderId;
 
-/// Uniquely identifies an interned [`Bindings`] entry in [`UseDefMap::interned_bindings`].
-#[newtype_index]
-#[derive(get_size2::GetSize, salsa::SalsaValue)]
-struct InternedBindingsId;
-
-/// A retained set of bindings and constraints at a point in one scope's control flow.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BindingsSnapshotId(InternedBindingsId);
-
-/// Uniquely identifies an interned [`Declarations`] entry in [`UseDefMap::interned_declarations`].
-#[newtype_index]
-#[derive(get_size2::GetSize, salsa::SalsaValue)]
-struct InternedDeclarationsId;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, get_size2::GetSize)]
-struct InternedPlaceStateId(InternedBindingsId, InternedDeclarationsId);
-
-impl InternedPlaceStateId {
-    fn bindings_id(self) -> InternedBindingsId {
-        self.0
-    }
-
-    fn declarations_id(self) -> InternedDeclarationsId {
-        self.1
-    }
-}
-
-struct PlaceStateInterner {
-    interned_bindings: RetainedBindingsBuilder,
-    interned_ids_by_bindings: hashbrown::HashTable<InternedBindingsId>,
-    interned_declarations: RetainedDeclarationsBuilder,
-    interned_ids_by_declarations: hashbrown::HashTable<InternedDeclarationsId>,
-    // Undeclared states are common and can be interned by their dense constraint IDs.
-    undeclared_declarations_by_constraint:
-        IndexVec<ScopedReachabilityConstraintId, Option<InternedDeclarationsId>>,
-    // These values are extremely common, so avoid repeatedly hashing their small vectors.
-    always_unbound_bindings: Option<InternedBindingsId>,
-    always_undeclared_declarations: Option<InternedDeclarationsId>,
-}
-
-impl PlaceStateInterner {
-    fn with_capacity(bindings: usize, declaration_map: usize, declarations: usize) -> Self {
-        Self {
-            interned_bindings: RetainedBindingsBuilder::with_capacity(bindings),
-            interned_ids_by_bindings: hashbrown::HashTable::with_capacity(bindings),
-            interned_declarations: RetainedDeclarationsBuilder::with_capacity(declarations),
-            interned_ids_by_declarations: hashbrown::HashTable::with_capacity(declaration_map),
-            undeclared_declarations_by_constraint: IndexVec::new(),
-            always_unbound_bindings: None,
-            always_undeclared_declarations: None,
-        }
-    }
-
-    fn intern_bindings(&mut self, bindings: &Bindings) -> InternedBindingsId {
-        // Reachable places with no explicit bindings share an empty slice.
-        if bindings.as_slice().is_empty() {
-            return InternedBindingsId::new(0);
-        }
-        if bindings.is_always_unbound() {
-            if let Some(interned_id) = self.always_unbound_bindings {
-                return interned_id;
-            }
-
-            let interned_id = self.interned_bindings.push(bindings);
-            self.always_unbound_bindings = Some(interned_id);
-            return interned_id;
-        }
-
-        // The retained representation discards the unbound narrowing constraint, so it isn't
-        // part of the interned identity.
-        let hash = Self::hash(bindings.as_slice());
-        let interned_bindings = &mut self.interned_bindings;
-        let entry = self.interned_ids_by_bindings.entry(
-            hash,
-            |id| interned_bindings.get(*id) == bindings.as_slice(),
-            |id| Self::hash(interned_bindings.get(*id)),
-        );
-        match entry {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let interned_id = interned_bindings.push(bindings);
-                entry.insert(interned_id);
-                interned_id
-            }
-        }
-    }
-
-    fn hash<T: std::hash::Hash>(values: &[T]) -> u64 {
-        let mut hasher = FxHasher::default();
-        values.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    fn intern_declarations(&mut self, declarations: &Declarations) -> InternedDeclarationsId {
-        if declarations.as_slice().is_empty() {
-            return InternedDeclarationsId::new(0);
-        }
-        if declarations.is_always_undeclared() {
-            if let Some(interned_id) = self.always_undeclared_declarations {
-                return interned_id;
-            }
-
-            let interned_id = self.interned_declarations.push(declarations);
-            self.always_undeclared_declarations = Some(interned_id);
-            return interned_id;
-        }
-
-        if let Some(reachability_constraint) = declarations.undeclared_reachability_constraint()
-            && !reachability_constraint.is_terminal()
-        {
-            let index = reachability_constraint.index();
-            let len = self.undeclared_declarations_by_constraint.len();
-            if index >= len {
-                self.undeclared_declarations_by_constraint
-                    .resize(index + 1, None);
-            } else if let Some(interned_id) =
-                self.undeclared_declarations_by_constraint[reachability_constraint]
-            {
-                return interned_id;
-            }
-
-            let interned_id = self.interned_declarations.push(declarations);
-            self.undeclared_declarations_by_constraint[reachability_constraint] = Some(interned_id);
-            return interned_id;
-        }
-
-        let interned = &mut self.interned_declarations;
-        let entry = self.interned_ids_by_declarations.entry(
-            Self::hash(declarations.as_slice()),
-            |id| interned.get(*id) == declarations.as_slice(),
-            |id| Self::hash(interned.get(*id)),
-        );
-        match entry {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let interned_id = interned.push(declarations);
-                entry.insert(interned_id);
-                interned_id
-            }
-        }
-    }
-
-    fn intern_place_state(
-        &mut self,
-        bindings: &Bindings,
-        declarations: &Declarations,
-    ) -> InternedPlaceStateId {
-        InternedPlaceStateId(
-            self.intern_bindings(bindings),
-            self.intern_declarations(declarations),
-        )
-    }
-
-    fn retain_place_state(
-        &mut self,
-        bindings: &Bindings,
-        declarations: &Declarations,
-    ) -> InternedPlaceStateId {
-        // Other retained declarations rarely repeat. Keep the compact IDs without hashing every
-        // declaration vector to find the occasional duplicate.
-        let declarations_id = if declarations.undeclared_reachability_constraint().is_some() {
-            self.intern_declarations(declarations)
-        } else {
-            self.interned_declarations.push(declarations)
-        };
-        InternedPlaceStateId(self.intern_bindings(bindings), declarations_id)
-    }
-}
-
-/// State zero is empty. While all other states are singletons, their IDs
-/// are also their exclusive end offsets, so no offset table is needed.
-fn push_retained_state<I: Idx, T: Clone>(
-    ends: &mut IndexVec<I, u32>,
-    entries: &mut Vec<T>,
-    state: &[T],
-) -> I {
-    debug_assert!(!state.is_empty());
-    let start = entries.len();
-    let capacity = entries.capacity();
-    entries.extend_from_slice(state);
-    let end =
-        u32::try_from(entries.len()).expect("Expected retained state length to fit into a u32");
-
-    if ends.is_empty() {
-        if state.len() == 1 {
-            return I::new(entries.len());
-        }
-        // Materialize the implicit offsets, preserving every existing state ID.
-        *ends = IndexVec::with_capacity(capacity.max(start + 2));
-        ends.extend(0..=u32::try_from(start).unwrap());
-    }
-    ends.push(end)
-}
-
-/// Returns the range for a state, using its ID as the end offset until a table exists.
-fn retained_state_range<I: Idx>(ends: &IndexSlice<I, u32>, index: I) -> std::ops::Range<usize> {
-    let id = index.index();
-    if id == 0 {
-        0..0
-    } else if ends.is_empty() {
-        id - 1..id
-    } else {
-        ends[I::new(id - 1)] as usize..ends[index] as usize
-    }
-}
-
-/// Compact, retained representation of the interned binding vectors for a scope.
-///
-/// The builder needs a `SmallVec` and an optional unbound constraint while constructing each
-/// binding state. Neither is needed after the semantic index is built, so the retained map stores
-/// one contiguous array, with explicit end offsets only when needed.
-#[derive(Debug, PartialEq, Eq, Hash, get_size2::GetSize)]
-struct RetainedBindings {
-    ends: FrozenIndexVec<InternedBindingsId, u32>,
-    live_bindings: Box<[LiveBinding]>,
-}
-
-#[derive(Hash)]
-struct RetainedBindingsBuilder {
-    ends: IndexVec<InternedBindingsId, u32>,
-    live_bindings: Vec<LiveBinding>,
-}
-
-impl RetainedBindingsBuilder {
-    fn with_capacity(bindings: usize) -> Self {
-        Self {
-            ends: IndexVec::new(),
-            live_bindings: Vec::with_capacity(bindings),
-        }
-    }
-
-    fn push(&mut self, bindings: &Bindings) -> InternedBindingsId {
-        push_retained_state(&mut self.ends, &mut self.live_bindings, bindings.as_slice())
-    }
-
-    fn get(&self, index: InternedBindingsId) -> &[LiveBinding] {
-        &self.live_bindings[retained_state_range(&self.ends, index)]
-    }
-
-    fn finish(
-        self,
-        narrowing_constraints: &mut NarrowingConstraintsBuilder,
-        reachability_constraints: &mut ReachabilityConstraintsBuilder,
-        interner: &mut UseDefMapInterner,
-    ) -> Arc<RetainedBindings> {
-        for binding in &self.live_bindings {
-            reachability_constraints.mark_used(binding.reachability_constraint());
-            narrowing_constraints.mark_used(binding.narrowing_constraint());
-        }
-        UseDefMapInterner::intern_table(
-            &mut interner.bindings,
-            self,
-            |existing, builder| {
-                *existing.ends == *builder.ends && *existing.live_bindings == *builder.live_bindings
-            },
-            |builder| RetainedBindings {
-                ends: builder.ends.into(),
-                live_bindings: builder.live_bindings.into_boxed_slice(),
-            },
-        )
-    }
-}
-
-impl Index<InternedBindingsId> for RetainedBindings {
-    type Output = [LiveBinding];
-
-    fn index(&self, index: InternedBindingsId) -> &Self::Output {
-        &self.live_bindings[retained_state_range(&self.ends, index)]
-    }
-}
-
-/// Compact, retained representation of the interned declaration vectors for a scope.
-#[derive(Debug, PartialEq, Eq, Hash, get_size2::GetSize)]
-struct RetainedDeclarations {
-    /// Explicit end offsets when some states have multiple declarations.
-    ends: FrozenIndexVec<InternedDeclarationsId, u32>,
-    live_declarations: Box<[LiveDeclaration]>,
-}
-
-#[derive(Hash)]
-struct RetainedDeclarationsBuilder {
-    ends: IndexVec<InternedDeclarationsId, u32>,
-    live_declarations: Vec<LiveDeclaration>,
-}
-
-impl RetainedDeclarationsBuilder {
-    fn with_capacity(declarations: usize) -> Self {
-        Self {
-            ends: IndexVec::new(),
-            live_declarations: Vec::with_capacity(declarations),
-        }
-    }
-
-    fn push(&mut self, declarations: &Declarations) -> InternedDeclarationsId {
-        push_retained_state(
-            &mut self.ends,
-            &mut self.live_declarations,
-            declarations.as_slice(),
-        )
-    }
-
-    fn get(&self, index: InternedDeclarationsId) -> &[LiveDeclaration] {
-        &self.live_declarations[retained_state_range(&self.ends, index)]
-    }
-
-    fn finish(
-        self,
-        reachability_constraints: &mut ReachabilityConstraintsBuilder,
-        interner: &mut UseDefMapInterner,
-    ) -> Arc<RetainedDeclarations> {
-        for declaration in &self.live_declarations {
-            reachability_constraints.mark_used(declaration.reachability_constraint);
-        }
-        UseDefMapInterner::intern_table(
-            &mut interner.declarations,
-            self,
-            |existing, builder| {
-                *existing.ends == *builder.ends
-                    && *existing.live_declarations == *builder.live_declarations
-            },
-            |builder| RetainedDeclarations {
-                ends: builder.ends.into(),
-                live_declarations: builder.live_declarations.into_boxed_slice(),
-            },
-        )
-    }
-}
-
-impl Index<InternedDeclarationsId> for RetainedDeclarations {
-    type Output = [LiveDeclaration];
-
-    fn index(&self, index: InternedDeclarationsId) -> &Self::Output {
-        &self.live_declarations[retained_state_range(&self.ends, index)]
-    }
-}
+/// A row holding the state at the start of an if-chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize)]
+pub struct BindingsSnapshotId(ScopedUseId);
 
 #[derive(Clone, Debug, Eq, PartialEq, get_size2::GetSize)]
 struct RetainedPlaceStates {
-    end_of_scope: InternedPlaceStateId,
-    /// The reachable histories exclude their implicit initial unbound/undeclared entries.
-    reachable: InternedPlaceStateId,
-    /// Both initial entries have this reachability constraint and are reconstructed by iterators.
+    end_of_scope: RetainedPlaceState,
+    reachable: RetainedPlaceState,
     initial_reachability: ScopedReachabilityConstraintId,
 }
 
-#[derive(Debug, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
-struct DefinitionsAtDefinition<B, D> {
-    bindings: B,
-    declarations: Option<D>,
+/// Retain live rows once flow analysis has finished using the class-scope
+/// narrowing constraint for unbound names.
+#[derive(Clone, Debug, Eq, PartialEq, get_size2::GetSize)]
+struct RetainedPlaceState {
+    bindings: LiveDefinitions<LiveBinding>,
+    declarations: Declarations,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, get_size2::GetSize)]
-enum InternedEnclosingSnapshotId {
-    Constraint(ScopedNarrowingConstraint),
-    Bindings(InternedBindingsId),
+#[derive(Debug, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+struct DefinitionsAtDefinition {
+    bindings: Bindings,
+    declarations: Option<Declarations>,
 }
 
 /// Lookup tables needed to evaluate reachability and narrowing constraints.
@@ -731,10 +395,10 @@ impl PredicateNarrowingTargets {
 #[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
 struct UseDefMapExtra {
     /// [`Bindings`] reaching a [`ScopedUseId`].
-    bindings_by_use: PackedIds<InternedBindingsId>,
+    bindings_by_use: FrozenIndexVec<ScopedUseId, LiveDefinitions<LiveBinding>>,
 
     /// Bindings before an `if` chain, for uses in its final `elif` condition.
-    if_chain_start_by_use: FrozenMap<ScopedUseId, InternedBindingsId>,
+    if_chain_start_by_use: FrozenMap<ScopedUseId, BindingsSnapshotId>,
 
     /// [`Bindings`] for each member reaching a [`ScopedUseId`].
     ///
@@ -746,7 +410,7 @@ struct UseDefMapExtra {
     member_states: FrozenIndexVec<ScopedMemberId, RetainedPlaceStates>,
 
     /// Snapshots of bindings used to resolve references from nested scopes.
-    enclosing_snapshots: FrozenIndexVec<ScopedEnclosingSnapshotId, InternedEnclosingSnapshotId>,
+    enclosing_snapshots: FrozenIndexVec<ScopedEnclosingSnapshotId, EnclosingSnapshot>,
 
     /// Completed loop headers in this scope.
     loop_headers: FrozenIndexVec<LoopHeaderId, LoopHeader>,
@@ -827,6 +491,12 @@ enum DefinitionEntry<'db> {
 }
 
 impl<'db> DefinitionEntry<'db> {
+    fn mark_used(&mut self) {
+        if let Self::Unused(definition, kind) = *self {
+            *self = Self::Used(definition, kind);
+        }
+    }
+
     fn binding_kind(self) -> BindingKind {
         match self {
             Self::Unused(_, kind) | Self::Used(_, kind) => kind,
@@ -897,11 +567,6 @@ pub struct UseDefMap<'db> {
     /// values that require no table lookup.
     constraint_tables: Option<Box<ConstraintTables<'db>>>,
 
-    /// Interned [`Bindings`] values.
-    interned_bindings: Arc<RetainedBindings>,
-    /// Interned [`Declarations`] values.
-    interned_declarations: Arc<RetainedDeclarations>,
-
     /// If the definition is a binding (only) -- `x = 1` for example -- then we need
     /// [`Declarations`] to know whether this binding is permitted by the live declarations and
     /// imported qualifiers.
@@ -920,10 +585,7 @@ pub struct UseDefMap<'db> {
     /// Entries whose prior state is the start-of-scope default (always unbound and, if present,
     /// always undeclared) are omitted. Lookups use [`ALWAYS_UNBOUND_BINDINGS`] and
     /// [`ALWAYS_UNDECLARED_DECLARATIONS`], which are initialized lazily and shared by every map.
-    definitions_by_definition: FrozenMap<
-        Definition<'db>,
-        DefinitionsAtDefinition<InternedBindingsId, InternedDeclarationsId>,
-    >,
+    definitions_by_definition: FrozenMap<Definition<'db>, DefinitionsAtDefinition>,
 
     /// Retained [`PlaceState`] values for each symbol.
     symbol_states: FrozenIndexVec<ScopedSymbolId, RetainedPlaceStates>,
@@ -994,14 +656,9 @@ impl ScopeReachability {
     }
 }
 
-/// Shares equivalent scope-local binding and declaration tables within a file.
-///
-/// Their IDs are interpreted through each scope's own definitions and constraints, so
-/// identical tables can share storage without sharing the scope-specific data they reference.
+/// Shares equivalent stub layouts within a file.
 #[derive(Default)]
 pub(super) struct UseDefMapInterner {
-    bindings: hashbrown::HashTable<(u64, Arc<RetainedBindings>)>,
-    declarations: hashbrown::HashTable<(u64, Arc<RetainedDeclarations>)>,
     stub_layouts: FxHashMap<SmallVec<[bool; 8]>, StubParameterLayout>,
 }
 
@@ -1015,8 +672,6 @@ pub(super) struct UseDefMapInterner {
 /// def second(a: str, b): pass
 /// ```
 struct StubParameterLayout {
-    bindings: Arc<RetainedBindings>,
-    declarations: Arc<RetainedDeclarations>,
     symbols: FrozenIndexVec<ScopedSymbolId, RetainedPlaceStates>,
 }
 
@@ -1062,8 +717,7 @@ impl StubParameterLayout {
                     .collect(),
             },
             constraint_tables: None,
-            interned_bindings: Arc::clone(&self.bindings),
-            interned_declarations: Arc::clone(&self.declarations),
+
             definitions_by_definition: FrozenMap::default(),
             symbol_states: self.symbols.clone(),
             extra: None,
@@ -1160,7 +814,7 @@ impl UseDefMapInterner {
     /// their binding and declaration tables from the individual parameters.
     fn finish<'db>(&mut self, mut builder: UseDefMapBuilder<'db>) -> Option<Arc<UseDefMap<'db>>> {
         let parameters = match builder.stub_parameters.take() {
-            None => return Some(Arc::new(builder.finish(self))),
+            None => return Some(Arc::new(builder.finish())),
             Some(StubParameters::Deferred) => return None,
             Some(StubParameters::Eager(parameters)) => parameters,
         };
@@ -1175,41 +829,16 @@ impl UseDefMapInterner {
         }
 
         builder.record_stub_parameters(parameters);
-        let map = Arc::new(builder.finish(self));
+        let map = Arc::new(builder.finish());
         if let Some(shape) = shape {
             self.stub_layouts.insert(
                 shape,
                 StubParameterLayout {
-                    bindings: Arc::clone(&map.interned_bindings),
-                    declarations: Arc::clone(&map.interned_declarations),
                     symbols: map.symbol_states.clone(),
                 },
             );
         }
         Some(map)
-    }
-
-    /// Freeze the table only when it cannot share storage with an earlier scope.
-    /// Cache the hash so growing the interner never rehashes the tables.
-    fn intern_table<T, B: std::hash::Hash>(
-        values: &mut hashbrown::HashTable<(u64, Arc<T>)>,
-        builder: B,
-        matches: impl Fn(&T, &B) -> bool,
-        freeze: impl FnOnce(B) -> T,
-    ) -> Arc<T> {
-        let hash = FxBuildHasher.hash_one(&builder);
-        match values.entry(
-            hash,
-            |(stored_hash, existing)| *stored_hash == hash && matches(existing, &builder),
-            |(stored_hash, _)| *stored_hash,
-        ) {
-            Entry::Occupied(entry) => Arc::clone(&entry.get().1),
-            Entry::Vacant(entry) => {
-                let value = Arc::new(freeze(builder));
-                entry.insert((hash, Arc::clone(&value)));
-                value
-            }
-        }
     }
 }
 
@@ -1262,7 +891,7 @@ impl<'db> UseDefMap<'db> {
     ) -> Self {
         let mut builder = UseDefMapBuilder::new(ScopeKind::Function);
         builder.record_stub_parameters(parameters);
-        builder.finish(&mut UseDefMapInterner::default())
+        builder.finish()
     }
 
     fn constraint_tables(&self) -> &ConstraintTables<'db> {
@@ -1346,9 +975,8 @@ impl<'db> UseDefMap<'db> {
     }
 
     pub fn bindings_at_use(&self, use_id: ScopedUseId) -> BindingWithConstraintsIterator<'_, 'db> {
-        let bindings_id = self.extra().bindings_by_use.get(use_id.index());
         self.bindings_iterator(
-            &self.interned_bindings[bindings_id],
+            self.extra().bindings_by_use[use_id].as_slice(),
             BoundnessAnalysis::BasedOnUnboundVisibility,
         )
     }
@@ -1361,17 +989,13 @@ impl<'db> UseDefMap<'db> {
             .if_chain_start_by_use
             .get(&use_id)
             .copied()
-            .map(BindingsSnapshotId)
     }
 
     pub fn bindings_at_snapshot(
         &self,
         snapshot: BindingsSnapshotId,
     ) -> BindingWithConstraintsIterator<'_, 'db> {
-        self.bindings_iterator(
-            &self.interned_bindings[snapshot.0],
-            BoundnessAnalysis::BasedOnUnboundVisibility,
-        )
+        self.bindings_at_use(snapshot.0)
     }
 
     pub fn multi_bindings_at_use(
@@ -1487,9 +1111,9 @@ impl<'db> UseDefMap<'db> {
         &self,
         symbol: ScopedSymbolId,
     ) -> BindingWithConstraintsIterator<'_, 'db> {
-        let place_state_id = self.symbol_states[symbol].end_of_scope;
+        let place_state = &self.symbol_states[symbol].end_of_scope;
         self.bindings_iterator(
-            &self.interned_bindings[place_state_id.bindings_id()],
+            place_state.bindings.as_slice(),
             BoundnessAnalysis::BasedOnUnboundVisibility,
         )
     }
@@ -1498,9 +1122,9 @@ impl<'db> UseDefMap<'db> {
         &self,
         member: ScopedMemberId,
     ) -> BindingWithConstraintsIterator<'_, 'db> {
-        let place_state_id = self.extra().member_states[member].end_of_scope;
+        let place_state = &self.extra().member_states[member].end_of_scope;
         self.bindings_iterator(
-            &self.interned_bindings[place_state_id.bindings_id()],
+            place_state.bindings.as_slice(),
             BoundnessAnalysis::BasedOnUnboundVisibility,
         )
     }
@@ -1513,7 +1137,7 @@ impl<'db> UseDefMap<'db> {
             ScopedPlaceId::Symbol(symbol) => &self.symbol_states[symbol],
             ScopedPlaceId::Member(member) => &self.extra().member_states[member],
         };
-        let bindings = &self.interned_bindings[state.reachable.bindings_id()];
+        let bindings = state.reachable.bindings.as_slice();
         BindingWithConstraintsIterator {
             initial_unbound: Some(state.initial_reachability),
             ..self.bindings_iterator(bindings, BoundnessAnalysis::AssumeBound)
@@ -1551,17 +1175,12 @@ impl<'db> UseDefMap<'db> {
         };
 
         match extra.enclosing_snapshots.get(snapshot_id) {
-            Some(InternedEnclosingSnapshotId::Constraint(constraint)) => {
+            Some(EnclosingSnapshot::Constraint(constraint)) => {
                 EnclosingSnapshotResult::FoundConstraint(*constraint)
             }
-            Some(InternedEnclosingSnapshotId::Bindings(bindings_id)) => {
-                EnclosingSnapshotResult::FoundBindings(
-                    self.bindings_iterator(
-                        &self.interned_bindings[*bindings_id],
-                        boundness_analysis,
-                    ),
-                )
-            }
+            Some(EnclosingSnapshot::Bindings(bindings)) => EnclosingSnapshotResult::FoundBindings(
+                self.bindings_iterator(bindings.as_slice(), boundness_analysis),
+            ),
             None => EnclosingSnapshotResult::NotFound,
         }
     }
@@ -1572,7 +1191,7 @@ impl<'db> UseDefMap<'db> {
     ) -> BindingWithConstraintsIterator<'_, 'db> {
         let bindings = self.definitions_by_definition.get(&definition).map_or_else(
             || ALWAYS_UNBOUND_BINDINGS.as_slice(),
-            |definitions| &self.interned_bindings[definitions.bindings],
+            |definitions| definitions.bindings.as_slice(),
         );
         self.bindings_iterator(bindings, BoundnessAnalysis::BasedOnUnboundVisibility)
     }
@@ -1598,12 +1217,13 @@ impl<'db> UseDefMap<'db> {
         binding: Definition<'db>,
     ) -> Option<DeclarationSources<'_, 'db>> {
         let definitions = self.definitions_by_definition.get(&binding)?;
-        let id = definitions
+        let declarations = definitions
             .declarations
+            .as_ref()
             .expect("binding definition should have retained declarations");
         Some(DeclarationSources {
             map: self,
-            live: &self.interned_declarations[id],
+            live: declarations.as_slice(),
         })
     }
 
@@ -1613,12 +1233,12 @@ impl<'db> UseDefMap<'db> {
         place: ScopedPlaceId,
     ) -> DeclarationSources<'_, 'db> {
         let state = match place {
-            ScopedPlaceId::Symbol(symbol) => self.symbol_states[symbol].end_of_scope,
-            ScopedPlaceId::Member(member) => self.extra().member_states[member].end_of_scope,
+            ScopedPlaceId::Symbol(symbol) => &self.symbol_states[symbol].end_of_scope,
+            ScopedPlaceId::Member(member) => &self.extra().member_states[member].end_of_scope,
         };
         DeclarationSources {
             map: self,
-            live: &self.interned_declarations[state.declarations_id()],
+            live: state.declarations.as_slice(),
         }
     }
 
@@ -1652,7 +1272,7 @@ impl<'db> UseDefMap<'db> {
             ScopedPlaceId::Symbol(symbol) => &self.symbol_states[symbol],
             ScopedPlaceId::Member(member) => &self.extra().member_states[member],
         };
-        let declarations = &self.interned_declarations[state.reachable.declarations_id()];
+        let declarations = state.reachable.declarations.as_slice();
         DeclarationsIterator {
             initial_undeclared: Some(state.initial_reachability),
             ..self.declarations_iterator(declarations, BoundnessAnalysis::AssumeBound)
@@ -1673,13 +1293,11 @@ impl<'db> UseDefMap<'db> {
         &self,
         place: ScopedPlaceId,
     ) -> ImportedFinalCandidatesIterator<'_, 'db> {
-        let place_state_id = match place {
-            ScopedPlaceId::Symbol(symbol) => self.symbol_states[symbol].reachable,
-            ScopedPlaceId::Member(member) => self.extra().member_states[member].reachable,
+        let place_state = match place {
+            ScopedPlaceId::Symbol(symbol) => &self.symbol_states[symbol].reachable,
+            ScopedPlaceId::Member(member) => &self.extra().member_states[member].reachable,
         };
-        self.imported_final_candidates_iterator(
-            &self.interned_declarations[place_state_id.declarations_id()],
-        )
+        self.imported_final_candidates_iterator(place_state.declarations.as_slice())
     }
 
     pub fn all_end_of_scope_symbol_declarations<'map>(
@@ -2787,7 +2405,7 @@ pub(super) struct UseDefMapBuilder<'db> {
     pub(super) narrowing_constraints: NarrowingConstraintsBuilder,
 
     /// Live bindings at each use.
-    bindings_by_use: IndexVec<ScopedUseId, Bindings>,
+    bindings_by_use: IndexVec<ScopedUseId, LiveDefinitions<LiveBinding>>,
 
     /// Live bindings associated with each so-far-recorded use.
     ///
@@ -2823,8 +2441,7 @@ pub(super) struct UseDefMapBuilder<'db> {
 
     /// Live bindings for each so-far-recorded definition and, for binding-only definitions, the
     /// live declarations, including qualifier-only declarations for imports.
-    definitions_by_definition:
-        FxHashMap<Definition<'db>, DefinitionsAtDefinition<Bindings, Declarations>>,
+    definitions_by_definition: FxHashMap<Definition<'db>, DefinitionsAtDefinition>,
 
     /// Currently live bindings and declarations for each place.
     symbol_states: IndexVec<ScopedSymbolId, PendingPlaceState>,
@@ -3042,7 +2659,7 @@ impl<'db> UseDefMapBuilder<'db> {
         &self,
         use_id: ScopedUseId,
     ) -> impl Iterator<Item = &LiveBinding> {
-        self.bindings_by_use[use_id].iter()
+        self.bindings_by_use[use_id].as_slice().iter()
     }
 
     pub(super) fn add_predicate(
@@ -3137,7 +2754,7 @@ impl<'db> UseDefMapBuilder<'db> {
         state.record_narrowing_constraint_for_bindings_at_use(
             &mut self.narrowing_constraints,
             constraint,
-            &self.bindings_by_use[use_id],
+            self.bindings_by_use[use_id].as_slice(),
         );
     }
 
@@ -3590,9 +3207,12 @@ impl<'db> UseDefMapBuilder<'db> {
             &mut self.narrowing_constraints,
             &mut self.reachability_constraints,
         );
-        let bindings = place_state.bindings().clone();
-
-        self.record_use_bindings(bindings)
+        let bindings = place_state.bindings().as_slice();
+        for binding in bindings {
+            self.all_definitions[binding.binding()].mark_used();
+        }
+        self.bindings_by_use
+            .push(place_state.bindings().live_bindings.clone())
     }
 
     pub(super) fn set_if_chain_start(&mut self, snapshot: Option<FlowSnapshot>) {
@@ -3626,16 +3246,7 @@ impl<'db> UseDefMapBuilder<'db> {
         }
 
         // Record a placeholder use of the parent expression to preserve the indices of `bindings_by_use`.
-        self.record_use_bindings(Bindings::default())
-    }
-
-    fn record_use_bindings(&mut self, bindings: Bindings) -> ScopedUseId {
-        let binding_definition_ids = bindings.iter().map(LiveBinding::binding);
-        self.mark_definition_ids_used(binding_definition_ids);
-
-        // We have a use of a place; clone the current bindings for that place, and record them
-        // as the live bindings for this use.
-        self.bindings_by_use.push(bindings)
+        self.bindings_by_use.push(LiveDefinitions::Empty)
     }
 
     pub(super) fn symbol_binding_definition_ids(
@@ -3805,10 +3416,7 @@ impl<'db> UseDefMapBuilder<'db> {
     }
 
     fn mark_definition_used(&mut self, definition_id: ScopedDefinitionId) {
-        let entry = &mut self.all_definitions[definition_id];
-        if let DefinitionEntry::Unused(definition, kind) = *entry {
-            *entry = DefinitionEntry::Used(definition, kind);
-        }
+        self.all_definitions[definition_id].mark_used();
     }
 
     /// Take a snapshot of the current visible-places state.
@@ -4028,126 +3636,152 @@ impl<'db> UseDefMapBuilder<'db> {
         }
     }
 
-    pub(super) fn finish(mut self, interner: &mut UseDefMapInterner) -> UseDefMap<'db> {
+    pub(super) fn finish(mut self) -> UseDefMap<'db> {
         let reachability = ScopeReachability::new(self.range_reachability, self.reachability);
-        let pending = self.pending_reachability.current;
-        for state in self
-            .symbol_states
-            .iter_mut()
-            .chain(self.member_states.iter_mut())
-        {
-            // End-of-scope lookups see the same gates as a read after the last merge.
+        // End-of-scope lookups see the same gates as a read after the last merge.
+        let mut retain = |(mut state, reachable): (PendingPlaceState, ReachableDefinitions)| {
             self.pending_reachability.materialize_ref_at_use(
-                state,
-                pending,
+                &mut state,
+                self.pending_reachability.current,
                 &mut self.narrowing_constraints,
                 &mut self.reachability_constraints,
             );
-        }
-
-        let place_state_count = self.symbol_states.len()
-            + self.member_states.len()
-            + self.reachable_symbol_definitions.len()
-            + self.reachable_member_definitions.len();
-        let definitions_with_declarations_count = self
-            .definitions_by_definition
-            .values()
-            .filter(|definitions| definitions.declarations.is_some())
-            .count();
-        let interned_bindings_capacity = self.definitions_by_definition.len()
-            + self.bindings_by_use.len()
-            + self.if_chain_start_by_use.len()
-            + self.enclosing_snapshots.len()
-            + place_state_count;
-        let interned_declarations_capacity =
-            definitions_with_declarations_count + place_state_count;
-        let interned_ids_by_declarations_capacity =
-            definitions_with_declarations_count + self.member_states.len();
-        let mut place_state_interner = PlaceStateInterner::with_capacity(
-            interned_bindings_capacity,
-            interned_ids_by_declarations_capacity,
-            interned_declarations_capacity,
+            RetainedPlaceStates {
+                end_of_scope: Rc::unwrap_or_clone(state.state).into_retained(),
+                reachable: RetainedPlaceState {
+                    bindings: reachable.bindings.live_bindings,
+                    declarations: reachable.declarations,
+                },
+                initial_reachability: reachable.initial_reachability,
+            }
+        };
+        assert_eq!(
+            self.symbol_states.len(),
+            self.reachable_symbol_definitions.len()
         );
-        // These fields are manually interned because they have a statistically high duplication rate (>50%).
-        let definitions_by_definition = Self::intern_definitions_by_definition(
-            self.definitions_by_definition,
-            &mut place_state_interner,
-        );
-        let has_uses = !self.bindings_by_use.is_empty();
-        let bindings_by_use = self
-            .bindings_by_use
-            .into_iter()
-            .map(|bindings| place_state_interner.intern_bindings(&bindings))
-            .collect::<Vec<_>>()
-            .into();
-        let if_chain_start_by_use = FrozenMap::from_entries(
-            self.if_chain_start_by_use
-                .into_iter()
-                .map(|(use_id, bindings)| (use_id, place_state_interner.intern_bindings(&bindings)))
-                .collect(),
-        );
-        let end_of_scope_symbols = self
+        let symbol_states: FrozenIndexVec<ScopedSymbolId, _> = self
             .symbol_states
             .into_iter()
-            .map(|pending| {
-                place_state_interner
-                    .retain_place_state(pending.state.bindings(), pending.state.declarations())
-            })
+            .zip(self.reachable_symbol_definitions)
+            .map(&mut retain)
             .collect();
-        let end_of_scope_members = self
+        assert_eq!(
+            self.member_states.len(),
+            self.reachable_member_definitions.len()
+        );
+        let member_states: FrozenIndexVec<ScopedMemberId, _> = self
             .member_states
             .into_iter()
-            .map(|pending| {
-                place_state_interner
-                    .intern_place_state(pending.state.bindings(), pending.state.declarations())
-            })
+            .zip(self.reachable_member_definitions)
+            .map(retain)
             .collect();
-        let symbol_states = Self::intern_reachable_place_states(
-            end_of_scope_symbols,
-            self.reachable_symbol_definitions,
-            &mut place_state_interner,
-            &mut self.reachability_constraints,
+        // Append snapshots after the last use so both lookups index the same
+        // table. Equal snapshot IDs still identify the same retained bindings.
+        let mut snapshots = FxHashMap::default();
+        let if_chain_start_by_use = FrozenMap::from_entries(
+            self.if_chain_start_by_use
+                .iter()
+                .map(|(id, bindings)| {
+                    let key = (bindings.is_always_unbound(), bindings.as_slice());
+                    let snapshot = snapshots.entry(key).or_insert_with(|| {
+                        BindingsSnapshotId(
+                            self.bindings_by_use.push(bindings.live_bindings.clone()),
+                        )
+                    });
+                    (*id, *snapshot)
+                })
+                .collect(),
         );
-        let member_states = Self::intern_reachable_place_states(
-            end_of_scope_members,
-            self.reachable_member_definitions,
-            &mut place_state_interner,
-            &mut self.reachability_constraints,
-        );
-        let enclosing_snapshots =
-            Self::intern_enclosing_snapshots(self.enclosing_snapshots, &mut place_state_interner);
-        let PlaceStateInterner {
-            interned_bindings,
-            interned_declarations,
-            ..
-        } = place_state_interner;
-
-        // We only walk the fields that are copied through to the UseDefMap when we finish building
-        // it.
-        let interned_bindings = interned_bindings.finish(
-            &mut self.narrowing_constraints,
-            &mut self.reachability_constraints,
-            interner,
-        );
-        let interned_declarations =
-            interned_declarations.finish(&mut self.reachability_constraints, interner);
-        for bindings in self.multi_bindings_by_use.values_mut().flatten() {
-            bindings.finish(
-                &mut self.narrowing_constraints,
-                &mut self.reachability_constraints,
-            );
-        }
-        for (_, info) in &reachability.ranges {
-            self.reachability_constraints.mark_used(info.reachability);
-        }
-        self.reachability_constraints
-            .mark_used(reachability.end_of_scope);
-        for enclosing_snapshot in &enclosing_snapshots {
-            // Bindings are already marked above.
-            if let InternedEnclosingSnapshotId::Constraint(constraint) = enclosing_snapshot {
-                self.narrowing_constraints.mark_used(*constraint);
+        // Transfer the live rows and small graphs together, skipping the root scan.
+        // Bound extra retained storage to 2 KiB of interior nodes per scope.
+        // This is below the 2048- and 4096-node cutoffs in loop inference,
+        // where the count of used nodes must be exact.
+        let max_dense_nodes = 128;
+        let dense = self.reachability_constraints.interior_count()
+            + self.narrowing_constraints.interior_count()
+            <= max_dense_nodes;
+        if !dense {
+            for RetainedPlaceStates {
+                end_of_scope: end,
+                reachable,
+                initial_reachability,
+            } in symbol_states.iter().chain(member_states.iter())
+            {
+                self.reachability_constraints
+                    .mark_used(*initial_reachability);
+                for binding in end
+                    .bindings
+                    .as_slice()
+                    .iter()
+                    .chain(reachable.bindings.as_slice())
+                {
+                    self.reachability_constraints
+                        .mark_used(binding.reachability_constraint());
+                    self.narrowing_constraints
+                        .mark_used(binding.narrowing_constraint());
+                }
+                for declaration in end
+                    .declarations
+                    .as_slice()
+                    .iter()
+                    .chain(reachable.declarations.as_slice())
+                {
+                    self.reachability_constraints
+                        .mark_used(declaration.reachability_constraint);
+                }
+            }
+            for binding in self
+                .bindings_by_use
+                .iter()
+                .flat_map(LiveDefinitions::as_slice)
+            {
+                self.reachability_constraints
+                    .mark_used(binding.reachability_constraint());
+                self.narrowing_constraints
+                    .mark_used(binding.narrowing_constraint());
+            }
+            #[expect(clippy::iter_over_hash_type, reason = "root order is immaterial")]
+            for definition in self.definitions_by_definition.values_mut() {
+                definition.bindings.finish(
+                    &mut self.narrowing_constraints,
+                    &mut self.reachability_constraints,
+                );
+                if let Some(declarations) = &definition.declarations {
+                    for declaration in declarations.as_slice() {
+                        self.reachability_constraints
+                            .mark_used(declaration.reachability_constraint);
+                    }
+                }
+            }
+            for bindings in self.multi_bindings_by_use.values_mut().flatten() {
+                bindings.finish(
+                    &mut self.narrowing_constraints,
+                    &mut self.reachability_constraints,
+                );
+            }
+            for (_, info) in &reachability.ranges {
+                self.reachability_constraints.mark_used(info.reachability);
+            }
+            self.reachability_constraints
+                .mark_used(reachability.end_of_scope);
+            for snapshot in &mut self.enclosing_snapshots {
+                match snapshot {
+                    EnclosingSnapshot::Constraint(constraint) => {
+                        self.narrowing_constraints.mark_used(*constraint);
+                    }
+                    EnclosingSnapshot::Bindings(bindings) => bindings.finish(
+                        &mut self.narrowing_constraints,
+                        &mut self.reachability_constraints,
+                    ),
+                }
             }
         }
+        let has_uses = !self.bindings_by_use.is_empty();
+        let bindings_by_use = self.bindings_by_use.into();
+
+        let enclosing_snapshots = self.enclosing_snapshots;
+        let definitions_by_definition =
+            FrozenMap::from_entries(self.definitions_by_definition.into_iter().collect());
         let multi_bindings_by_use = MultiBindingsByUse::from_map(self.multi_bindings_by_use);
         let loop_headers = self.loop_headers;
         let mut boolean_test_roots = self.boolean_test_roots;
@@ -4173,8 +3807,16 @@ impl<'db> UseDefMapBuilder<'db> {
         let predicates = self.predicates.build();
         let predicate_narrowing_targets =
             PredicateNarrowingTargets::from_entries(self.predicate_narrowing_targets);
-        let reachability_constraints = self.reachability_constraints.build();
-        let narrowing_constraints = self.narrowing_constraints.build();
+        let reachability_constraints = if dense {
+            self.reachability_constraints.build_dense()
+        } else {
+            self.reachability_constraints.build()
+        };
+        let narrowing_constraints = if dense {
+            self.narrowing_constraints.build_dense()
+        } else {
+            self.narrowing_constraints.build()
+        };
         let constraint_tables = (!reachability_constraints.used_interiors().is_empty()
             || !narrowing_constraints.is_empty())
         .then(|| {
@@ -4190,124 +3832,10 @@ impl<'db> UseDefMapBuilder<'db> {
         UseDefMap {
             all_definitions,
             constraint_tables,
-            interned_bindings,
-            interned_declarations,
             definitions_by_definition,
             symbol_states,
             extra,
             reachability,
         }
-    }
-
-    /// Retains reachable definitions without duplicating their initial unbound/undeclared entries.
-    fn intern_reachable_place_states<I: Idx>(
-        end_of_scope: IndexVec<I, InternedPlaceStateId>,
-        reachable: IndexVec<I, ReachableDefinitions>,
-        place_state_interner: &mut PlaceStateInterner,
-        reachability_constraints: &mut ReachabilityConstraintsBuilder,
-    ) -> FrozenIndexVec<I, RetainedPlaceStates> {
-        assert_eq!(end_of_scope.len(), reachable.len());
-
-        end_of_scope
-            .into_iter()
-            .zip(reachable)
-            .map(|(end_of_scope, definitions)| {
-                let ReachableDefinitions {
-                    initial_reachability,
-                    bindings,
-                    declarations,
-                } = definitions;
-                // The implicit entries are reconstructed by iterators, so their constraint does
-                // not appear in the binding/declaration tables visited during compaction.
-                reachability_constraints.mark_used(initial_reachability);
-
-                // A place with one declaration commonly has identical end-of-scope and reachable
-                // declarations after removing the initial undeclared entry. Compare this pair
-                // directly because end-of-scope declarations are not all interned.
-                let declarations_id = if place_state_interner
-                    .interned_declarations
-                    .get(end_of_scope.declarations_id())
-                    == declarations.as_slice()
-                {
-                    end_of_scope.declarations_id()
-                } else {
-                    place_state_interner.intern_declarations(&declarations)
-                };
-                RetainedPlaceStates {
-                    end_of_scope,
-                    reachable: InternedPlaceStateId(
-                        place_state_interner.intern_bindings(&bindings),
-                        declarations_id,
-                    ),
-                    initial_reachability,
-                }
-            })
-            .collect()
-    }
-
-    fn intern_definitions_by_definition(
-        definitions_by_definition: FxHashMap<
-            Definition<'db>,
-            DefinitionsAtDefinition<Bindings, Declarations>,
-        >,
-        place_state_interner: &mut PlaceStateInterner,
-    ) -> FrozenMap<
-        Definition<'db>,
-        DefinitionsAtDefinition<InternedBindingsId, InternedDeclarationsId>,
-    > {
-        let mut interned_ids_by_definition = Vec::with_capacity(definitions_by_definition.len());
-
-        // Keep the builder map hash-based because it is updated for every definition. We only need
-        // stable iteration here, where insertion order determines the generated interned IDs.
-        let mut definitions_by_definition =
-            definitions_by_definition.into_iter().collect::<Vec<_>>();
-        definitions_by_definition.sort_unstable_by_key(|(definition, _)| *definition);
-
-        for (
-            definition,
-            DefinitionsAtDefinition {
-                bindings,
-                declarations,
-            },
-        ) in definitions_by_definition
-        {
-            let bindings = place_state_interner.intern_bindings(&bindings);
-            let declarations = declarations
-                .map(|declarations| place_state_interner.intern_declarations(&declarations));
-            interned_ids_by_definition.push((
-                definition,
-                DefinitionsAtDefinition {
-                    bindings,
-                    declarations,
-                },
-            ));
-        }
-
-        FrozenMap::from_entries(interned_ids_by_definition)
-    }
-
-    fn intern_enclosing_snapshots(
-        enclosing_snapshots: EnclosingSnapshots,
-        place_state_interner: &mut PlaceStateInterner,
-    ) -> IndexVec<ScopedEnclosingSnapshotId, InternedEnclosingSnapshotId> {
-        let mut interned_ids_by_snapshot: IndexVec<
-            ScopedEnclosingSnapshotId,
-            InternedEnclosingSnapshotId,
-        > = IndexVec::with_capacity(enclosing_snapshots.len());
-
-        for snapshot in enclosing_snapshots {
-            let interned_id = match snapshot {
-                EnclosingSnapshot::Bindings(bindings) => {
-                    let interned_bindings_id = place_state_interner.intern_bindings(&bindings);
-                    InternedEnclosingSnapshotId::Bindings(interned_bindings_id)
-                }
-                EnclosingSnapshot::Constraint(constraint) => {
-                    InternedEnclosingSnapshotId::Constraint(constraint)
-                }
-            };
-            interned_ids_by_snapshot.push(interned_id);
-        }
-
-        interned_ids_by_snapshot
     }
 }
