@@ -6468,6 +6468,49 @@ mod tests {
     }
 
     #[test]
+    fn free_typevars_of_aliases_and_protocols() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        db.write_dedented(
+            "/src/a.py",
+            r#"
+            from typing import Protocol
+
+            class Reader[T](Protocol):
+                def read(self) -> T: ...
+
+            type Item[T] = list[T]
+
+            class Outer[T]:
+                type Nested = list[T]
+
+            def f[T](r: Reader[T], a: Item[T], nested: Outer.Nested) -> None: ...
+            "#,
+        )?;
+        let db = &db;
+        let env = db.program_environment();
+        let file = system_path_to_file(db, "/src/a.py")?;
+        let file = ProgramFile::new(db, file, env.program(db));
+        let signature = global_symbol(db, file, "f")
+            .place
+            .expect_type()
+            .as_function_literal()
+            .unwrap()
+            .signature(db);
+        let signature = signature.iter().next().unwrap();
+        let typevars = signature.generic_context.unwrap().inferable_typevars(db);
+        let mut parameters = signature.parameters().iter();
+        for parameter in parameters.by_ref().take(2) {
+            assert_eq!(
+                parameter.annotated_type().free_typevars(db, &env),
+                (typevars, false)
+            );
+        }
+        let nested = parameters.next().unwrap().annotated_type();
+        assert!(nested.free_typevars(db, &env).1);
+        Ok(())
+    }
+
+    #[test]
     fn constraint_support_ignores_typevar_declaration_defaults() {
         let db = setup_db();
         let db = &db;
