@@ -130,8 +130,9 @@ impl<'db> IndexOwner<'db> {
 
 impl std::hash::Hash for IndexOwner<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Preserve the original scope hash, which affects recycled Salsa IDs after edits.
+        // Published owners of the same file are distinguished by equality.
         self.program_file.hash(state);
-        self.publication_id().hash(state);
     }
 }
 
