@@ -371,7 +371,11 @@ impl<'db> UnionType<'db> {
             union.elements(db).iter().copied().collect()
         }
 
-        let elements = self.elements(db);
+        let elements = match self.storage(db) {
+            UnionStorage::Elements(elements) => elements.as_ref(),
+            UnionStorage::Attributes(product) if ty.is_intersection() => product.elements(db),
+            UnionStorage::Attributes(_) => return false,
+        };
         if elements.len() >= WIDE_UNION {
             element_set(db, self).contains(&ty)
         } else {
@@ -381,7 +385,10 @@ impl<'db> UnionType<'db> {
 
     /// Returns `true` if any direct element of this union is a type alias.
     pub(crate) fn has_aliases(self, db: &'db dyn Db) -> bool {
-        self.elements(db).iter().copied().any(Type::is_alias_like)
+        match self.storage(db) {
+            UnionStorage::Elements(elements) => elements.iter().copied().any(Type::is_alias_like),
+            UnionStorage::Attributes(_) => false,
+        }
     }
 
     /// Recursively expands aliases that expose top-level union elements.

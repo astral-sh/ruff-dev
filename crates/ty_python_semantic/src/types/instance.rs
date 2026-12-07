@@ -322,6 +322,9 @@ impl<'db> NominalInstanceType<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> ClassLiteral<'db> {
+        if let NominalInstanceInner::ExactTuple(tuple) = self.0 {
+            return ClassLiteral::Static(tuple.class_literal(db));
+        }
         self.class(db, env).class_literal(db)
     }
 

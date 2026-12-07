@@ -14,7 +14,7 @@ use crate::{Db, FxOrderSet, Program, ProgramEnvironment};
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct AttributeProduct<'db> {
     #[returns(copy)]
-    first: IntersectionType<'db>,
+    pub(in crate::types) first: IntersectionType<'db>,
     #[returns(deref)]
     axes: Box<[AttributeAxis<'db>]>,
 }
@@ -263,22 +263,42 @@ mod tests {
     use crate::types::set_theoretic::IntersectionBuilder;
 
     #[test]
-    fn abbreviated_display_skips_full_expansion() {
+    fn editor_queries_skip_full_expansion() {
         let db = setup_db();
         let env = db.program_environment();
-        let exclude = |name| {
-            Type::protocol_with_readonly_members(&db, &env, [(name, Type::object())])
-                .negate(&db, &env)
-        };
+        let attribute =
+            |name| Type::protocol_with_readonly_members(&db, &env, [(name, Type::object())]);
+        let required = attribute("required");
+        let exclude = |name| attribute(name).negate(&db, &env);
         let groups = [["a", "b"], ["c", "d"], ["e", "f"]]
             .into_iter()
-            .map(|pair| Some(pair.map(exclude).into()));
+            .map(|pair| Some(pair.map(exclude).into()))
+            .chain([Some([required].into())]);
         let product = AttributeProduct::from_groups(&db, None, groups).unwrap();
         let ty = Type::Union(UnionType::from_attribute_product(&db, product));
+        assert!(!Type::object().is_assignable_to(&db, &env, ty));
+        assert!(!ty.is_awaitable(&db));
+        assert!(ty.member(&db, &env, "a").place.is_undefined());
+        assert_eq!(
+            ty.member(&db, &env, "required")
+                .place
+                .ignore_possibly_undefined(),
+            Some(Type::object())
+        );
+        assert!(!ty.has_generic_instance_attribute(&db, &env, "required"));
+        assert_eq!(
+            crate::types::list_members::all_members(&db, &env, ty),
+            crate::types::list_members::all_members(&db, &env, required)
+        );
         let display = ty.display(&db, &env).to_string();
         assert!(
             display.ends_with("... omitted 5 union elements"),
             "{display}"
+        );
+        let tuple = Type::heterogeneous_tuple(&db, &env, [ty, Type::int_literal(0)]);
+        assert_eq!(
+            tuple.display(&db, &env).to_string(),
+            format!("tuple[{display}, Literal[0]]")
         );
         let expanded = || {
             let events = db.clone().take_salsa_events();

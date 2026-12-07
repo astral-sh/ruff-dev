@@ -26,7 +26,7 @@ use smallvec::SmallVec;
 use crate::subscript::{
     Nth, OutOfBoundsError, PyIndex, PySlice, StepSizeZeroError, py_slice_with_step,
 };
-use crate::types::class::{ClassType, KnownClass};
+use crate::types::class::{ClassType, KnownClass, StaticClassLiteral};
 use crate::types::constraints::projection::ProjectionError;
 use crate::types::constraints::{ConstraintSet, IteratorConstraintsExtension};
 use crate::types::relation::{DisjointnessChecker, TypeRelationChecker, try_constraint};
@@ -265,6 +265,13 @@ impl<'db> TupleType<'db> {
         )
     }
 
+    pub(super) fn class_literal(self, db: &'db dyn Db) -> StaticClassLiteral<'db> {
+        let env = ProgramEnvironment::from_program(self.program(db));
+        KnownClass::Tuple
+            .try_to_class_literal(db, &env)
+            .expect("Typeshed should always have a `tuple` class in `builtins.pyi`")
+    }
+
     // N.B. If this method is not Salsa-tracked, we take 10 minutes to check
     // `static-frame` as part of the ecosystem analysis. This is because it's called
     // from `NominalInstanceType::class()`, which is a very hot method.
@@ -275,10 +282,7 @@ impl<'db> TupleType<'db> {
     )]
     pub(crate) fn to_class_type(self, db: &'db dyn Db) -> ClassType<'db> {
         let env = &ProgramEnvironment::from_program(self.program(db));
-        let tuple_class = KnownClass::Tuple
-            .try_to_class_literal(db, env)
-            .expect("Typeshed should always have a `tuple` class in `builtins.pyi`");
-
+        let tuple_class = self.class_literal(db);
         tuple_class.apply_specialization(db, |generic_context| {
             if generic_context.variables(db).len() == 1 {
                 let element_type = self.tuple(db).tuple_class_type(db, env);
@@ -896,11 +900,7 @@ fn to_class_type_cycle_initial<'db>(
     id: salsa::Id,
     self_: TupleType<'db>,
 ) -> ClassType<'db> {
-    let env = &ProgramEnvironment::from_program(self_.program(db));
-    let tuple_class = KnownClass::Tuple
-        .try_to_class_literal(db, env)
-        .expect("Typeshed should always have a `tuple` class in `builtins.pyi`");
-
+    let tuple_class = self_.class_literal(db);
     tuple_class.apply_specialization(db, |generic_context| {
         if generic_context.variables(db).len() == 1 {
             generic_context.specialize_tuple(db, Type::divergent(id), self_)

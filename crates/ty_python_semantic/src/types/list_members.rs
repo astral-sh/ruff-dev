@@ -211,7 +211,7 @@ impl<'db> MemberCollector<'_, 'db> {
     fn collect(&mut self) {
         let db = self.db;
         let env = self.env;
-        let ty = self.receiver;
+        let ty = self.receiver.representative_for_positive_checks(db);
         match ty {
             Type::RecursiveVar(_) => {
                 unreachable!("semantic operation on an unbound recursive variable")

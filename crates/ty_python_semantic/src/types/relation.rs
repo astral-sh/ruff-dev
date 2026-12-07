@@ -3185,6 +3185,16 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 Type::NominalInstance(_) | Type::SubclassOf(_) | Type::Callable(_),
             ) if source.is_object() => self.never(),
 
+            // Every arm excludes at least one attribute. A subclass of object can
+            // supply all the independent attributes, falling outside the union.
+            (Type::NominalInstance(source), Type::Union(union))
+                if source.is_object()
+                    && self.report_context().is_none()
+                    && union.has_independent_attributes(db, env) =>
+            {
+                self.never()
+            }
+
             // `object` and `NewType`s based on it can hold instances of any class, so they
             // aren't subtypes of non-universal protocols. For assignability, still inspect
             // the actual members because `object()` is commonly used as a `Hashable` sentinel.
