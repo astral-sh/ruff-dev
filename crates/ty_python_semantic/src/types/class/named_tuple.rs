@@ -152,7 +152,7 @@ pub struct NamedTupleField<'db> {
 /// ```
 ///
 /// The type of `Point` would be `type[Point]` where `Point` is a `DynamicNamedTupleLiteral`.
-#[salsa::interned(debug, heap_size = ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, heap_size = ruff_memory_usage::heap_size)]
 pub struct DynamicNamedTupleLiteral<'db> {
     /// The name of the namedtuple (from the first argument).
     #[returns(ref)]

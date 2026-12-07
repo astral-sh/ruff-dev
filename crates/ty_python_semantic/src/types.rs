@@ -2166,9 +2166,53 @@ fn normalize_field_specifiers<'db>(
         .collect()
 }
 
+/// A two-byte-aligned Salsa handle for nested class types. Keeping each of
+/// the class, protocol, and dynamic payloads within ten bytes leaves room
+/// for their enclosing tags in a sixteen-byte Type.
+#[repr(Rust, packed(2))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CompactId(std::num::NonZeroU64);
+
+impl salsa::plumbing::AsId for CompactId {
+    #[inline]
+    #[expect(unsafe_code)]
+    fn as_id(&self) -> salsa::Id {
+        // SAFETY: from_id is the only constructor and stores the unmodified
+        // bits of a valid ID, including its generation.
+        unsafe { salsa::Id::from_bits_unchecked(self.0.get()) }
+    }
+}
+
+impl salsa::plumbing::FromId for CompactId {
+    #[inline]
+    fn from_id(id: salsa::Id) -> Self {
+        Self(std::num::NonZeroU64::new(id.as_bits()).expect("nonzero Salsa ID"))
+    }
+}
+
+impl std::fmt::Debug for CompactId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&salsa::plumbing::AsId::as_id(self), f)
+    }
+}
+
+impl PartialOrd for CompactId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompactId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use salsa::plumbing::AsId;
+        self.as_id().cmp(&other.as_id())
+    }
+}
+
 /// Representation of a type: a set of possible values at runtime.
 ///
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+#[repr(u32)]
 pub enum Type<'db> {
     /// The dynamic type: a statically unknown set of values
     Dynamic(DynamicType<'db>),

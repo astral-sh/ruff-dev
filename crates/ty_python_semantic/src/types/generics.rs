@@ -353,7 +353,7 @@ pub(crate) fn typing_self<'db>(
 ///
 /// A generic context always contains at least one type variable. Use `Option<GenericContext>`
 /// to represent a context that may be absent or empty.
-#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(id = crate::types::CompactId, debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct GenericContext<'db> {
     #[returns(copy)]
     pub(crate) program: Program<'db>,
