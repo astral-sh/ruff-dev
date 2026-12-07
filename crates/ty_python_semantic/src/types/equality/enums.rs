@@ -356,6 +356,35 @@ impl<'db> PartitionedEnumComparison<'db> {
     }
 }
 
+pub(super) fn complement_member_truthiness<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+    operator: ComparisonOperator,
+) -> Option<Truthiness> {
+    let ((Type::EnumComplement(complement), member) | (member, Type::EnumComplement(complement))) =
+        (left, right)
+    else {
+        return None;
+    };
+    if member.as_enum_literal()?.enum_class_literal(db) != complement.enum_class_literal(db)
+        || !complement.rest(db).is_empty()
+    {
+        return None;
+    }
+    let mut seen = FxHashSet::default();
+    let left = EnumValueSet::from_type(db, env, left, &mut seen)?;
+    let right = EnumValueSet::from_type(db, env, right, &mut seen)?;
+    let comparison = SameEnumComparison::new(db, left, right, operator);
+    // With distinct keys every member pair has a definite boolean result. Otherwise
+    // an ambiguous pair can take its result type from the comparison method.
+    if comparison.profile.comparison_keys != Some(SameEnumComparisonKeys::Distinct) {
+        return None;
+    }
+    comparison.truthiness(db, operator)
+}
+
 /// Two non-empty value domains from the same enum and the semantics used to compare them.
 ///
 /// This representation avoids constructing and pairwise comparing unions of every declared
@@ -462,15 +491,15 @@ struct EnumValueSet<'db> {
     members: EnumValueSetMembers<'db>,
 }
 
-/// Compact representation of the member names admitted by an [`EnumValueSet`].
+/// Compact representation of the member indices admitted by an [`EnumValueSet`].
 #[derive(Clone)]
 enum EnumValueSetMembers<'db> {
     /// The entire enum domain, including undeclared runtime values when the enum is open.
     All,
-    /// One canonical member name after resolving aliases, and whether its literal is promotable.
-    One { name: &'db Name, promotable: bool },
-    /// An exact set of canonical member names and their literal promotability.
-    Included(FxOrderMap<&'db Name, bool>),
+    /// One canonical member index, and whether its literal is promotable.
+    One { index: usize, promotable: bool },
+    /// An exact set of canonical member indices and their literal promotability.
+    Included(FxOrderMap<usize, bool>),
     /// The enum domain except for the declared members excluded by an enum complement.
     AllExcept(EnumComplementType<'db>),
 }
@@ -498,11 +527,12 @@ impl<'db> EnumValueSet<'db> {
                         return None;
                     };
                     let enum_class = enum_literal.enum_class_literal(db);
-                    let name = enum_class.resolve_member(db, enum_literal.name(db))?;
+                    let (index, _) =
+                        enum_class.resolve_member_with_index(db, enum_literal.name(db))?;
                     EnumValueSet {
                         enum_class,
                         members: EnumValueSetMembers::One {
-                            name,
+                            index,
                             promotable: literal.is_promotable(),
                         },
                     }
@@ -558,12 +588,12 @@ impl<'db> EnumValueSet<'db> {
             }
             enum_class = Some(value_set.enum_class);
             match value_set.members {
-                EnumValueSetMembers::One { name, promotable } => {
-                    Self::insert_member(&mut included, name, promotable);
+                EnumValueSetMembers::One { index, promotable } => {
+                    Self::insert_member(&mut included, index, promotable);
                 }
                 EnumValueSetMembers::Included(members) => {
-                    for (name, promotable) in members {
-                        Self::insert_member(&mut included, name, promotable);
+                    for (index, promotable) in members {
+                        Self::insert_member(&mut included, index, promotable);
                     }
                 }
                 EnumValueSetMembers::All | EnumValueSetMembers::AllExcept(_) => return None,
@@ -575,14 +605,14 @@ impl<'db> EnumValueSet<'db> {
 
     fn from_included(
         enum_class: EnumClassLiteral<'db>,
-        included: FxOrderMap<&'db Name, bool>,
+        included: FxOrderMap<usize, bool>,
     ) -> Option<Self> {
         if included.is_empty() {
             return None;
         }
         let members = if included.len() == 1 {
-            let (name, promotable) = included.into_iter().next()?;
-            EnumValueSetMembers::One { name, promotable }
+            let (index, promotable) = included.into_iter().next()?;
+            EnumValueSetMembers::One { index, promotable }
         } else {
             EnumValueSetMembers::Included(included)
         };
@@ -593,12 +623,8 @@ impl<'db> EnumValueSet<'db> {
     }
 
     /// Insert a member, preserving unpromotable literal provenance if either occurrence has it.
-    fn insert_member(
-        included: &mut FxOrderMap<&'db Name, bool>,
-        name: &'db Name,
-        promotable: bool,
-    ) {
-        match included.entry(name) {
+    fn insert_member(included: &mut FxOrderMap<usize, bool>, index: usize, promotable: bool) {
+        match included.entry(index) {
             ordermap::map::Entry::Vacant(entry) => {
                 entry.insert(promotable);
             }
@@ -645,10 +671,8 @@ impl<'db> EnumValueSet<'db> {
         match &self.members {
             EnumValueSetMembers::All => self.enum_class.member_count(db),
             EnumValueSetMembers::One { .. } => 1,
-            EnumValueSetMembers::Included(names) => names.len(),
-            EnumValueSetMembers::AllExcept(complement) => {
-                self.enum_class.member_count(db) - complement.excluded_names(db).len()
-            }
+            EnumValueSetMembers::Included(indices) => indices.len(),
+            EnumValueSetMembers::AllExcept(complement) => complement.remaining_member_count(db),
         }
     }
 
@@ -668,31 +692,17 @@ impl<'db> EnumValueSet<'db> {
         self.member_count(db) == 1 && self.is_closed(members_are_exhaustive)
     }
 
-    fn member_promotability(&self, db: &'db dyn Db, name: &Name) -> Option<bool> {
-        match &self.members {
-            EnumValueSetMembers::All => Some(true),
-            EnumValueSetMembers::One {
-                name: member,
-                promotable,
-            } => (*member == name).then_some(*promotable),
-            EnumValueSetMembers::Included(members) => members.get(name).copied(),
-            EnumValueSetMembers::AllExcept(complement) => {
-                (!complement.excluded_names(db).contains(name)).then_some(true)
-            }
-        }
-    }
-
     fn overlaps(&self, other: &Self, db: &'db dyn Db) -> bool {
         debug_assert_eq!(self.enum_class, other.enum_class);
         match (&self.members, &other.members) {
             (EnumValueSetMembers::All, _) | (_, EnumValueSetMembers::All) => true,
             (
-                EnumValueSetMembers::One { name: left, .. },
-                EnumValueSetMembers::One { name: right, .. },
+                EnumValueSetMembers::One { index: left, .. },
+                EnumValueSetMembers::One { index: right, .. },
             ) => left == right,
-            (EnumValueSetMembers::One { name, .. }, EnumValueSetMembers::Included(names))
-            | (EnumValueSetMembers::Included(names), EnumValueSetMembers::One { name, .. }) => {
-                names.contains_key(name)
+            (EnumValueSetMembers::One { index, .. }, EnumValueSetMembers::Included(indices))
+            | (EnumValueSetMembers::Included(indices), EnumValueSetMembers::One { index, .. }) => {
+                indices.contains_key(index)
             }
             (EnumValueSetMembers::Included(left), EnumValueSetMembers::Included(right)) => {
                 let (smaller, larger) = if left.len() < right.len() {
@@ -700,25 +710,19 @@ impl<'db> EnumValueSet<'db> {
                 } else {
                     (right, left)
                 };
-                smaller.keys().any(|name| larger.contains_key(name))
+                smaller.keys().any(|index| larger.contains_key(index))
             }
-            (EnumValueSetMembers::One { name, .. }, EnumValueSetMembers::AllExcept(complement))
-            | (EnumValueSetMembers::AllExcept(complement), EnumValueSetMembers::One { name, .. }) => {
-                !complement.excluded_names(db).contains(*name)
+            (EnumValueSetMembers::One { index, .. }, EnumValueSetMembers::AllExcept(domain))
+            | (EnumValueSetMembers::AllExcept(domain), EnumValueSetMembers::One { index, .. }) => {
+                !domain.exclusions(db).contains(*index)
             }
-            (EnumValueSetMembers::Included(names), EnumValueSetMembers::AllExcept(complement))
-            | (EnumValueSetMembers::AllExcept(complement), EnumValueSetMembers::Included(names)) => {
-                names
-                    .keys()
-                    .any(|name| !complement.excluded_names(db).contains(*name))
+            (EnumValueSetMembers::Included(indices), EnumValueSetMembers::AllExcept(domain))
+            | (EnumValueSetMembers::AllExcept(domain), EnumValueSetMembers::Included(indices)) => {
+                domain.admits_any(db, indices.keys().copied())
             }
-            (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => {
-                let left = left.excluded_names(db);
-                let right = right.excluded_names(db);
-                let excluded =
-                    left.len() + right.iter().filter(|name| !left.contains(*name)).count();
-                excluded < self.enum_class.member_count(db)
-            }
+            (EnumValueSetMembers::AllExcept(left), EnumValueSetMembers::AllExcept(right)) => !left
+                .exclusions(db)
+                .covers_all_with(right.exclusions(db), self.enum_class.member_count(db)),
         }
     }
 
@@ -729,15 +733,17 @@ impl<'db> EnumValueSet<'db> {
                 .enum_class
                 .class_literal(db)
                 .to_non_generic_instance(db, env),
-            EnumValueSetMembers::One { name, promotable } => {
-                self.member_type(db, name, *promotable)
+            EnumValueSetMembers::One { index, promotable } => {
+                self.member_type(db, &self.enum_class.member_names(db)[*index], *promotable)
             }
-            EnumValueSetMembers::Included(members) => members
-                .iter()
-                .fold(UnionBuilder::new(db, env), |builder, (name, promotable)| {
-                    builder.add(self.member_type(db, name, *promotable))
-                })
-                .build(),
+            EnumValueSetMembers::Included(members) => {
+                let names = self.enum_class.member_names(db);
+                let mut builder = UnionBuilder::new(db, env);
+                for (&index, &promotable) in members {
+                    builder.add_in_place(self.member_type(db, &names[index], promotable));
+                }
+                builder.build()
+            }
             EnumValueSetMembers::AllExcept(complement) => {
                 if complement.rest(db).is_empty() {
                     Type::EnumComplement(*complement)
@@ -745,7 +751,7 @@ impl<'db> EnumValueSet<'db> {
                     Type::EnumComplement(EnumComplementType::new(
                         db,
                         self.enum_class,
-                        complement.excluded_names(db),
+                        complement.exclusions(db),
                         FxOrderSet::default(),
                     ))
                 }
@@ -763,18 +769,16 @@ impl<'db> EnumValueSet<'db> {
         }
         let (name, promotable) = match &self.members {
             EnumValueSetMembers::All => (self.enum_class.member_names(db).first()?, true),
-            EnumValueSetMembers::One { name, promotable } => (*name, *promotable),
-            EnumValueSetMembers::Included(members) => {
-                let (name, promotable) = members.first()?;
-                (*name, *promotable)
+            EnumValueSetMembers::One { index, promotable } => {
+                (&self.enum_class.member_names(db)[*index], *promotable)
             }
-            EnumValueSetMembers::AllExcept(complement) => (
-                self.enum_class
-                    .member_names(db)
-                    .iter()
-                    .find(|name| !complement.excluded_names(db).contains(*name))?,
-                true,
-            ),
+            EnumValueSetMembers::Included(members) => {
+                let (&index, &promotable) = members.first()?;
+                (&self.enum_class.member_names(db)[index], promotable)
+            }
+            EnumValueSetMembers::AllExcept(complement) => {
+                (complement.remaining_member_names(db).next()?, true)
+            }
         };
         Some(self.member_type(db, name, promotable))
     }
@@ -1139,6 +1143,48 @@ impl<'db> EnumKeyProjection<'db> {
 }
 
 impl<'db> EnumValueSet<'db> {
+    /// Visit the comparison keys of admitted members in declaration order.
+    fn for_each_member_key(
+        &self,
+        db: &'db dyn Db,
+        profile: &'db EnumClassKeyProfile<'db>,
+        mut visit: impl FnMut(usize, Option<EnumComparisonKey<'db>>, bool),
+    ) {
+        // The profile and the exclusion ranges both index the class's canonical member names.
+        let mut visit_index = |index: usize, promotable| {
+            let (name, scalar_key) = &profile.members[index];
+            let key = if profile.semantics == Some(KnownComparisonSemantics::Object) {
+                Some(EnumComparisonKey::Object(self.enum_class, name))
+            } else {
+                scalar_key.map(EnumComparisonKey::Scalar)
+            };
+            visit(index, key, promotable);
+        };
+        match &self.members {
+            EnumValueSetMembers::All => {
+                for index in 0..profile.members.len() {
+                    visit_index(index, true);
+                }
+            }
+            EnumValueSetMembers::One { index, promotable } => visit_index(*index, *promotable),
+            EnumValueSetMembers::Included(members) => {
+                for index in 0..profile.members.len() {
+                    if let Some(&promotable) = members.get(&index) {
+                        visit_index(index, promotable);
+                    }
+                }
+            }
+            EnumValueSetMembers::AllExcept(complement) => {
+                for index in complement
+                    .exclusions(db)
+                    .remaining_indices(profile.members.len())
+                {
+                    visit_index(index, true);
+                }
+            }
+        }
+    }
+
     fn add_keys_to_projection(
         &self,
         db: &'db dyn Db,
@@ -1149,15 +1195,7 @@ impl<'db> EnumValueSet<'db> {
         let semantics = profile.semantics?;
         let key_domain = EnumComparisonKeyDomain::new(self.enum_class, semantics);
 
-        for (name, scalar_key) in &profile.members {
-            if self.member_promotability(db, name).is_none() {
-                continue;
-            }
-            let key = if semantics == KnownComparisonSemantics::Object {
-                Some(EnumComparisonKey::Object(self.enum_class, name))
-            } else {
-                scalar_key.map(EnumComparisonKey::Scalar)
-            };
+        self.for_each_member_key(db, profile, |_, key, _| {
             if let Some(key) = key
                 && let Some(domain) = key.domain()
             {
@@ -1166,7 +1204,7 @@ impl<'db> EnumValueSet<'db> {
             } else {
                 projection.unknown_domains.insert(key_domain);
             }
-        }
+        });
 
         if !self.is_closed(profile.members_are_exhaustive) {
             projection.unknown_domains.insert(key_domain);
@@ -1181,21 +1219,13 @@ impl<'db> EnumValueSet<'db> {
         keys: &FxHashSet<EnumComparisonKey<'db>>,
     ) -> Result<Option<Self>, ()> {
         let profile = enum_class_key_profile(db, self.enum_class, operator);
-        let semantics = profile.semantics.ok_or(())?;
+        profile.semantics.ok_or(())?;
         let mut included = FxOrderMap::default();
-        for (name, scalar_key) in &profile.members {
-            let Some(promotable) = self.member_promotability(db, name) else {
-                continue;
-            };
-            let key = if semantics == KnownComparisonSemantics::Object {
-                Some(EnumComparisonKey::Object(self.enum_class, name))
-            } else {
-                scalar_key.map(EnumComparisonKey::Scalar)
-            };
+        self.for_each_member_key(db, profile, |index, key, promotable| {
             if key.is_some_and(|key| keys.contains(&key)) {
-                Self::insert_member(&mut included, name, promotable);
+                Self::insert_member(&mut included, index, promotable);
             }
-        }
+        });
         if included.len() == self.member_count(db) && self.is_closed(profile.members_are_exhaustive)
         {
             return Ok(Some(self.clone()));

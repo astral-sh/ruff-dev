@@ -426,8 +426,8 @@ fn normalize_enum_complement_unions<'db>(
         };
         let enum_class = complement.enum_class(db);
         let enum_class_literal = complement.enum_class_literal(db);
-        let mut shared_excluded_names: FxHashSet<_> =
-            complement.excluded_names(db).iter().cloned().collect();
+        let mut shared_exclusions = complement.exclusions(db).clone();
+        let mut restored_names = FxHashSet::default();
 
         let mut remove_indices = Vec::new();
         for (index, ty) in types.iter().enumerate() {
@@ -439,8 +439,17 @@ fn normalize_enum_complement_unions<'db>(
                 if other_complement.enum_class(db) == enum_class
                     && other_complement.rest(db) == complement.rest(db)
                 {
-                    shared_excluded_names
-                        .retain(|name| other_complement.excluded_names(db).contains(name));
+                    if other_complement.enum_class_literal(db) == enum_class_literal {
+                        shared_exclusions =
+                            shared_exclusions.intersection(other_complement.exclusions(db));
+                    } else {
+                        // Two views of the same class can have different member positions during inference.
+                        restored_names.extend(
+                            shared_exclusions
+                                .names(db, enum_class_literal)
+                                .filter(|name| !other_complement.excludes_name(db, name)),
+                        );
+                    }
                     remove_indices.push(index);
                 }
                 continue;
@@ -461,7 +470,7 @@ fn normalize_enum_complement_unions<'db>(
             else {
                 continue;
             };
-            shared_excluded_names.remove(canonical_name);
+            restored_names.insert(canonical_name);
             remove_indices.push(index);
         }
 
@@ -471,11 +480,10 @@ fn normalize_enum_complement_unions<'db>(
             for rest in complement.rest(db) {
                 builder.add_positive_in_place(*rest);
             }
-            for name in enum_class_literal
-                .member_names(db)
-                .iter()
-                .filter(|name| shared_excluded_names.contains(*name))
-            {
+            for name in shared_exclusions.names(db, enum_class_literal) {
+                if restored_names.contains(name) {
+                    continue;
+                }
                 builder.add_negative_in_place(Type::enum_literal(EnumLiteralType::new(
                     db,
                     enum_class_literal,

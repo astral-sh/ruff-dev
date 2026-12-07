@@ -1237,6 +1237,15 @@ impl<'db> Type<'db> {
     /// A `true` result still needs a relation check. For example, an alias may expand to `Never`.
     fn might_be_equivalent_to_never(self, db: &'db dyn Db) -> bool {
         match self {
+            // A plain complement with any known remaining member is inhabited. Checking
+            // this through the relation would intern an intersection for each failed guard.
+            Type::EnumComplement(complement)
+                if complement.rest(db).is_empty()
+                    && complement.enum_class_literal(db).aliases_are_known(db)
+                    && complement.remaining_member_count(db) > 0 =>
+            {
+                false
+            }
             Type::NominalInstance(_)
             | Type::LiteralValue(_)
             | Type::Dynamic(_)
