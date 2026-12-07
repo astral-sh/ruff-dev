@@ -267,9 +267,7 @@ impl PreviousDefinitions {
 }
 
 impl Declarations {
-    pub(super) fn undeclared_reachability_constraint(
-        &self,
-    ) -> Option<ScopedReachabilityConstraintId> {
+    fn undeclared_reachability_constraint(&self) -> Option<ScopedReachabilityConstraintId> {
         let [declaration] = self.live_declarations.as_slice() else {
             return None;
         };
