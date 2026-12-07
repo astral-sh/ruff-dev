@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use crate::ast_node_ref::AstNodeRef;
 use crate::db::Db;
 use crate::scope::ScopeId;
+use crate::scope::SourceLocation;
 use crate::{Program, ProgramFile};
 use ruff_db::PythonFile;
 use ruff_db::files::File;
@@ -130,12 +133,9 @@ pub enum ExpressionKind {
 /// * an argument of a cross-module query
 #[salsa::tracked(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct Expression<'db> {
-    /// The scope in which the expression occurs.
-    ///
-    /// Storing the interned scope avoids retaining the file and file-local scope separately, at
-    /// the cost of database lookups when either of those values is needed.
-    #[returns(copy)]
-    pub scope_id: ScopeId<'db>,
+    /// The scope and the file inputs used to infer this expression.
+    #[returns(ref)]
+    source: Arc<SourceLocation<'db>>,
 
     /// AST references, which are refreshed together whenever the file is re-indexed.
     #[no_eq]
@@ -166,9 +166,25 @@ impl<'db> Expression<'db> {
         assigned_to: Option<AstNodeRef<ast::StmtAssign>>,
         kind: ExpressionKind,
     ) -> Self {
+        Self::from_source(
+            db,
+            Arc::new(SourceLocation::new(db, scope_id)),
+            node_ref,
+            assigned_to,
+            kind,
+        )
+    }
+
+    pub(crate) fn from_source<D: salsa::Database + ?Sized>(
+        db: &'db D,
+        source: Arc<SourceLocation<'db>>,
+        node_ref: AstNodeRef<ast::Expr>,
+        assigned_to: Option<AstNodeRef<ast::StmtAssign>>,
+        kind: ExpressionKind,
+    ) -> Self {
         Self::new_internal(
             db,
-            scope_id,
+            source,
             ExpressionAstNodes {
                 node_ref,
                 assigned_to,
@@ -196,23 +212,46 @@ impl<'db> Expression<'db> {
         self.nodes(db).assigned_to.clone()
     }
 
+    pub fn scope_id<D: salsa::Database + ?Sized>(self, db: &'db D) -> ScopeId<'db> {
+        self.source(db).scope
+    }
+
+    /// Both forms of the enclosing scope identifier.
+    pub fn scope_ids(self, db: &'db dyn Db) -> (ScopeId<'db>, crate::scope::FileScopeId) {
+        let source = self.source(db);
+        (source.scope, source.id)
+    }
+
+    pub fn load_module(self, db: &'db dyn Db) -> ruff_db::parsed::ParsedModuleRef {
+        let source = self.source(db);
+        if let Some(index) = source.owner.published_index() {
+            index.load_module(db)
+        } else {
+            ruff_db::parsed::parsed_module(db, source.owner.python_file).load(db)
+        }
+    }
+
+    pub fn semantic_index(self, db: &'db dyn Db) -> &'db crate::SemanticIndex<'db> {
+        self.source(db).semantic_index(db)
+    }
+
     pub fn scope(self, db: &'db dyn Db) -> ScopeId<'db> {
         self.scope_id(db)
     }
 
     pub fn file(self, db: &'db dyn Db) -> File {
-        self.scope_id(db).file(db)
+        self.source(db).owner.file
     }
 
     pub fn python_file(self, db: &'db dyn Db) -> PythonFile<'db> {
-        self.scope_id(db).python_file(db)
+        self.source(db).owner.python_file
     }
 
     pub fn program_file(self, db: &'db dyn Db) -> ProgramFile<'db> {
-        self.scope_id(db).program_file(db)
+        self.source(db).owner.program_file
     }
 
     pub fn program(self, db: &'db dyn Db) -> Program<'db> {
-        self.scope_id(db).program(db)
+        self.source(db).owner.program
     }
 }

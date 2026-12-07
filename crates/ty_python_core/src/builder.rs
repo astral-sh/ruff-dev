@@ -8,7 +8,7 @@ use itertools::Itertools;
 use ruff_python_ast::helpers::{Truthiness, any_over_expr, is_dotted_name};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
-use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::parsed::ParsedModuleRef;
 
 use ruff_db::source::{SourceText, source_text};
 use ruff_index::IndexVec;
@@ -60,6 +60,7 @@ use crate::re_exports::exported_names;
 use crate::reachability_constraints::{
     ReachabilityConstraintsBuilder, ScopedReachabilityConstraintId,
 };
+use crate::scope::SourceLocation;
 use crate::scope::{
     FileScopeId, NodeWithScopeKey, NodeWithScopeKind, NodeWithScopeRef, Scope, ScopeId, ScopeKind,
     ScopeLaziness,
@@ -245,6 +246,7 @@ impl ConditionFlowSnapshot {
 }
 
 pub(super) struct SemanticIndexBuilder<'db, 'ast> {
+    owner: Arc<crate::IndexOwner<'db>>,
     // Builder state
     db: &'db dyn Db,
     file: ProgramFile<'db>,
@@ -287,7 +289,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
 
     // Semantic Index fields
     scopes: IndexVec<FileScopeId, Scope>,
-    scope_ids_by_scope: IndexVec<FileScopeId, ScopeId<'db>>,
+    sources: IndexVec<FileScopeId, Arc<SourceLocation<'db>>>,
     place_tables: IndexVec<FileScopeId, PlaceTableBuilder>,
     ast_ids: AstIdsBuilder<'db>,
     deferred_parameters: Vec<(DefinitionNodeKey, (FileScopeId, u32))>,
@@ -333,9 +335,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         db: &'db dyn Db,
         file: ProgramFile<'db>,
         module_ref: &'ast ParsedModuleRef,
+        owner: Arc<crate::IndexOwner<'db>>,
     ) -> Self {
         let source_file = file.file(db);
         let mut builder = Self {
+            owner,
             db,
             file,
             source_type: source_file.source_type(db),
@@ -355,7 +359,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             place_tables: IndexVec::new(),
             ast_ids: AstIdsBuilder::with_node_count(module_ref.node_count()),
             deferred_parameters: Vec::new(),
-            scope_ids_by_scope: IndexVec::new(),
+            sources: IndexVec::new(),
             use_def_maps: UseDefMaps::default(),
 
             scopes_by_node: FxHashMap::default(),
@@ -408,8 +412,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.current_scope_info().file_scope_id
     }
 
+    fn current_source(&self) -> &Arc<SourceLocation<'db>> {
+        &self.sources[self.current_scope()]
+    }
+
     fn current_scope_id(&self) -> ScopeId<'db> {
-        self.scope_ids_by_scope[self.current_scope()]
+        self.current_source().scope()
     }
 
     fn mark_current_comprehension_async(&mut self) {
@@ -531,9 +539,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.place_tables.push(PlaceTableBuilder::default());
         self.use_def_maps.push(scope_kind);
 
-        let scope_id = ScopeId::new(self.db, self.file, file_scope_id);
+        let scope_id = ScopeId::new(self.db, (self.owner.clone(), file_scope_id));
 
-        self.scope_ids_by_scope.push(scope_id);
+        self.sources.push(Arc::new(SourceLocation {
+            scope: scope_id,
+            owner: self.owner.clone(),
+            id: file_scope_id,
+        }));
         let previous = self.scopes_by_node.insert(node.node_key(), file_scope_id);
         debug_assert_eq!(previous, None);
 
@@ -1324,9 +1336,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             // Keep the stored order stable across semantic-index rebuilds.
             loop_headers.sort_unstable();
 
-            let aliased_expression = Expression::new(
+            let aliased_expression = Expression::from_source(
                 self.db,
-                self.scope_ids_by_scope[alias.expression_scope],
+                self.sources[alias.expression_scope].clone(),
                 AstNodeRef::new(self.module, alias.expression),
                 None,
                 ExpressionKind::Normal,
@@ -1581,8 +1593,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let node = definition_node.into();
         let kind = node.into_owned(self.module);
         let is_reexported = kind.is_reexported();
-        let definition =
-            Definition::new(self.db, self.current_scope_id(), place, kind, is_reexported);
+        let definition = Definition::new(
+            self.db,
+            self.current_source().clone(),
+            place,
+            kind,
+            is_reexported,
+        );
 
         match node {
             // Loop headers are retrieved through the loop token.
@@ -1966,7 +1983,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             let place: ScopedPlaceId = self.add_symbol(name.clone()).into();
             let definition = Definition::new(
                 self.db,
-                self.current_scope_id(),
+                self.current_source().clone(),
                 place,
                 DefinitionKind::NestedBindings(Box::new(NestedBindingsDefinitionKind {
                     name,
@@ -2057,7 +2074,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
             let definition = Definition::new(
                 self.db,
-                self.current_scope_id(),
+                self.current_source().clone(),
                 place,
                 DefinitionKind::NestedBindings(Box::new(NestedBindingsDefinitionKind {
                     name,
@@ -2995,9 +3012,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         expression_kind: ExpressionKind,
         assigned_to: Option<&ast::StmtAssign>,
     ) -> Expression<'db> {
-        let expression = Expression::new(
+        let expression = Expression::from_source(
             self.db,
-            self.current_scope_id(),
+            self.current_source().clone(),
             AstNodeRef::new(self.module, expression_node),
             assigned_to.map(|assigned_to| AstNodeRef::new(self.module, assigned_to)),
             expression_kind,
@@ -3468,6 +3485,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             .collect();
 
         SemanticIndex {
+            program: self.file.program(self.db),
+            module: None,
+            program_file: self.file,
+            python_file: self.file.python_file(self.db),
+            file: self.file.file(self.db),
             deferred_parameters: FrozenMap::from_entries(self.deferred_parameters),
             place_tables,
             scopes: self.scopes.into(),
@@ -3475,7 +3497,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             expressions_by_node: self.expressions_by_node,
             unpacks_by_target: FrozenMap::from(self.unpacks_by_target),
             statements_by_node: self.statements_by_node,
-            scope_ids_by_scope: self.scope_ids_by_scope.into(),
+            scope_ids_by_scope: self.sources.iter().map(|source| source.scope()).collect(),
             ast_ids,
             scopes_by_node: self.scopes_by_node,
             use_def_maps: self.use_def_maps.finish(),
@@ -5579,10 +5601,11 @@ pub(super) fn stub_parameters<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Box<[StubParameter<'db>]> {
-    let module = parsed_module(db, scope.python_file(db)).load(db);
-    let function = scope.node(db).expect_function().node(&module);
-    let table =
-        crate::semantic_index(db, scope.program_file(db)).place_table(scope.file_scope_id(db));
+    let source = Arc::new(SourceLocation::new(db, scope));
+    let (index, id) = scope.index_and_id(db);
+    let module = index.load_module(db);
+    let function = index.scope(id).node().expect_function().node(&module);
+    let table = index.place_table(id);
     parameter_nodes(&function.parameters)
         .map(|node| {
             let parameter = node.parameter();
@@ -5593,7 +5616,7 @@ pub(super) fn stub_parameters<'db>(
             let is_reexported = kind.is_reexported();
             StubParameter {
                 symbol,
-                definition: Definition::new(db, scope, symbol.into(), kind, is_reexported),
+                definition: Definition::new(db, source.clone(), symbol.into(), kind, is_reexported),
                 annotated: parameter.annotation.is_some(),
             }
         })

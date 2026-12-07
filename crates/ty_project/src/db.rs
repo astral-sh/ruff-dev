@@ -1,7 +1,7 @@
 use std::fmt::Formatter;
 use std::panic::RefUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::{cmp, fmt};
 
 pub use self::changes::ChangeResult;
@@ -110,6 +110,8 @@ pub struct ProjectDatabase {
     project: Option<Project>,
     /// Shared across snapshots and full walks because the database can reuse cached checks.
     has_completed_full_check: Arc<AtomicBool>,
+    /// The first semantic index, or freezing before it, fixes the mode for all snapshots.
+    one_shot_check: Arc<OnceLock<bool>>,
     files: Files,
     uv_environments: UvEnvironments,
 
@@ -153,6 +155,10 @@ impl ProjectDatabase {
     pub fn freeze(&mut self) {
         self.project().freeze(self);
         self.files.freeze();
+        // Files discovered before freezing can still be edited. Share an index with
+        // its scopes only if all source inputs were frozen at creation.
+        self.one_shot_check
+            .get_or_init(|| !self.files.has_system_files());
     }
 
     /// Permanently marks the project as never having open files.
@@ -178,6 +184,7 @@ impl ProjectDatabase {
         let mut db = Self {
             project: None,
             has_completed_full_check: Arc::new(AtomicBool::new(false)),
+            one_shot_check: Arc::default(),
             storage: salsa::Storage::new(if tracing::enabled!(tracing::Level::TRACE) {
                 Some(Box::new({
                     move |event: Event| {
@@ -679,6 +686,10 @@ impl SemanticDb for ProjectDatabase {
 
 #[salsa::db]
 impl ty_python_core::Db for ProjectDatabase {
+    fn is_one_shot(&self) -> bool {
+        *self.one_shot_check.get_or_init(|| false)
+    }
+
     fn should_check_file(&self, file: File) -> bool {
         self.project
             .is_some_and(|_| crate::should_check_file(self, file))
@@ -1100,6 +1111,32 @@ mod tests {
             assert_function_query_was_not_run_by_name(&db, query, None, &events);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn freezing_after_indexing_preserves_scope_identity() -> anyhow::Result<()> {
+        use salsa::plumbing::AsId;
+        use ty_python_core::global_scope;
+
+        let system = TestSystem::default();
+        let fs = system.memory_file_system().clone();
+        let root = SystemPathBuf::from("/project");
+        let path = root.join("main.py");
+        fs.write_file_all(&path, "x = 1")?;
+        let metadata = ProjectMetadata::discover(&root, &system)?;
+        let mut db = ProjectDatabase::fallible(metadata, system)?;
+        let file = system_path_to_file(&db, &path)?;
+        let before = {
+            let snapshot = db.clone();
+            global_scope(&snapshot, snapshot.program_file(file)).as_id()
+        };
+
+        fs.write_file_all(&path, "x = 2")?;
+        db.apply_changes(&[ChangeEvent::file_content_changed(path)]);
+        db.freeze();
+
+        assert_eq!(before, global_scope(&db, db.program_file(file)).as_id());
         Ok(())
     }
 

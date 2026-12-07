@@ -87,8 +87,8 @@ pub struct StaticClassLiteral<'db> {
     #[returns(ref)]
     pub(crate) name: Name,
 
-    #[returns(copy)]
-    pub(crate) body_scope: ScopeId<'db>,
+    #[returns(ref)]
+    pub(super) source: ty_python_core::scope::SourceLocation<'db>,
 
     #[returns(copy)]
     pub(crate) header: StaticClassHeader<'db>,
@@ -221,6 +221,10 @@ struct ClassNamespace<'db> {
 
 #[salsa::tracked]
 impl<'db> StaticClassLiteral<'db> {
+    pub(crate) fn body_scope(self, db: &'db dyn Db) -> ScopeId<'db> {
+        self.source(db).scope()
+    }
+
     pub(crate) fn known(self, db: &'db dyn Db) -> Option<KnownClass> {
         self.header(db).known
     }
@@ -288,7 +292,7 @@ impl<'db> StaticClassLiteral<'db> {
         Self::new(
             db,
             self.name(db),
-            self.body_scope(db),
+            self.source(db),
             StaticClassHeader {
                 dataclass_params,
                 ..self.header(db)
@@ -604,15 +608,15 @@ impl<'db> StaticClassLiteral<'db> {
     }
 
     pub(crate) fn file(self, db: &dyn Db) -> File {
-        self.body_scope(db).file(db)
+        self.source(db).file()
     }
 
     pub(crate) fn python_file(self, db: &'db dyn Db) -> PythonFile<'db> {
-        self.body_scope(db).python_file(db)
+        self.source(db).python_file()
     }
 
     pub(crate) fn program_file(self, db: &'db dyn Db) -> ProgramFile<'db> {
-        self.body_scope(db).program_file(db)
+        self.source(db).program_file()
     }
 
     /// Return the original [`ast::StmtClassDef`] node associated with this class
@@ -625,9 +629,8 @@ impl<'db> StaticClassLiteral<'db> {
     }
 
     pub(crate) fn definition(self, db: &'db dyn Db) -> Definition<'db> {
-        let body_scope = self.body_scope(db);
-        let index = semantic_index(db, body_scope.program_file(db));
-        index.expect_single_definition(db, body_scope.node(db).expect_class())
+        let (index, id) = self.source(db).index_and_id(db);
+        index.expect_single_definition(db, index.scope(id).node().expect_class())
     }
 
     pub(crate) fn apply_specialization(
@@ -1068,7 +1071,9 @@ impl<'db> StaticClassLiteral<'db> {
             return false;
         }
 
-        if place_table(db, self.body_scope(db))
+        if self
+            .source(db)
+            .place_table(db)
             .symbol_id("__getattribute__")
             .is_some()
         {

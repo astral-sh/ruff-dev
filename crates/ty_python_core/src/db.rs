@@ -7,6 +7,14 @@ use crate::program::{Program, ProgramSettings};
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
 pub trait Db: ModuleResolverDb {
+    /// Whether this database has been reserved for a single check.
+    ///
+    /// When enabled, an index can publish its contents to its scope identities.
+    /// Incremental consumers rely on those identities surviving subsequent edits.
+    fn is_one_shot(&self) -> bool {
+        false
+    }
+
     /// Whether indexing and type inference should collect diagnostics for this file.
     /// An editor can collect diagnostics for closed files and report them when opened.
     fn should_check_file(&self, file: File) -> bool;

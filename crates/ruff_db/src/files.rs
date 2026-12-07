@@ -93,6 +93,12 @@ impl Files {
         self.inner.frozen.store(true, Ordering::Relaxed);
     }
 
+    /// Whether any system file (including virtual and missing files) has been registered.
+    /// Those inputs keep their durability across [`Self::freeze`].
+    pub fn has_system_files(&self) -> bool {
+        !self.inner.system_by_path.is_empty() || !self.inner.system_virtual_by_path.is_empty()
+    }
+
     fn input_durability(&self, default: Durability) -> Durability {
         if self.inner.frozen.load(Ordering::Relaxed) {
             Durability::NEVER_CHANGE

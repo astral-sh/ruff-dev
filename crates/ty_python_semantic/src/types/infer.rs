@@ -67,7 +67,7 @@ use builder::TypeInferenceBuilder;
 pub(super) use comparisons::{RichCompareOperator, UnsupportedComparisonError};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::{Expression, ExpressionKind};
-use ty_python_core::scope::ScopeId;
+use ty_python_core::scope::{FileScopeId, ScopeId};
 use ty_python_core::statement::StatementInner;
 use ty_python_core::unpack::Unpack;
 use ty_python_core::{ExpressionNodeKey, SemanticIndex, Statement, Truthiness, semantic_index};
@@ -268,9 +268,10 @@ pub(crate) fn infer_definition_types<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> DefinitionInference<'db> {
-    let program_file = definition.program_file(db);
-    let python_file = program_file.python_file(db);
-    let module = parsed_module(db, python_file).load(db);
+    let index = definition.semantic_index(db);
+    let program_file = index.program_file;
+    let python_file = index.python_file;
+    let module = index.load_module(db);
     let _span = tracing::trace_span!(
         "infer_definition_types",
         range = ?definition.kind(db).target_range(&module),
@@ -278,9 +279,17 @@ pub(crate) fn infer_definition_types<'db>(
     )
     .entered();
 
-    let env = ProgramEnvironment::from_file(program_file);
-    TypeInferenceBuilder::for_definition(db, &env, definition, &module)
-        .finish_definition(definition)
+    let env = ProgramEnvironment::from_program(index.program);
+    TypeInferenceBuilder::new(
+        db,
+        &env,
+        InferenceRegion::Definition(definition),
+        index.file,
+        program_file,
+        index,
+        &module,
+    )
+    .finish_definition(definition)
 }
 
 /// Returns `true` if the definition refers to a dictionary-key binding that should be discarded.
@@ -327,18 +336,17 @@ pub(crate) fn function_known_decorators<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> FunctionDecoratorInference<'db> {
-    let program_file = definition.program_file(db);
-    let python_file = program_file.python_file(db);
-    let module = parsed_module(db, python_file).load(db);
-    let index = semantic_index(db, program_file);
+    let index = definition.semantic_index(db);
+    let program_file = index.program_file;
+    let module = index.load_module(db);
 
-    let env = ProgramEnvironment::from_file(program_file);
+    let env = ProgramEnvironment::from_program(index.program);
 
     TypeInferenceBuilder::new(
         db,
         &env,
         InferenceRegion::FunctionDecorators(definition),
-        python_file.file(db),
+        index.file,
         program_file,
         index,
         &module,
@@ -431,9 +439,10 @@ pub(crate) fn infer_deferred_types<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> DefinitionInference<'db> {
-    let program_file = definition.program_file(db);
-    let python_file = program_file.python_file(db);
-    let module = parsed_module(db, python_file).load(db);
+    let index = definition.semantic_index(db);
+    let program_file = index.program_file;
+    let python_file = index.python_file;
+    let module = index.load_module(db);
     let _span = tracing::trace_span!(
         "infer_deferred_types",
         definition = ?definition.as_id(),
@@ -442,15 +451,13 @@ pub(crate) fn infer_deferred_types<'db>(
     )
     .entered();
 
-    let index = semantic_index(db, program_file);
-
-    let env = ProgramEnvironment::from_file(program_file);
+    let env = ProgramEnvironment::from_program(index.program);
 
     TypeInferenceBuilder::new(
         db,
         &env,
         InferenceRegion::Deferred(definition),
-        python_file.file(db),
+        index.file,
         program_file,
         index,
         &module,
@@ -477,17 +484,16 @@ pub(crate) fn infer_function_default_types<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> DefinitionInference<'db> {
-    let program_file = definition.program_file(db);
-    let python_file = program_file.python_file(db);
-    let module = parsed_module(db, python_file).load(db);
-    let index = semantic_index(db, program_file);
-    let env = ProgramEnvironment::from_file(program_file);
+    let index = definition.semantic_index(db);
+    let program_file = index.program_file;
+    let module = index.load_module(db);
+    let env = ProgramEnvironment::from_program(index.program);
 
     TypeInferenceBuilder::new(
         db,
         &env,
         InferenceRegion::FunctionDefaults(definition),
-        python_file.file(db),
+        index.file,
         program_file,
         index,
         &module,
@@ -552,25 +558,21 @@ pub(crate) fn infer_scope_types_impl<'db>(
     input: InferScope<'db>,
 ) -> ScopeInference<'db> {
     let (scope, tcx) = input.into_inner(db);
-    let program_file = scope.program_file(db);
-    let python_file = program_file.python_file(db);
+    let index = scope.semantic_index(db);
+    let python_file = index.python_file;
     let _span =
         tracing::trace_span!("infer_scope_types", scope=?scope.as_id(), ?python_file).entered();
 
-    let module = parsed_module(db, python_file).load(db);
+    let module = index.load_module(db);
 
-    // Using the index here is fine because the code below depends on the AST anyway.
-    // The isolation of the query is by the return inferred types.
-    let index = semantic_index(db, program_file);
-
-    let env = ProgramEnvironment::from_file(program_file);
+    let env = ProgramEnvironment::from_program(index.program);
 
     TypeInferenceBuilder::new(
         db,
         &env,
         InferenceRegion::Scope(scope, tcx),
-        python_file.file(db),
-        program_file,
+        index.file,
+        index.program_file,
         index,
         &module,
     )
@@ -631,8 +633,8 @@ fn evaluate_predicate_truthiness<'db>(db: &'db dyn Db, expression: Expression<'d
         return Truthiness::Ambiguous;
     };
     let inference = infer_expression_types(db, expression, TypeContext::default());
-    let env = ProgramEnvironment::from_scope(expression.scope(db));
-    let module = parsed_module(db, expression.python_file(db)).load(db);
+    let env = ProgramEnvironment::from_program(expression.program(db));
+    let module = expression.load_module(db);
     TruthinessAnalyzer::new(
         db,
         &env,
@@ -658,9 +660,10 @@ pub(super) fn infer_expression_types_impl<'db>(
 ) -> ExpressionInference<'db> {
     let (expression, tcx) = input.into_inner(db);
 
-    let program_file = expression.program_file(db);
-    let python_file = program_file.python_file(db);
-    let module = parsed_module(db, python_file).load(db);
+    let index = expression.semantic_index(db);
+    let program_file = index.program_file;
+    let python_file = index.python_file;
+    let module = index.load_module(db);
     let _span = tracing::trace_span!(
         "infer_expression_types",
         expression = ?expression.as_id(),
@@ -669,15 +672,13 @@ pub(super) fn infer_expression_types_impl<'db>(
     )
     .entered();
 
-    let index = semantic_index(db, program_file);
-
-    let env = ProgramEnvironment::from_file(program_file);
+    let env = ProgramEnvironment::from_program(index.program);
 
     TypeInferenceBuilder::new(
         db,
         &env,
         InferenceRegion::Expression(expression, tcx),
-        python_file.file(db),
+        index.file,
         program_file,
         index,
         &module,
@@ -779,9 +780,9 @@ fn infer_statement_types_impl<'db>(
     db: &'db dyn Db,
     statement: StatementInner<'db>,
 ) -> StatementInferenceInner<'db> {
-    let program_file = statement.program_file(db);
-    let python_file = program_file.python_file(db);
-    let module = parsed_module(db, python_file).load(db);
+    let index = statement.scope(db).semantic_index(db);
+    let python_file = index.python_file;
+    let module = index.load_module(db);
     let _span = tracing::trace_span!(
         "infer_statement_types",
         statement = ?statement.as_id(),
@@ -790,16 +791,14 @@ fn infer_statement_types_impl<'db>(
     )
     .entered();
 
-    let index = semantic_index(db, program_file);
-
-    let env = ProgramEnvironment::from_file(program_file);
+    let env = ProgramEnvironment::from_program(index.program);
 
     TypeInferenceBuilder::new(
         db,
         &env,
         InferenceRegion::Statement(statement),
-        python_file.file(db),
-        program_file,
+        index.file,
+        index.program_file,
         index,
         &module,
     )
@@ -1010,16 +1009,17 @@ impl<'db> InferenceRegion<'db> {
         !matches!(self, Self::Scope(..))
     }
 
-    fn scope(self, db: &'db dyn Db) -> ScopeId<'db> {
-        match self {
+    fn scope_ids(self, db: &'db dyn Db) -> (ScopeId<'db>, FileScopeId) {
+        let scope = match self {
             InferenceRegion::Statement(statement) => statement.scope(db),
-            InferenceRegion::Expression(expression, _) => expression.scope(db),
+            InferenceRegion::Expression(expression, _) => return expression.scope_ids(db),
             InferenceRegion::Definition(definition)
             | InferenceRegion::FunctionDecorators(definition)
             | InferenceRegion::FunctionDefaults(definition)
-            | InferenceRegion::Deferred(definition) => definition.scope(db),
+            | InferenceRegion::Deferred(definition) => return definition.scope_ids(db),
             InferenceRegion::Scope(scope, _) => scope,
-        }
+        };
+        (scope, scope.file_scope_id(db))
     }
 }
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ruff_db::PythonFile;
 use ruff_db::files::{File, FileRange};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -17,6 +19,7 @@ use crate::member::ScopedMemberId;
 use crate::node_key::NodeKey;
 use crate::place::ScopedPlaceId;
 use crate::predicate::PatternPredicate;
+use crate::scope::SourceLocation;
 use crate::scope::{FileScopeId, ScopeId};
 use crate::symbol::ScopedSymbolId;
 use crate::unpack::{Unpack, UnpackPosition};
@@ -39,12 +42,9 @@ use crate::{Db, Program, SemanticIndex};
 )]
 #[derive(Ord, PartialOrd)]
 pub struct Definition<'db> {
-    /// The scope in which the definition occurs.
-    ///
-    /// Storing the interned scope avoids retaining the file and file-local scope separately, at
-    /// the cost of database lookups when either of those values is needed.
-    #[returns(copy)]
-    pub scope_id: ScopeId<'db>,
+    /// The scope and the file inputs used to infer this definition.
+    #[returns(ref)]
+    source: Arc<SourceLocation<'db>>,
 
     /// The place ID and re-export state of the definition.
     #[returns(copy)]
@@ -64,17 +64,26 @@ impl get_size2::GetSize for Definition<'_> {}
 impl<'db> Definition<'db> {
     pub(crate) fn new(
         db: &'db dyn Db,
-        scope_id: ScopeId<'db>,
+        source: Arc<SourceLocation<'db>>,
         place: ScopedPlaceId,
         kind: DefinitionKind<'db>,
         is_reexported: bool,
     ) -> Self {
-        Self::new_internal(
-            db,
-            scope_id,
-            DefinitionPlace::new(place, is_reexported),
-            kind,
-        )
+        Self::new_internal(db, source, DefinitionPlace::new(place, is_reexported), kind)
+    }
+
+    pub fn scope_id<D: salsa::Database + ?Sized>(self, db: &'db D) -> ScopeId<'db> {
+        self.source(db).scope
+    }
+
+    /// Both forms of the enclosing scope identifier.
+    pub fn scope_ids(self, db: &'db dyn Db) -> (ScopeId<'db>, crate::scope::FileScopeId) {
+        let source = self.source(db);
+        (source.scope, source.id)
+    }
+
+    pub fn semantic_index(self, db: &'db dyn Db) -> &'db crate::SemanticIndex<'db> {
+        self.source(db).semantic_index(db)
     }
 
     pub fn scope(self, db: &'db dyn Db) -> ScopeId<'db> {
@@ -82,23 +91,23 @@ impl<'db> Definition<'db> {
     }
 
     pub fn file(self, db: &'db dyn Db) -> File {
-        self.scope_id(db).file(db)
+        self.source(db).owner.file
     }
 
     pub fn python_file(self, db: &'db dyn Db) -> PythonFile<'db> {
-        self.scope_id(db).python_file(db)
+        self.source(db).owner.python_file
     }
 
     pub fn program_file(self, db: &'db dyn Db) -> ProgramFile<'db> {
-        self.scope_id(db).program_file(db)
+        self.source(db).owner.program_file
     }
 
     pub fn program(self, db: &'db dyn Db) -> Program<'db> {
-        self.scope_id(db).program(db)
+        self.source(db).owner.program
     }
 
     pub fn file_scope(self, db: &'db dyn Db) -> FileScopeId {
-        self.scope_id(db).file_scope_id(db)
+        self.source(db).id
     }
 
     pub fn place(self, db: &'db dyn Db) -> ScopedPlaceId {

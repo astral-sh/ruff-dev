@@ -5,10 +5,11 @@
 use ruff_python_ast as ast;
 use std::iter::{FusedIterator, once};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::parsed::{ParsedModule, ParsedModuleRef, parsed_module};
+use ruff_db::{PythonFile, files::File};
 
 use ruff_index::{FrozenIndexVec, IndexSlice};
 use ruff_python_ast::name::Name;
@@ -77,26 +78,102 @@ pub use program_file::ProgramFile;
 /// Returns the semantic index for `file`.
 ///
 /// Prefer using [`symbol_table`] when working with symbols from a single scope.
-#[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size)]
-pub fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SemanticIndex<'db> {
+#[salsa::tracked(returns(deref), no_eq, heap_size=ruff_memory_usage::heap_size)]
+pub fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Arc<SemanticIndex<'db>> {
     let _span = tracing::trace_span!("semantic_index", ?file).entered();
 
-    let module = parsed_module(db, file.python_file(db)).load(db);
+    let parsed = parsed_module(db, file.python_file(db));
+    let module = parsed.load(db);
 
-    SemanticIndexBuilder::new(db, file, &module).build()
+    let owner = Arc::new(IndexOwner {
+        program_file: file,
+        program: file.program(db),
+        python_file: file.python_file(db),
+        file: file.file(db),
+        published: db.is_one_shot().then(OnceLock::new),
+    });
+    let mut index = SemanticIndexBuilder::new(db, file, &module, owner.clone()).build();
+    index.module = owner.published.as_ref().map(|_| parsed.clone());
+    let index = Arc::new(index);
+    if let Some(cell) = &owner.published {
+        assert!(cell.set(index.clone()).is_ok());
+    }
+    index
 }
+
+/// The index shared by all scopes created during one indexing pass.
+/// Published once, after the builder has assigned all scope and definition IDs.
+pub struct IndexOwner<'db> {
+    program_file: ProgramFile<'db>,
+    program: Program<'db>,
+    python_file: PythonFile<'db>,
+    file: File,
+    published: Option<OnceLock<Arc<SemanticIndex<'db>>>>,
+}
+
+impl<'db> IndexOwner<'db> {
+    fn published_index(&self) -> Option<&SemanticIndex<'db>> {
+        self.published.as_ref()?.get().map(Arc::as_ref)
+    }
+
+    fn index(&'db self, db: &'db dyn Db) -> &'db SemanticIndex<'db> {
+        self.published_index()
+            .unwrap_or_else(|| semantic_index(db, self.program_file))
+    }
+
+    // A published owner refers to exactly one completed index. Mutable scopes
+    // use a stable file identity and keep their dependency on semantic_index.
+    fn publication_id(&self) -> Option<*const Self> {
+        self.published.as_ref().map(|_| std::ptr::from_ref(self))
+    }
+}
+
+impl std::hash::Hash for IndexOwner<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.program_file.hash(state);
+        self.publication_id().hash(state);
+    }
+}
+
+impl PartialEq for IndexOwner<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.program_file == other.program_file && self.publication_id() == other.publication_id()
+    }
+}
+
+impl Eq for IndexOwner<'_> {}
+
+impl std::fmt::Debug for IndexOwner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexOwner").finish_non_exhaustive()
+    }
+}
+
+// The index is accounted for by the semantic_index query.
+impl get_size2::GetSize for IndexOwner<'_> {}
+
+#[expect(unsafe_code, reason = "SalsaValue is not implemented for OnceLock")]
+// SAFETY: The only value retained by the cell is a SalsaValue (Arc<SemanticIndex>).
+// Its contents are initialized exclusively by semantic_index before it returns.
+unsafe impl<'db> salsa::SalsaValue for IndexOwner<'db> where SemanticIndex<'db>: salsa::SalsaValue {}
 
 /// Returns the place table for a specific `scope`.
 ///
 /// Using [`place_table`] over [`semantic_index`] has the advantage that
 /// Salsa can avoid invalidating dependent queries if this scope's place table
 /// is unchanged.
+pub fn place_table<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> &'db PlaceTable {
+    if let Some((index, id)) = scope.published_index(db) {
+        return index.place_table(id);
+    }
+    cached_place_table(db, scope)
+}
+
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
-pub fn place_table<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<PlaceTable> {
-    let program_file = scope.program_file(db);
-    let _span = tracing::trace_span!("place_table", scope=?scope.as_id(), ?program_file).entered();
-    let index = semantic_index(db, program_file);
-    index.shared_place_table(scope.file_scope_id(db))
+fn cached_place_table<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<PlaceTable> {
+    let _span = tracing::trace_span!("place_table", scope=?scope.as_id(), program_file=?scope.program_file(db)).entered();
+    let (index, id) = scope.index_and_id(db);
+    index.shared_place_table(id)
 }
 
 /// Returns the use-def map for a specific `scope`.
@@ -104,12 +181,20 @@ pub fn place_table<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<PlaceTable>
 /// Using [`use_def_map`] over [`semantic_index`] has the advantage that
 /// Salsa can avoid invalidating dependent queries if this scope's use-def map
 /// is unchanged.
+pub fn use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> &'db UseDefMap<'db> {
+    if let Some((index, id)) = scope.published_index(db)
+        && let Some(map) = &index.use_def_maps[id]
+    {
+        return map;
+    }
+    cached_use_def_map(db, scope)
+}
+
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
-pub fn use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<UseDefMap<'db>> {
-    let program_file = scope.program_file(db);
-    let _span = tracing::trace_span!("use_def_map", scope=?scope.as_id(), ?program_file).entered();
-    let index = semantic_index(db, program_file);
-    if let Some(map) = &index.use_def_maps[scope.file_scope_id(db)] {
+fn cached_use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<UseDefMap<'db>> {
+    let _span = tracing::trace_span!("use_def_map", scope=?scope.as_id(), program_file=?scope.program_file(db)).entered();
+    let (index, id) = scope.index_and_id(db);
+    if let Some(map) = &index.use_def_maps[id] {
         return Arc::clone(map);
     }
 
@@ -188,7 +273,7 @@ pub fn attribute_scopes<'db>(
     db: &'db dyn Db,
     class_body_scope: ScopeId<'db>,
 ) -> impl Iterator<Item = FileScopeId> + 'db {
-    let index = semantic_index(db, class_body_scope.program_file(db));
+    let index = class_body_scope.semantic_index(db);
     let class_scope_id = class_body_scope.file_scope_id(db);
     ChildrenIter::new(&index.scopes, class_scope_id)
         .filter_map(move |(child_scope_id, scope)| {
@@ -241,7 +326,7 @@ fn receiver_attribute_locations<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Box<[(Name, FileScopeId, ScopedMemberId)]> {
-    let index = semantic_index(db, scope.program_file(db));
+    let index = scope.semantic_index(db);
     let mut locations = Vec::new();
     for method in attribute_scopes(db, scope) {
         for (id, member) in index.place_table(method).members().enumerate() {
@@ -289,6 +374,12 @@ pub enum EnclosingSnapshotResult<'map, 'db> {
 /// The place tables and use-def maps for all scopes in a file.
 #[derive(Debug, get_size2::GetSize, salsa::SalsaValue)]
 pub struct SemanticIndex<'db> {
+    pub program: Program<'db>,
+    module: Option<ParsedModule>,
+    pub program_file: ProgramFile<'db>,
+    pub python_file: PythonFile<'db>,
+    pub file: File,
+
     /// List of all place tables in this file, indexed by scope.
     place_tables: FrozenIndexVec<FileScopeId, Arc<PlaceTable>>,
 
@@ -374,6 +465,14 @@ pub struct NarrowingAliasPredicate<'db> {
 }
 
 impl<'db> SemanticIndex<'db> {
+    /// Load the syntax tree corresponding to this index.
+    pub fn load_module(&self, db: &'db dyn Db) -> ParsedModuleRef {
+        self.module
+            .as_ref()
+            .unwrap_or_else(|| parsed_module(db, self.python_file))
+            .load(db)
+    }
+
     /// Returns the recorded use of an expression, if it loads a tracked place.
     pub fn try_expression_use_id(
         &self,

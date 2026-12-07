@@ -77,11 +77,11 @@ pub(super) fn function_signature_expression_type<'db>(
     definition: Definition<'db>,
     expression: &ast::Expr,
 ) -> Type<'db> {
-    let file = definition.program_file(db);
-    let index = semantic_index(db, file);
+    let definition_scope = definition.scope(db);
+    let index = definition_scope.semantic_index(db);
     let file_scope = index.expression_scope_id(expression);
-    let scope = file_scope.to_scope_id(db, file);
-    if scope == definition.scope(db) {
+    let scope = index.scope_id(file_scope);
+    if scope == definition_scope {
         // expression is in the function definition scope, but always deferred
         infer_deferred_types(db, definition).expression_type(expression)
     } else {

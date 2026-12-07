@@ -285,8 +285,8 @@ pub struct OverloadLiteral<'db> {
     pub(crate) known: Option<KnownFunction>,
 
     /// The scope that's created by the function, in which the function body is evaluated.
-    #[returns(copy)]
-    pub(crate) body_scope: ScopeId<'db>,
+    #[returns(ref)]
+    pub(super) source: ty_python_core::scope::SourceLocation<'db>,
 
     /// A set of special decorators that were applied to this function
     #[returns(copy)]
@@ -311,6 +311,10 @@ impl get_size2::GetSize for OverloadLiteral<'_> {}
 
 #[salsa::tracked]
 impl<'db> OverloadLiteral<'db> {
+    pub(crate) fn body_scope(self, db: &'db dyn Db) -> ScopeId<'db> {
+        self.source(db).scope()
+    }
+
     pub(super) fn with_deprecated(
         self,
         db: &'db dyn Db,
@@ -320,7 +324,7 @@ impl<'db> OverloadLiteral<'db> {
             db,
             self.name(db),
             self.known(db),
-            self.body_scope(db),
+            self.source(db),
             self.decorators(db),
             Some(deprecated),
             self.dataclass_transformer_params(db),
@@ -337,7 +341,7 @@ impl<'db> OverloadLiteral<'db> {
             db,
             self.name(db),
             self.known(db),
-            self.body_scope(db),
+            self.source(db),
             self.decorators(db),
             self.deprecated(db),
             Some(params),
@@ -348,15 +352,15 @@ impl<'db> OverloadLiteral<'db> {
     fn file(self, db: &'db dyn Db) -> File {
         // NOTE: Do not use `self.definition(db).file(db)` here, as that could create a
         // cross-module dependency on the full AST.
-        self.body_scope(db).file(db)
+        self.source(db).file()
     }
 
     pub(crate) fn python_file(self, db: &'db dyn Db) -> PythonFile<'db> {
-        self.body_scope(db).python_file(db)
+        self.source(db).python_file()
     }
 
     fn program_file(self, db: &'db dyn Db) -> ProgramFile<'db> {
-        self.body_scope(db).program_file(db)
+        self.source(db).program_file()
     }
 
     pub(crate) fn has_known_decorator(self, db: &dyn Db, decorator: FunctionDecorators) -> bool {
@@ -469,9 +473,8 @@ impl<'db> OverloadLiteral<'db> {
     /// a cross-module dependency directly on the full AST which will lead to cache
     /// over-invalidation.
     fn definition(self, db: &'db dyn Db) -> Definition<'db> {
-        let body_scope = self.body_scope(db);
-        let index = semantic_index(db, body_scope.program_file(db));
-        let node = function_node_ref(index, body_scope.file_scope_id(db));
+        let (index, id) = self.source(db).index_and_id(db);
+        let node = function_node_ref(index, id);
         index.expect_single_definition(db, node)
     }
 
@@ -568,17 +571,14 @@ impl<'db> OverloadLiteral<'db> {
     /// a cross-module dependency directly on the full AST which will lead to cache
     /// over-invalidation.
     pub(crate) fn signature(self, db: &'db dyn Db) -> Signature<'db> {
-        let scope = self.body_scope(db);
-        let program_file = scope.program_file(db);
-        let python_file = program_file.python_file(db);
         let mut signature = if self.is_overload(db) {
             self.public_overload_signature(db).clone()
         } else {
             self.raw_signature(db, ReturnCallableTypeVarScope::Public)
         };
-        let module = parsed_module(db, python_file).load(db);
-        let index = semantic_index(db, program_file);
-        let file_scope_id = scope.file_scope_id(db);
+        let (index, file_scope_id) = self.source(db).index_and_id(db);
+        let module = index.load_module(db);
+        let program_file = index.program_file;
         let function_node = function_node_ref(index, file_scope_id).node(&module);
         let is_generator = file_scope_id.is_generator_function(index);
 
@@ -690,13 +690,9 @@ impl<'db> OverloadLiteral<'db> {
                 .is_some_and(|class| class.is_protocol(db))
         }
 
-        let scope = self.body_scope(db);
-        let env = &ProgramEnvironment::from_scope(scope);
-        let program_file = scope.program_file(db);
-        let python_file = program_file.python_file(db);
-        let module = parsed_module(db, python_file).load(db);
-        let index = semantic_index(db, program_file);
-        let file_scope_id = scope.file_scope_id(db);
+        let (index, file_scope_id) = self.source(db).index_and_id(db);
+        let env = &ProgramEnvironment::from_program(index.program);
+        let module = index.load_module(db);
         let function_stmt_node = function_node_ref(index, file_scope_id).node(&module);
         let definition = index.expect_single_definition(db, function_stmt_node);
         let pep695_ctx = function_stmt_node
@@ -781,7 +777,7 @@ impl<'db> OverloadLiteral<'db> {
             {
                 let scope_id = definition.scope(db);
                 let typevar_binding_context = Some(definition);
-                let index = semantic_index(db, scope_id.program_file(db));
+                let index = scope_id.semantic_index(db);
                 let class = nearest_enclosing_class(db, index, scope_id).unwrap();
 
                 let typing_self = typing_self(db, scope_id, typevar_binding_context, class.into())
@@ -913,7 +909,7 @@ impl<'db> FunctionLiteral<'db> {
                 db,
                 definition.name(db),
                 definition.known(db),
-                definition.body_scope(db),
+                definition.source(db),
                 definition.decorators(db),
                 decorated.deprecated(db),
                 decorated.dataclass_transformer_params(db),
