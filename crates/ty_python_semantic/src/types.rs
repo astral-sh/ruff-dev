@@ -2972,6 +2972,7 @@ impl<'db> Type<'db> {
     /// For operations that only inspect positive intersection terms, select a single arm
     /// of an attribute product. Its arms differ only in which attributes they exclude.
     /// Return other types as given.
+    #[must_use]
     pub fn representative_for_positive_checks(self, db: &'db dyn Db) -> Self {
         if let Self::Union(union) = self
             && let Some(product) = union.attribute_product(db)
