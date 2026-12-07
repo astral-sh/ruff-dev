@@ -518,6 +518,11 @@ impl<'db> BindingsElement<'db> {
         self.items.iter_mut().map(CallableItem::callable_mut)
     }
 
+    fn iter_constructor_items_mut(&mut self) -> impl Iterator<Item = &mut ConstructorBinding<'db>> {
+        self.items_mut()
+            .filter_map(CallableItem::as_constructor_mut)
+    }
+
     /// Returns true if this element is an intersection of multiple callables.
     fn is_intersection(&self) -> bool {
         self.items.len() > 1
@@ -539,6 +544,7 @@ impl<'db> BindingsElement<'db> {
     }
 
     /// Check types for all bindings in this element.
+    #[expect(clippy::too_many_arguments)]
     fn check_types(
         &mut self,
         db: &'db dyn Db,
@@ -546,6 +552,7 @@ impl<'db> BindingsElement<'db> {
         constraints: &ConstraintSetBuilder<'db>,
         call_arguments: &CallArguments<'_, 'db>,
         call_expression_tcx: TypeContext<'db>,
+        dataclass_field_specifiers: &[Type<'db>],
         mode: CheckTypesMode,
     ) {
         for item in &mut self.items {
@@ -558,6 +565,31 @@ impl<'db> BindingsElement<'db> {
                 mode,
             );
         }
+
+        // Keep the set of overloads stable until the final round of fixpoint iteration.
+        if mode.is_provisional() {
+            return;
+        }
+
+        self.evaluate_known_cases(db, env, call_arguments, dataclass_field_specifiers);
+
+        // For constructor bindings with deferred downstream checks, validate downstream
+        // bindings if the matched overload is instance-returning.
+        for downstream in self
+            .iter_constructor_items_mut()
+            .filter_map(ConstructorBinding::downstream_constructor_mut)
+        {
+            let _ = downstream.check_types_impl(
+                db,
+                env,
+                constraints,
+                call_arguments,
+                call_expression_tcx,
+                dataclass_field_specifiers,
+                mode,
+            );
+        }
+        self.retain_successful(db);
     }
 
     /// Returns the result of calling this element.
@@ -708,6 +740,11 @@ pub(crate) enum CheckTypesMode {
     /// After checking, retain only the callable bindings that contribute to the call
     /// evaluation.
     Finalize,
+
+    /// Finalize a speculative attempt to narrow the result to the expected type.
+    /// The caller discards all bindings on failure, so checking can stop as soon
+    /// as one alternative rules out the target.
+    Narrowing,
 
     /// Finalize the call with inferred parameter types for every arity-compatible overload.
     /// Signature help and keyword completion also display parameters from unmatched overloads.
@@ -1123,8 +1160,9 @@ impl<'db> Bindings<'db> {
     }
 
     fn iter_constructor_items_mut(&mut self) -> impl Iterator<Item = &mut ConstructorBinding<'db>> {
-        self.iter_callable_items_mut()
-            .filter_map(CallableItem::as_constructor_mut)
+        self.elements
+            .iter_mut()
+            .flat_map(BindingsElement::iter_constructor_items_mut)
     }
 
     /// Return `true` if `argument_index` is matched to the keyword-variadic parameter of an
@@ -1464,33 +1502,18 @@ impl<'db> Bindings<'db> {
         dataclass_field_specifiers: &[Type<'db>],
         mode: CheckTypesMode,
     ) -> Result<(), CallErrorKind> {
-        // Check types for each element (union variant)
+        let (mode, target) = if mode == CheckTypesMode::Narrowing {
+            let target = call_expression_tcx
+                .expected_type()
+                .and_then(Type::as_nominal_instance)
+                .filter(|ty| self.elements.len() > 1 && !ty.is_definition_generic(db));
+            (CheckTypesMode::Finalize, target)
+        } else {
+            (mode, None)
+        };
+
         for element in &mut self.elements {
             element.check_types(
-                db,
-                env,
-                constraints,
-                call_arguments,
-                call_expression_tcx,
-                mode,
-            );
-        }
-
-        // Generic call inference must maintain a stable set of overloads until the final round
-        // of fixpoint iteration.
-        if mode.is_provisional() {
-            return Ok(());
-        }
-
-        self.evaluate_known_cases(db, env, call_arguments, dataclass_field_specifiers);
-
-        // For constructor bindings with deferred downstream checks: validate downstream bindings
-        // if the matched overload is instance-returning.
-        for downstream in self
-            .iter_constructor_items_mut()
-            .filter_map(ConstructorBinding::downstream_constructor_mut)
-        {
-            let _ = downstream.check_types_impl(
                 db,
                 env,
                 constraints,
@@ -1499,12 +1522,24 @@ impl<'db> Bindings<'db> {
                 dataclass_field_specifiers,
                 mode,
             );
+
+            // Forming the union can remove a subtype that fails a structural check.
+            // For a non-generic class target, an unrelated class rules out the entire call.
+            if let Some(target) = target {
+                element.as_result(db)?;
+                let result = element.return_type(db, env);
+                if result
+                    .as_nominal_instance()
+                    .is_some_and(|ty| ty.has_unrelated_class(db, target))
+                    && !result.is_assignable_to(db, env, Type::NominalInstance(target))
+                {
+                    return Err(CallErrorKind::BindingError);
+                }
+            }
         }
 
-        // For intersection elements with at least one successful binding,
-        // filter out the failing bindings after deferred constructor checks.
-        for element in &mut self.elements {
-            element.retain_successful(db);
+        if mode.is_provisional() {
+            return Ok(());
         }
 
         self.as_result(db)
@@ -1519,7 +1554,9 @@ impl<'db> Bindings<'db> {
         call_arguments: &CallArguments<'_, 'db>,
         dataclass_field_specifiers: &[Type<'db>],
     ) -> Result<(), CallErrorKind> {
-        self.evaluate_known_cases(db, env, call_arguments, dataclass_field_specifiers);
+        for element in &mut self.elements {
+            element.evaluate_known_cases(db, env, call_arguments, dataclass_field_specifiers);
+        }
 
         for constructor in self.iter_constructor_items_mut() {
             if constructor.discard_downstream_constructor(db, env)
@@ -1689,7 +1726,9 @@ impl<'db> Bindings<'db> {
             downstream_bindings.report_diagnostics_impl(context, node);
         }
     }
+}
 
+impl<'db> BindingsElement<'db> {
     /// Evaluates the return type of certain known callables, where we have special-case logic to
     /// determine the return type in a way that isn't directly expressible in the type system.
     fn evaluate_known_cases(
@@ -1707,7 +1746,7 @@ impl<'db> Bindings<'db> {
         };
 
         // Each special case listed here should have a corresponding clause in `Type::bindings`.
-        for binding in self.iter_flat_mut() {
+        for binding in self.callables_mut() {
             let binding_type = binding.callable_type;
             for (overload_index, overload) in binding.matching_overloads_mut() {
                 match binding_type {

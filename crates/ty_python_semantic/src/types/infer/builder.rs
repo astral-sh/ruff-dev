@@ -6620,7 +6620,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 argument_types,
                 call_expression_tcx,
                 &self.dataclass_field_specifiers,
-                CheckTypesMode::Finalize,
+                // Annotated assignments use failed narrowing attempts as widening
+                // evidence. Inferred contexts can match the full expected union.
+                if narrowing
+                    && !call_expression_tcx.is_from_annotated_assignment()
+                    && !call_expression_tcx.is_inferred()
+                {
+                    CheckTypesMode::Narrowing
+                } else {
+                    CheckTypesMode::Finalize
+                },
             );
         }
 
