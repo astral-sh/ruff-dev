@@ -7338,6 +7338,57 @@ class BoundedSetter(Base):
     def value[I: int](self, value: I) -> None: ...  # error: [incompatible-property-override]
 ```
 
+## Fixed arguments to a generic function
+
+The left operand determines the return type. Each call still needs to check its right operand,
+including when a single unpacked tuple supplies both operands.
+
+```py
+class Scalar: ...
+class Integer(Scalar): ...
+
+type Operand = int | Scalar
+type Array[T] = list[T]
+
+def add[T: Scalar](left: Array[T], right: Operand, /) -> T:
+    return left[0]
+
+def check(values: Array[Integer], right: Integer, pair: tuple[Array[Integer], int]):
+    reveal_type(add(values, 1))  # revealed: Integer
+    add(values, "wrong")  # error: [invalid-argument-type]
+    reveal_type(add(values, right))  # revealed: Integer
+    reveal_type(add(*pair))  # revealed: Integer
+```
+
+If the fixed parameter rejects an argument, we still recover the same specialization for
+diagnostics. A later call with a valid argument uses the ordinary solution.
+
+```py
+def collect[T](item: T, mode: int | bytes) -> list[T]:
+    return [item]
+
+def check_recovery(bad: str):
+    invalid = collect(42, bad)  # error: [invalid-argument-type]
+    reveal_type(invalid)  # revealed: list[Literal[42]]
+    reveal_type(collect(42, 0))  # revealed: list[int]
+```
+
+A fixed parameter can also decide which overload matches.
+
+```py
+from typing import overload
+
+@overload
+def pick[T](values: list[T], other: Operand) -> list[T]: ...
+@overload
+def pick[T](values: list[T], other: bytes) -> T: ...
+def pick(values, other): ...
+def check_overloads(values: list[Integer], other: Integer):
+    reveal_type(pick(values, other))  # revealed: list[Integer]
+    reveal_type(pick(values, b""))  # revealed: Integer
+    pick(values, "wrong")  # error: [no-matching-overload]
+```
+
 ## Recursive calls preserve captured type variables
 
 A recursive call can infer a new specialization of the function's type parameter. A nested function
