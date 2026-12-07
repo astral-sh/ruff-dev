@@ -451,10 +451,6 @@ impl<'db> Type<'db> {
             // might inherit `Any`, but subtyping is still reflexive
             Type::ClassLiteral(_) => true,
 
-            // `check_typeddict_pair` accepts an identical non-generic defining class
-            // before consulting any fields, even when a field has a gradual type.
-            Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(_))) => true,
-
             Type::BoundMethod(_)
             | Type::Dynamic(_)
             | Type::Divergent(_)
@@ -3106,8 +3102,16 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             //
             // However, there is one exception to this general rule: for any given typevar `T`,
             // `T` will always be a subtype of any union containing `T`.
+            //
+            // `check_typeddict_pair` also accepts an identical non-generic defining class
+            // before consulting any fields. Keep this shortcut local to unions so that
+            // `(T & ~D) <: D` can still collect the bound `T <: D` for a TypedDict `D`.
             (_, Type::Union(union))
-                if self.relation.can_safely_assume_reflexivity(source)
+                if (self.relation.can_safely_assume_reflexivity(source)
+                    || matches!(
+                        source,
+                        Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(_)))
+                    ))
                     && union.contains_member(db, source) =>
             {
                 self.always()
