@@ -172,7 +172,7 @@ use ty_python_core::predicate::PatternPredicate;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, NodeWithScopeRef, ScopeId, ScopeKind};
 use ty_python_core::symbol::ScopedSymbolId;
 use ty_python_core::{
-    ApplicableConstraints, EvaluationMode, ProgramFile, SemanticIndex, Truthiness, semantic_index,
+    ApplicableConstraints, EvaluationMode, ProgramFile, SemanticIndex, Truthiness,
     unpack::UnpackPosition,
 };
 use ty_python_core::{ExpressionNodeKey, Statement};
@@ -662,14 +662,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         definition: Definition<'db>,
         module: &'ast ParsedModuleRef,
     ) -> Self {
-        let program_file = definition.program_file(db);
         Self::new(
             db,
             env,
             InferenceRegion::Definition(definition),
-            program_file.file(db),
-            program_file,
-            semantic_index(db, program_file),
+            definition.scope(db).semantic_index(db),
             module,
         )
     }
@@ -679,18 +676,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         db: &'db dyn Db,
         env: &'ast ProgramEnvironment<'db>,
         region: InferenceRegion<'db>,
-        file: File,
-        program_file: ProgramFile<'db>,
         index: &'db SemanticIndex<'db>,
         module: &'ast ParsedModuleRef,
     ) -> Self {
-        let (scope, file_scope_id) = region.scope_ids(db);
+        let scope = region.scope(db, index);
         Self {
-            context: InferContext::new(db, env, scope, file, program_file, module),
+            context: InferContext::new(db, env, scope, index.file, index.program_file, module),
             index,
             region,
             scope,
-            file_scope_id,
+            file_scope_id: scope.file_scope_id(db),
             return_types_and_ranges: vec![],
             called_functions: FxIndexSet::default(),
             legacy_aliases: FxIndexSet::default(),
@@ -13340,15 +13335,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             type_expression_flags: _,
         } = *self;
 
-        let mut builder = TypeInferenceBuilder::new(
-            db,
-            self.program_environment(),
-            region,
-            self.file(),
-            self.program_file(),
-            index,
-            self.module(),
-        );
+        let mut builder =
+            TypeInferenceBuilder::new(db, self.program_environment(), region, index, self.module());
 
         // Speculated builders are often discarded immediately.
         builder.context.defuse();

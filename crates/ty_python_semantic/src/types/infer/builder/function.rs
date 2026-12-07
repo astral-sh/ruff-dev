@@ -557,7 +557,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             db,
             &name.id,
             known_function,
-            ty_python_core::scope::SourceLocation::new(db, body_scope),
+            body_scope,
             function_decorators,
             None,
             dataclass_transformer_params,

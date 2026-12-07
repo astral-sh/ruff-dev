@@ -227,13 +227,11 @@ impl<'db> StaticClassLiteral<'db> {
 
     /// Returns whether a binding for this name reaches the end of the class body.
     pub(in crate::types) fn has_own_class_binding(self, db: &'db dyn Db, name: &str) -> bool {
-        let source = self.source(db);
-        source
-            .place_table(db)
+        let scope = self.body_scope(db);
+        place_table(db, scope)
             .symbol_id(name)
             .is_some_and(|symbol| {
-                source
-                    .use_def_map(db)
+                use_def_map(db, scope)
                     .end_of_scope_symbol_bindings(symbol)
                     .any(|binding| binding.binding.definition().is_some())
             })

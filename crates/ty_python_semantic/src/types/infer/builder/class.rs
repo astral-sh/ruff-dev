@@ -174,7 +174,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 _ => Type::from(StaticClassLiteral::new(
                     db,
                     &name.id,
-                    ty_python_core::scope::SourceLocation::new(db, body_scope),
+                    body_scope,
                     StaticClassHeader {
                         known: maybe_known_class,
                         dataclass_params,

@@ -1,5 +1,5 @@
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ruff_db::{PythonFile, files::File, parsed::ParsedModuleRef};
 use ruff_index::newtype_index;
@@ -10,109 +10,104 @@ use crate::{
     node_key::NodeKey, semantic_index,
 };
 
-/// File inputs associated with a semantic occurrence in a scope.
-#[derive(Clone, Debug, get_size2::GetSize, salsa::SalsaValue)]
-pub struct SourceLocation<'db> {
-    pub(crate) scope: ScopeId<'db>,
-    pub(crate) owner: Arc<crate::IndexOwner<'db>>,
-    pub(crate) id: FileScopeId,
+/// A link from a scope to its file's index for one-shot checks.
+///
+/// We create scopes while building the index, so only the query that builds it
+/// can fill the cell. Readers never initialize it or run queries on its behalf.
+/// The index stores Salsa IDs for its scopes, so it doesn't own this link.
+#[derive(Clone, get_size2::GetSize, salsa::SalsaValue)]
+pub struct FrozenIndex<'db> {
+    // SAFETY: OnceLock owns its value. The only value we put in it is an owned
+    // index that Salsa can itself retain across revisions.
+    #[salsa_value(unsafe(prove(Arc<SemanticIndex<'db>>: salsa::SalsaValue)))]
+    index: Option<Arc<OnceLock<Arc<SemanticIndex<'db>>>>>,
 }
 
-// The owner and local position are already part of the scope identity.
-impl std::hash::Hash for SourceLocation<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.scope.hash(state);
-    }
-}
-
-impl PartialEq for SourceLocation<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.scope == other.scope
-    }
-}
-
-impl Eq for SourceLocation<'_> {}
-
-impl<'db> SourceLocation<'db> {
-    pub fn new<D: salsa::Database + ?Sized>(db: &'db D, scope: ScopeId<'db>) -> Self {
-        let (owner, id) = scope.index_location(db);
+impl<'db> FrozenIndex<'db> {
+    pub(super) fn new(frozen: bool) -> Self {
         Self {
-            scope,
-            owner: owner.clone(),
-            id: *id,
+            index: frozen.then(Arc::default),
         }
     }
 
-    pub fn scope(&self) -> ScopeId<'db> {
-        self.scope
-    }
-
-    pub fn file(&self) -> File {
-        self.owner.file
-    }
-
-    pub fn program_file(&self) -> ProgramFile<'db> {
-        self.owner.program_file
-    }
-
-    pub fn python_file(&self) -> PythonFile<'db> {
-        self.owner.python_file
-    }
-
-    pub fn index_and_id(&'db self, db: &'db dyn Db) -> (&'db SemanticIndex<'db>, FileScopeId) {
-        (self.semantic_index(db), self.id)
-    }
-
-    pub fn place_table(&'db self, db: &'db dyn Db) -> &'db crate::place::PlaceTable {
-        if let Some(index) = self.owner.published_index() {
-            return index.place_table(self.id);
+    pub(super) fn publish(self, index: &Arc<SemanticIndex<'db>>) {
+        if let Some(slot) = self.index {
+            assert!(
+                slot.set(Arc::clone(index)).is_ok(),
+                "index already published"
+            );
         }
-        crate::cached_place_table(db, self.scope)
     }
 
-    pub fn use_def_map(&'db self, db: &'db dyn Db) -> &'db crate::UseDefMap<'db> {
-        if let Some(index) = self.owner.published_index()
-            && let Some(map) = &index.use_def_maps[self.id]
-        {
-            return map;
+    fn get(&self) -> Option<&SemanticIndex<'db>> {
+        self.index.as_ref()?.get().map(Arc::as_ref)
+    }
+}
+
+// A scope belongs to one indexing pass. Publishing the index must not change
+// the identity of scopes that the builder has already handed to Salsa.
+impl PartialEq for FrozenIndex<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.index, &other.index) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
         }
-        crate::cached_use_def_map(db, self.scope)
     }
+}
 
-    pub(crate) fn semantic_index(&'db self, db: &'db dyn Db) -> &'db SemanticIndex<'db> {
-        self.owner.index(db)
+impl Eq for FrozenIndex<'_> {}
+
+impl std::hash::Hash for FrozenIndex<'_> {
+    // Salsa uses the scope hash when recycling IDs after edits. Keep hashing only
+    // the program file and local scope ID, even when the index is absent.
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl std::fmt::Debug for FrozenIndex<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrozenIndex")
     }
 }
 
 /// A cross-module identifier of a scope that can be used as a salsa query parameter.
 #[salsa::tracked(debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct ScopeId<'db> {
+    #[returns(copy)]
+    pub program_file: ProgramFile<'db>,
+
+    #[returns(copy)]
+    pub file_scope_id: FileScopeId,
+
     #[returns(ref)]
-    index_location: (Arc<crate::IndexOwner<'db>>, FileScopeId),
+    frozen_index: FrozenIndex<'db>,
 }
 
 // The Salsa heap is tracked separately.
 impl get_size2::GetSize for ScopeId<'_> {}
 
 impl<'db> ScopeId<'db> {
-    pub fn program_file(self, db: &'db dyn Db) -> ProgramFile<'db> {
-        self.index_location(db).0.program_file
+    pub(super) fn published_index(self, db: &'db dyn Db) -> Option<&'db SemanticIndex<'db>> {
+        self.frozen_index(db).get()
     }
 
-    pub fn file_scope_id(self, db: &dyn Db) -> FileScopeId {
-        self.index_location(db).1
+    /// Returns this scope's current index. In an incremental database the tracked
+    /// read ensures edits invalidate callers that depend on the whole index.
+    pub fn semantic_index(self, db: &'db dyn Db) -> &'db SemanticIndex<'db> {
+        self.published_index(db)
+            .unwrap_or_else(|| semantic_index(db, self.program_file(db)))
     }
 
     pub fn file(self, db: &dyn Db) -> File {
-        self.index_location(db).0.file
+        self.program_file(db).file(db)
     }
 
     pub fn python_file(self, db: &'db dyn Db) -> PythonFile<'db> {
-        self.index_location(db).0.python_file
+        self.program_file(db).python_file(db)
     }
 
     pub fn program(self, db: &'db dyn Db) -> Program<'db> {
-        self.index_location(db).0.program
+        self.program_file(db).program(db)
     }
 
     pub fn node(self, db: &'db dyn Db) -> &'db NodeWithScopeKind {
@@ -125,32 +120,13 @@ impl<'db> ScopeId<'db> {
     }
 
     pub fn scope(self, db: &'db dyn Db) -> &'db Scope {
-        let (index, id) = self.index_and_id(db);
-        index.scope(id)
-    }
-
-    /// Return the index produced by the query that created this scope.
-    pub fn semantic_index(self, db: &'db dyn Db) -> &'db SemanticIndex<'db> {
-        self.index_and_id(db).0
-    }
-
-    pub(crate) fn index_and_id(self, db: &'db dyn Db) -> (&'db SemanticIndex<'db>, FileScopeId) {
-        let (owner, id) = self.index_location(db);
-        (owner.index(db), *id)
-    }
-
-    pub(super) fn published_index(
-        self,
-        db: &'db dyn Db,
-    ) -> Option<(&'db SemanticIndex<'db>, FileScopeId)> {
-        let (owner, id) = self.index_location(db);
-        Some((owner.published_index()?, *id))
+        self.semantic_index(db).scope(self.file_scope_id(db))
     }
 
     /// Returns the class definition for the enclosing class if this scope is a method body.
     fn class_definition_of_method(self, db: &'db dyn Db) -> Option<Definition<'db>> {
-        let (index, id) = self.index_and_id(db);
-        index.class_definition_of_method(db, id)
+        self.semantic_index(db)
+            .class_definition_of_method(db, self.file_scope_id(db))
     }
 
     pub fn is_method_scope(self, db: &'db dyn Db) -> bool {
@@ -185,7 +161,7 @@ impl<'db> ScopeId<'db> {
 
 /// ID that uniquely identifies a scope inside of a module.
 #[newtype_index]
-#[derive(Ord, PartialOrd, get_size2::GetSize, salsa::SalsaValue)]
+#[derive(Ord, PartialOrd, get_size2::GetSize)]
 pub struct FileScopeId;
 
 impl FileScopeId {

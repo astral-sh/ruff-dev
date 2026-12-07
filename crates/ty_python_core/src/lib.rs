@@ -5,8 +5,8 @@
 use ruff_python_ast as ast;
 use std::iter::{FusedIterator, once};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use ruff_db::parsed::{ParsedModule, ParsedModuleRef, parsed_module};
 use ruff_db::{PythonFile, files::File};
@@ -85,78 +85,14 @@ pub fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Arc<Seman
     let parsed = parsed_module(db, file.python_file(db));
     let module = parsed.load(db);
 
-    let owner = Arc::new(IndexOwner {
-        program_file: file,
-        program: file.program(db),
-        python_file: file.python_file(db),
-        file: file.file(db),
-        published: db.files().is_frozen().then(OnceLock::new),
-    });
-    let mut index = SemanticIndexBuilder::new(db, file, &module, owner.clone()).build();
-    index.module = owner.published.as_ref().map(|_| parsed.clone());
+    let frozen = db.files().is_frozen();
+    let frozen_index = scope::FrozenIndex::new(frozen);
+    let mut index = SemanticIndexBuilder::new(db, file, &module, frozen_index.clone()).build();
+    index.module = frozen.then(|| parsed.clone());
     let index = Arc::new(index);
-    if let Some(cell) = &owner.published {
-        assert!(cell.set(index.clone()).is_ok());
-    }
+    frozen_index.publish(&index);
     index
 }
-
-/// The index shared by all scopes created during one indexing pass.
-/// Published once, after the builder has assigned all scope and definition IDs.
-pub struct IndexOwner<'db> {
-    program_file: ProgramFile<'db>,
-    program: Program<'db>,
-    python_file: PythonFile<'db>,
-    file: File,
-    published: Option<OnceLock<Arc<SemanticIndex<'db>>>>,
-}
-
-impl<'db> IndexOwner<'db> {
-    fn published_index(&self) -> Option<&SemanticIndex<'db>> {
-        self.published.as_ref()?.get().map(Arc::as_ref)
-    }
-
-    fn index(&'db self, db: &'db dyn Db) -> &'db SemanticIndex<'db> {
-        self.published_index()
-            .unwrap_or_else(|| semantic_index(db, self.program_file))
-    }
-
-    // A published owner refers to exactly one completed index. Mutable scopes
-    // use a stable file identity and keep their dependency on semantic_index.
-    fn publication_id(&self) -> Option<*const Self> {
-        self.published.as_ref().map(|_| std::ptr::from_ref(self))
-    }
-}
-
-impl std::hash::Hash for IndexOwner<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Preserve the original scope hash, which affects recycled Salsa IDs after edits.
-        // Published owners of the same file are distinguished by equality.
-        self.program_file.hash(state);
-    }
-}
-
-impl PartialEq for IndexOwner<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.program_file == other.program_file && self.publication_id() == other.publication_id()
-    }
-}
-
-impl Eq for IndexOwner<'_> {}
-
-impl std::fmt::Debug for IndexOwner<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IndexOwner").finish_non_exhaustive()
-    }
-}
-
-// The index is accounted for by the semantic_index query.
-impl get_size2::GetSize for IndexOwner<'_> {}
-
-#[expect(unsafe_code, reason = "SalsaValue is not implemented for OnceLock")]
-// SAFETY: The only value retained by the cell is a SalsaValue (Arc<SemanticIndex>).
-// Its contents are initialized exclusively by semantic_index before it returns.
-unsafe impl<'db> salsa::SalsaValue for IndexOwner<'db> where SemanticIndex<'db>: salsa::SalsaValue {}
 
 /// Returns the place table for a specific `scope`.
 ///
@@ -164,17 +100,18 @@ unsafe impl<'db> salsa::SalsaValue for IndexOwner<'db> where SemanticIndex<'db>:
 /// Salsa can avoid invalidating dependent queries if this scope's place table
 /// is unchanged.
 pub fn place_table<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> &'db PlaceTable {
-    if let Some((index, id)) = scope.published_index(db) {
-        return index.place_table(id);
+    if let Some(index) = scope.published_index(db) {
+        return index.place_table(scope.file_scope_id(db));
     }
     cached_place_table(db, scope)
 }
 
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 fn cached_place_table<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<PlaceTable> {
-    let _span = tracing::trace_span!("place_table", scope=?scope.as_id(), program_file=?scope.program_file(db)).entered();
-    let (index, id) = scope.index_and_id(db);
-    index.shared_place_table(id)
+    let program_file = scope.program_file(db);
+    let _span = tracing::trace_span!("place_table", scope=?scope.as_id(), ?program_file).entered();
+    let index = semantic_index(db, program_file);
+    index.shared_place_table(scope.file_scope_id(db))
 }
 
 /// Returns the use-def map for a specific `scope`.
@@ -183,8 +120,8 @@ fn cached_place_table<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<PlaceTab
 /// Salsa can avoid invalidating dependent queries if this scope's use-def map
 /// is unchanged.
 pub fn use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> &'db UseDefMap<'db> {
-    if let Some((index, id)) = scope.published_index(db)
-        && let Some(map) = &index.use_def_maps[id]
+    if let Some(index) = scope.published_index(db)
+        && let Some(map) = &index.use_def_maps[scope.file_scope_id(db)]
     {
         return map;
     }
@@ -193,9 +130,10 @@ pub fn use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> &'db UseDefMap<
 
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 fn cached_use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<UseDefMap<'db>> {
-    let _span = tracing::trace_span!("use_def_map", scope=?scope.as_id(), program_file=?scope.program_file(db)).entered();
-    let (index, id) = scope.index_and_id(db);
-    if let Some(map) = &index.use_def_maps[id] {
+    let program_file = scope.program_file(db);
+    let _span = tracing::trace_span!("use_def_map", scope=?scope.as_id(), ?program_file).entered();
+    let index = semantic_index(db, program_file);
+    if let Some(map) = &index.use_def_maps[scope.file_scope_id(db)] {
         return Arc::clone(map);
     }
 
@@ -375,11 +313,15 @@ pub enum EnclosingSnapshotResult<'map, 'db> {
 /// The place tables and use-def maps for all scopes in a file.
 #[derive(Debug, get_size2::GetSize, salsa::SalsaValue)]
 pub struct SemanticIndex<'db> {
-    pub program: Program<'db>,
-    module: Option<ParsedModule>,
+    // Inference repeatedly needs these keys together. Resolve them once per index.
     pub program_file: ProgramFile<'db>,
+    pub program: Program<'db>,
     pub python_file: PythonFile<'db>,
     pub file: File,
+
+    // Only one-shot checks can keep the parsed module handle without interfering
+    // with Salsa's eviction of parsed modules across revisions.
+    module: Option<ParsedModule>,
 
     /// List of all place tables in this file, indexed by scope.
     place_tables: FrozenIndexVec<FileScopeId, Arc<PlaceTable>>,
@@ -1332,6 +1274,7 @@ mod tests {
     use std::{assert_matches, cell::Cell};
 
     use ruff_db::{
+        Db as _,
         files::{File, system_path_to_file},
         parsed::ParsedModuleRef,
         system::DbWithWritableSystem as _,
@@ -1397,6 +1340,32 @@ mod tests {
 
     fn program_file(db: &TestDb, file: File) -> ProgramFile<'_> {
         db.program().program_file(db, file)
+    }
+
+    #[test]
+    fn only_frozen_scopes_reuse_the_completed_index() {
+        for frozen in [false, true] {
+            let TestCase { db, file } =
+                test_case_with_path("test.pyi", "def f(x: int) -> int: ...");
+            if frozen {
+                db.files().freeze();
+            }
+            let index = semantic_index(&db, program_file(&db, file));
+            for scope in index.scope_ids() {
+                assert_eq!(scope.published_index(&db).is_some(), frozen);
+                assert!(std::ptr::eq(scope.semantic_index(&db), index));
+            }
+
+            // Stub parameter bindings are built on demand even in a frozen database.
+            let body = index.scope_ids().last().unwrap();
+            assert!(index.use_def_maps[body.file_scope_id(&db)].is_none());
+            let parameter = place_table(&db, body).symbol_id("x").unwrap();
+            assert!(
+                use_def_map(&db, body)
+                    .first_public_binding(parameter)
+                    .is_some()
+            );
+        }
     }
 
     #[test]
