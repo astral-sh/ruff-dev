@@ -67,14 +67,11 @@ impl<'db> AttributeProduct<'db> {
                 continue;
             }
             for term in &mut choices {
-                let arm = term.as_intersection()?;
-                if !arm.is_simple_negation(db) {
+                let (attribute, name) = term.excluded_attribute(db)?;
+                if !names.insert(name) {
                     return None;
                 }
-                *term = arm.iter_negative(db).next()?;
-                if !names.insert(term.tested_attribute_name(db)?) {
-                    return None;
-                }
+                *term = attribute;
             }
             let negative_index = negative.len();
             negative.insert(*choices.first()?);

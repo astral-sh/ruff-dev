@@ -1129,6 +1129,8 @@ enum NarrowingConstraintKind<'db> {
 
 #[derive(Hash, PartialEq, Debug, Eq, Clone, get_size2::GetSize, salsa::SalsaValue)]
 struct CombinedNarrowingConstraint<'db> {
+    /// Initially true. Before sharing a predicate across reads, rule out unsupported disjuncts.
+    may_form_attribute_group: bool,
     /// Intersection constraints are retained as disjunctions of conjunctions to avoid eagerly
     /// constructing union and intersection types when combining conditions.
     intersection_disjuncts: SmallVec<[Conjunctions<'db>; 1]>,
@@ -1237,13 +1239,13 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
         env: &ProgramEnvironment<'db>,
         base: Type<'db>,
     ) -> Option<AttributeProduct<'db>> {
-        let has_combined_constraint = || {
-            self.0
-                .iter()
-                .any(|c| matches!(c.0, NarrowingConstraintKind::Combined(_)))
+        let has_attribute_group = || {
+            self.0.iter().any(|c| {
+                matches!(&c.0, NarrowingConstraintKind::Combined(group) if group.may_form_attribute_group)
+            })
         };
         let base = if base == Type::object() {
-            if !has_combined_constraint() {
+            if !has_attribute_group() {
                 return None;
             }
             None
@@ -1252,7 +1254,7 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
         };
         // An extension interns its entire path. Reject repeated terms within
         // an aliased condition or across successive guards before storing the key.
-        let mut seen = (base.is_some() && (self.0.len() > 1 || has_combined_constraint()))
+        let mut seen = (base.is_some() && (self.0.len() > 1 || has_attribute_group()))
             .then(FxHashSet::default);
         let groups = self
             .0
@@ -1267,11 +1269,26 @@ impl<'graph, 'db> NarrowingPath<'graph, 'db> {
 }
 
 impl<'db> NarrowingConstraint<'db> {
+    fn classify_attribute_group(&mut self, db: &'db dyn Db) {
+        let NarrowingConstraintKind::Combined(group) = &mut self.0 else {
+            return;
+        };
+        // Every alternative must exclude a single ordinary attribute. Check the
+        // shape once. Product construction checks for repeated attributes across guards.
+        group.may_form_attribute_group = group.replacement_disjuncts.is_empty()
+            && group.intersection_disjuncts.iter().all(|disjunct| {
+                matches!(disjunct.conjuncts.as_slice(), [NarrowingOperation::Intersection(ty)]
+                    if ty.excluded_attribute(db).is_some())
+            });
+    }
+
     fn attribute_alternatives(
         &self,
         mut seen: Option<&mut FxHashSet<Type<'db>>>,
     ) -> Option<Box<[Type<'db>]>> {
-        if self.disjuncts(false).next().is_some() {
+        if matches!(&self.0, NarrowingConstraintKind::Combined(group) if !group.may_form_attribute_group)
+            || self.disjuncts(false).next().is_some()
+        {
             return None;
         }
         self.disjuncts(true)
@@ -1327,6 +1344,7 @@ impl<'db> NarrowingConstraint<'db> {
             }
             _ => Self(NarrowingConstraintKind::Combined(Box::new(
                 CombinedNarrowingConstraint {
+                    may_form_attribute_group: true,
                     intersection_disjuncts,
                     replacement_disjuncts,
                 },
@@ -1890,7 +1908,11 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             PredicateNode::StarImportPlaceholder(_) => return None,
         };
 
-        constraints.map(FrozenNarrowingConstraints::from)
+        let mut constraints = FrozenNarrowingConstraints::from(constraints?);
+        for (_, constraint) in &mut constraints {
+            constraint.classify_attribute_group(self.db);
+        }
+        Some(constraints)
     }
 
     fn evaluate_expression_predicate(

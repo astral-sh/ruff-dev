@@ -1287,29 +1287,24 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
             .is_ok()
     }
 
-    /// Returns the cached positive and negative narrowing constraints for a predicate.
-    fn predicate_constraints(
-        &mut self,
-        predicate_id: ScopedPredicateId,
-    ) -> (
-        Option<NarrowingConstraint<'db>>,
-        Option<NarrowingConstraint<'db>>,
-    ) {
+    /// Cache the constraints for evaluation and check whether this predicate narrows the place.
+    fn has_predicate_constraints(&mut self, predicate_id: ScopedPredicateId) -> bool {
         if !self.can_narrow(predicate_id) {
-            return (None, None);
+            return false;
         }
 
-        let db = self.db;
-        if let Some(cached) = self.graph.predicate_constraints_cache.get(&predicate_id) {
-            return cached.clone();
-        }
-
-        let constraints =
-            infer_narrowing_constraints(db, self.predicates.entries[predicate_id], self.place);
-        self.graph
+        let (positive, negative) = self
+            .graph
             .predicate_constraints_cache
-            .insert(predicate_id, constraints.clone());
-        constraints
+            .entry(predicate_id)
+            .or_insert_with(|| {
+                infer_narrowing_constraints(
+                    self.db,
+                    self.predicates.entries[predicate_id],
+                    self.place,
+                )
+            });
+        positive.is_some() || negative.is_some()
     }
 
     /// Interns a projected node, collapsing nodes with identical branches.
@@ -1599,9 +1594,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                         self.project_cache.insert(id, if_uncertain);
                         continue;
                     }
-                    let (pos_constraint, neg_constraint) = self.predicate_constraints(node.atom);
-
-                    let projected = if pos_constraint.is_none() && neg_constraint.is_none() {
+                    let projected = if !self.has_predicate_constraints(node.atom) {
                         // This node represents `if_uncertain || (P && if_true) || (!P && if_false)`.
                         // Since the predicate `P` cannot narrow this place, remove it while retaining only branches that `P` can take.
                         // Including a statically unreachable branch could erase narrowing from the reachable branch.

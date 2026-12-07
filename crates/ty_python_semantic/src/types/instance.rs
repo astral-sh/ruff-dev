@@ -197,6 +197,15 @@ impl<'db> Type<'db> {
         (!is_dunder(name)).then_some(name)
     }
 
+    pub(super) fn excluded_attribute(self, db: &'db dyn Db) -> Option<(Self, &'db str)> {
+        let arm = self.as_intersection()?;
+        if !arm.is_simple_negation(db) {
+            return None;
+        }
+        let term = arm.iter_negative(db).next()?;
+        Some((term, term.tested_attribute_name(db)?))
+    }
+
     /// Synthesize a protocol instance type with a given set of methods.
     pub(super) fn protocol_with_methods<'a, M>(
         db: &'db dyn Db,

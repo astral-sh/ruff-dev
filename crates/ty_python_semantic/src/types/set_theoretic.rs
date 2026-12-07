@@ -238,12 +238,18 @@ impl<'db> UnionType<'db> {
         }
 
         // Successive reads often merge the same few bindings. Even two inputs can
-        // require quadratic work if one is a wide union. Bound the key size so a
-        // series of conditional assignments doesn't retain a growing list at each use.
+        // require quadratic work if one is a wide union, or a scan of every
+        // excluded attribute to recover a product. Bound the key size so a series
+        // of conditional assignments doesn't retain a growing list at each use.
+        let could_form_attribute_product = matches!(
+            types, [Type::Intersection(first), Type::Intersection(_), ..]
+            if matches!(first.iter_negative(db).next(), Some(Type::ProtocolInstance(_)))
+        );
         if types.len() <= WIDE_UNION
-            && types.iter().any(
-                |ty| matches!(ty, Type::Union(union) if union.elements(db).len() >= WIDE_UNION),
-            )
+            && (could_form_attribute_product
+                || types.iter().any(
+                    |ty| matches!(ty, Type::Union(union) if union.elements(db).len() >= WIDE_UNION),
+                ))
         {
             return OrderedUnionInput::new(
                 db,
