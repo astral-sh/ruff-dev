@@ -90,7 +90,7 @@ pub fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Arc<Seman
         program: file.program(db),
         python_file: file.python_file(db),
         file: file.file(db),
-        published: db.is_one_shot().then(OnceLock::new),
+        published: db.files().is_frozen().then(OnceLock::new),
     });
     let mut index = SemanticIndexBuilder::new(db, file, &module, owner.clone()).build();
     index.module = owner.published.as_ref().map(|_| parsed.clone());

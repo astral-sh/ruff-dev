@@ -7,14 +7,6 @@ use crate::program::{Program, ProgramSettings};
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
 pub trait Db: ModuleResolverDb {
-    /// Whether a completed semantic index can be reused for the lifetime of the database.
-    ///
-    /// This must stay fixed from the first index onward. When enabled, indexes can
-    /// publish their contents to their scope identities and bypass tracked reads.
-    fn is_one_shot(&self) -> bool {
-        false
-    }
-
     /// Whether indexing and type inference should collect diagnostics for this file.
     /// An editor can collect diagnostics for closed files and report them when opened.
     fn should_check_file(&self, file: File) -> bool;

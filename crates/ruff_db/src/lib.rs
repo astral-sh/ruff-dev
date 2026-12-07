@@ -144,7 +144,7 @@ mod tests {
     #[derive(Default, Clone)]
     pub(crate) struct TestDb {
         storage: salsa::Storage<Self>,
-        pub(crate) files: Files,
+        files: Files,
         system: TestSystem,
         vendored: VendoredFileSystem,
         events: Events,
