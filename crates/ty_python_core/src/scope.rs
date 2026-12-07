@@ -79,7 +79,7 @@ impl<'db> SourceLocation<'db> {
         crate::cached_use_def_map(db, self.scope)
     }
 
-    pub fn semantic_index(&'db self, db: &'db dyn Db) -> &'db SemanticIndex<'db> {
+    pub(crate) fn semantic_index(&'db self, db: &'db dyn Db) -> &'db SemanticIndex<'db> {
         self.owner.index(db)
     }
 }
@@ -134,7 +134,7 @@ impl<'db> ScopeId<'db> {
         self.index_and_id(db).0
     }
 
-    pub fn index_and_id(self, db: &'db dyn Db) -> (&'db SemanticIndex<'db>, FileScopeId) {
+    pub(crate) fn index_and_id(self, db: &'db dyn Db) -> (&'db SemanticIndex<'db>, FileScopeId) {
         let (owner, id) = self.index_location(db);
         (owner.index(db), *id)
     }
