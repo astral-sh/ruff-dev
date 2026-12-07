@@ -142,12 +142,15 @@ impl ProjectDatabase {
         db
     }
 
-    /// Permanently freezes the most heavily read inputs that are immutable during a one-shot check.
+    /// Freezes project inputs and newly registered files for a one-shot check.
     ///
-    /// This is intentionally not exhaustive. It includes the program, the most heavily
-    /// read immutable [`Project`] inputs, and every field on files created after this call. Existing
-    /// files retain their durability. This must not be used by incremental consumers or checks that
-    /// apply fixes.
+    /// Call this before building any Python semantic index in this database or its
+    /// snapshots, including indexes for dependencies. Once frozen, scopes can reuse
+    /// their index without recording a Salsa dependency.
+    ///
+    /// Files registered earlier (for example, to report a configuration warning)
+    /// retain their durability. Keep those files and the set of open files unchanged
+    /// for the rest of the check. Do not freeze incremental checks or checks that apply fixes.
     ///
     /// Initial script synchronization only updates `ScriptEnvironment` inputs, which remain mutable.
     pub fn freeze(&mut self) {
@@ -1113,8 +1116,10 @@ mod tests {
 
         let metadata = ProjectMetadata::discover(&project, &system)?;
         let mut db = ProjectDatabase::fallible(metadata, system)?;
+        assert!(!db.files().is_frozen());
         db.freeze();
 
+        assert!(db.files().is_frozen());
         assert_eq!(db.check().len(), 1);
 
         Ok(())

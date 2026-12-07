@@ -89,12 +89,20 @@ impl Files {
     ///
     /// Existing files retain their current durability. Callers should therefore call this before
     /// discovering any files if they need the freeze to apply to the entire project.
+    ///
+    /// For ty, use the project database's `freeze` method before any semantic indexing.
+    /// Scopes use this flag to decide whether they can reuse their index.
     pub fn freeze(&self) {
         self.inner.frozen.store(true, Ordering::Relaxed);
     }
 
+    /// Whether newly registered files have never-changing durability.
+    pub fn is_frozen(&self) -> bool {
+        self.inner.frozen.load(Ordering::Relaxed)
+    }
+
     fn input_durability(&self, default: Durability) -> Durability {
-        if self.inner.frozen.load(Ordering::Relaxed) {
+        if self.is_frozen() {
             Durability::NEVER_CHANGE
         } else {
             default

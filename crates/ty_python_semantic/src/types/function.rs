@@ -470,7 +470,7 @@ impl<'db> OverloadLiteral<'db> {
     /// over-invalidation.
     fn definition(self, db: &'db dyn Db) -> Definition<'db> {
         let body_scope = self.body_scope(db);
-        let index = semantic_index(db, body_scope.program_file(db));
+        let index = body_scope.semantic_index(db);
         let node = function_node_ref(index, body_scope.file_scope_id(db));
         index.expect_single_definition(db, node)
     }
@@ -569,15 +569,14 @@ impl<'db> OverloadLiteral<'db> {
     /// over-invalidation.
     pub(crate) fn signature(self, db: &'db dyn Db) -> Signature<'db> {
         let scope = self.body_scope(db);
-        let program_file = scope.program_file(db);
-        let python_file = program_file.python_file(db);
         let mut signature = if self.is_overload(db) {
             self.public_overload_signature(db).clone()
         } else {
             self.raw_signature(db, ReturnCallableTypeVarScope::Public)
         };
-        let module = parsed_module(db, python_file).load(db);
-        let index = semantic_index(db, program_file);
+        let index = scope.semantic_index(db);
+        let module = index.load_module(db);
+        let program_file = index.program_file;
         let file_scope_id = scope.file_scope_id(db);
         let function_node = function_node_ref(index, file_scope_id).node(&module);
         let is_generator = file_scope_id.is_generator_function(index);
@@ -691,11 +690,9 @@ impl<'db> OverloadLiteral<'db> {
         }
 
         let scope = self.body_scope(db);
-        let env = &ProgramEnvironment::from_scope(scope);
-        let program_file = scope.program_file(db);
-        let python_file = program_file.python_file(db);
-        let module = parsed_module(db, python_file).load(db);
-        let index = semantic_index(db, program_file);
+        let index = scope.semantic_index(db);
+        let env = &ProgramEnvironment::from_program(index.program);
+        let module = index.load_module(db);
         let file_scope_id = scope.file_scope_id(db);
         let function_stmt_node = function_node_ref(index, file_scope_id).node(&module);
         let definition = index.expect_single_definition(db, function_stmt_node);
@@ -781,7 +778,7 @@ impl<'db> OverloadLiteral<'db> {
             {
                 let scope_id = definition.scope(db);
                 let typevar_binding_context = Some(definition);
-                let index = semantic_index(db, scope_id.program_file(db));
+                let index = scope_id.semantic_index(db);
                 let class = nearest_enclosing_class(db, index, scope_id).unwrap();
 
                 let typing_self = typing_self(db, scope_id, typevar_binding_context, class.into())

@@ -8,7 +8,7 @@ use itertools::Itertools;
 use ruff_python_ast::helpers::{Truthiness, any_over_expr, is_dotted_name};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
-use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::parsed::ParsedModuleRef;
 
 use ruff_db::source::{SourceText, source_text};
 use ruff_index::IndexVec;
@@ -61,8 +61,8 @@ use crate::reachability_constraints::{
     ReachabilityConstraintsBuilder, ScopedReachabilityConstraintId,
 };
 use crate::scope::{
-    FileScopeId, NodeWithScopeKey, NodeWithScopeKind, NodeWithScopeRef, Scope, ScopeId, ScopeKind,
-    ScopeLaziness,
+    FileScopeId, FrozenIndex, NodeWithScopeKey, NodeWithScopeKind, NodeWithScopeRef, Scope,
+    ScopeId, ScopeKind, ScopeLaziness,
 };
 use crate::statement::StatementInner;
 use crate::symbol::{ScopedSymbolId, Symbol};
@@ -246,6 +246,7 @@ impl ConditionFlowSnapshot {
 
 pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     // Builder state
+    frozen_index: FrozenIndex<'db>,
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     source_type: PySourceType,
@@ -333,9 +334,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         db: &'db dyn Db,
         file: ProgramFile<'db>,
         module_ref: &'ast ParsedModuleRef,
+        frozen_index: FrozenIndex<'db>,
     ) -> Self {
         let source_file = file.file(db);
         let mut builder = Self {
+            frozen_index,
             db,
             file,
             source_type: source_file.source_type(db),
@@ -531,7 +534,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.place_tables.push(PlaceTableBuilder::default());
         self.use_def_maps.push(scope_kind);
 
-        let scope_id = ScopeId::new(self.db, self.file, file_scope_id);
+        let scope_id = ScopeId::new(self.db, self.file, file_scope_id, self.frozen_index.clone());
 
         self.scope_ids_by_scope.push(scope_id);
         let previous = self.scopes_by_node.insert(node.node_key(), file_scope_id);
@@ -3468,6 +3471,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             .collect();
 
         SemanticIndex {
+            program_file: self.file,
+            program: self.file.program(self.db),
+            python_file: self.file.python_file(self.db),
+            file: self.file.file(self.db),
+            module: None,
             deferred_parameters: FrozenMap::from_entries(self.deferred_parameters),
             place_tables,
             scopes: self.scopes.into(),
@@ -5579,10 +5587,11 @@ pub(super) fn stub_parameters<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Box<[StubParameter<'db>]> {
-    let module = parsed_module(db, scope.python_file(db)).load(db);
-    let function = scope.node(db).expect_function().node(&module);
-    let table =
-        crate::semantic_index(db, scope.program_file(db)).place_table(scope.file_scope_id(db));
+    let index = scope.semantic_index(db);
+    let module = index.load_module(db);
+    let id = scope.file_scope_id(db);
+    let function = index.scope(id).node().expect_function().node(&module);
+    let table = index.place_table(id);
     parameter_nodes(&function.parameters)
         .map(|node| {
             let parameter = node.parameter();

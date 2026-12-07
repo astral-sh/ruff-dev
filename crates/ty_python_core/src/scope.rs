@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use ruff_db::{PythonFile, files::File, parsed::ParsedModuleRef};
 use ruff_index::newtype_index;
@@ -9,6 +10,66 @@ use crate::{
     node_key::NodeKey, semantic_index,
 };
 
+/// A link from a scope to its file's index for one-shot checks.
+///
+/// We create scopes while building the index, so only the query that builds it
+/// can fill the cell. Readers never initialize it or run queries on its behalf.
+/// The index stores Salsa IDs for its scopes, so it doesn't own this link.
+#[derive(Clone, get_size2::GetSize, salsa::SalsaValue)]
+pub struct FrozenIndex<'db> {
+    // SAFETY: OnceLock owns its value. The only value we put in it is an owned
+    // index that Salsa can itself retain across revisions.
+    #[salsa_value(unsafe(prove(Arc<SemanticIndex<'db>>: salsa::SalsaValue)))]
+    index: Option<Arc<OnceLock<Arc<SemanticIndex<'db>>>>>,
+}
+
+impl<'db> FrozenIndex<'db> {
+    pub(super) fn new(frozen: bool) -> Self {
+        Self {
+            index: frozen.then(Arc::default),
+        }
+    }
+
+    pub(super) fn publish(self, index: &Arc<SemanticIndex<'db>>) {
+        if let Some(slot) = self.index {
+            assert!(
+                slot.set(Arc::clone(index)).is_ok(),
+                "index already published"
+            );
+        }
+    }
+
+    fn get(&self) -> Option<&SemanticIndex<'db>> {
+        self.index.as_ref()?.get().map(Arc::as_ref)
+    }
+}
+
+// A scope belongs to one indexing pass. Publishing the index must not change
+// the identity of scopes that the builder has already handed to Salsa.
+impl PartialEq for FrozenIndex<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.index, &other.index) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FrozenIndex<'_> {}
+
+impl std::hash::Hash for FrozenIndex<'_> {
+    // Salsa uses the scope hash when recycling IDs after edits. Keep hashing only
+    // the program file and local scope ID, even when the index is absent.
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl std::fmt::Debug for FrozenIndex<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrozenIndex")
+    }
+}
+
 /// A cross-module identifier of a scope that can be used as a salsa query parameter.
 #[salsa::tracked(debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct ScopeId<'db> {
@@ -17,12 +78,26 @@ pub struct ScopeId<'db> {
 
     #[returns(copy)]
     pub file_scope_id: FileScopeId,
+
+    #[returns(ref)]
+    frozen_index: FrozenIndex<'db>,
 }
 
 // The Salsa heap is tracked separately.
 impl get_size2::GetSize for ScopeId<'_> {}
 
 impl<'db> ScopeId<'db> {
+    pub(super) fn published_index(self, db: &'db dyn Db) -> Option<&'db SemanticIndex<'db>> {
+        self.frozen_index(db).get()
+    }
+
+    /// Returns this scope's current index. In an incremental database the tracked
+    /// read ensures edits invalidate callers that depend on the whole index.
+    pub fn semantic_index(self, db: &'db dyn Db) -> &'db SemanticIndex<'db> {
+        self.published_index(db)
+            .unwrap_or_else(|| semantic_index(db, self.program_file(db)))
+    }
+
     pub fn file(self, db: &dyn Db) -> File {
         self.program_file(db).file(db)
     }
@@ -45,12 +120,12 @@ impl<'db> ScopeId<'db> {
     }
 
     pub fn scope(self, db: &'db dyn Db) -> &'db Scope {
-        semantic_index(db, self.program_file(db)).scope(self.file_scope_id(db))
+        self.semantic_index(db).scope(self.file_scope_id(db))
     }
 
     /// Returns the class definition for the enclosing class if this scope is a method body.
     fn class_definition_of_method(self, db: &'db dyn Db) -> Option<Definition<'db>> {
-        semantic_index(db, self.program_file(db))
+        self.semantic_index(db)
             .class_definition_of_method(db, self.file_scope_id(db))
     }
 

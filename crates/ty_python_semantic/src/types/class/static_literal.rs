@@ -628,8 +628,9 @@ impl<'db> StaticClassLiteral<'db> {
 
     pub(crate) fn definition(self, db: &'db dyn Db) -> Definition<'db> {
         let body_scope = self.body_scope(db);
-        let index = semantic_index(db, body_scope.program_file(db));
-        index.expect_single_definition(db, body_scope.node(db).expect_class())
+        let index = body_scope.semantic_index(db);
+        let node = index.scope(body_scope.file_scope_id(db)).node();
+        index.expect_single_definition(db, node.expect_class())
     }
 
     pub(crate) fn apply_specialization(

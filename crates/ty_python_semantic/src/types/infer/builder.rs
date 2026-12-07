@@ -170,7 +170,7 @@ use ty_python_core::predicate::PatternPredicate;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, NodeWithScopeRef, ScopeId, ScopeKind};
 use ty_python_core::symbol::ScopedSymbolId;
 use ty_python_core::{
-    ApplicableConstraints, EvaluationMode, ProgramFile, SemanticIndex, Truthiness, semantic_index,
+    ApplicableConstraints, EvaluationMode, ProgramFile, SemanticIndex, Truthiness,
     unpack::UnpackPosition,
 };
 use ty_python_core::{ExpressionNodeKey, Statement};
@@ -365,6 +365,7 @@ pub(super) struct TypeInferenceBuilder<'db, 'ast> {
 
     /// The scope this region is part of.
     scope: ScopeId<'db>,
+    file_scope_id: FileScopeId,
 
     // bindings, declarations, and deferred can only exist in definition, or scope contexts.
     /// The types of every binding in this region.
@@ -660,14 +661,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         definition: Definition<'db>,
         module: &'ast ParsedModuleRef,
     ) -> Self {
-        let program_file = definition.program_file(db);
         Self::new(
             db,
             env,
             InferenceRegion::Definition(definition),
-            program_file.file(db),
-            program_file,
-            semantic_index(db, program_file),
+            definition.scope(db).semantic_index(db),
             module,
         )
     }
@@ -677,17 +675,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         db: &'db dyn Db,
         env: &'ast ProgramEnvironment<'db>,
         region: InferenceRegion<'db>,
-        file: File,
-        program_file: ProgramFile<'db>,
         index: &'db SemanticIndex<'db>,
         module: &'ast ParsedModuleRef,
     ) -> Self {
-        let scope = region.scope(db);
+        let scope = region.scope(db, index);
         Self {
-            context: InferContext::new(db, env, scope, file, program_file, module),
+            context: InferContext::new(db, env, scope, index.file, index.program_file, module),
             index,
             region,
             scope,
+            file_scope_id: scope.file_scope_id(db),
             return_types_and_ranges: vec![],
             called_functions: FxIndexSet::default(),
             legacy_aliases: FxIndexSet::default(),
@@ -721,7 +718,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let scope = self.scope();
                 let reachability_constraints = self
                     .index
-                    .use_def_map(db, scope.file_scope_id(db))
+                    .use_def_map(db, self.file_scope_id)
                     .reachability_constraints();
                 Rc::new(ReachabilityEvaluationCache::new(
                     scope,
@@ -1429,7 +1426,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             &self.context,
                             ty,
                             definition,
-                            self.scope.scope(self.db()).node(),
+                            self.index.scope(self.file_scope_id).node(),
                             self.index,
                             &mut seen_overloaded_places,
                             &mut seen_public_functions,
@@ -1484,7 +1481,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     &self.context,
                     Type::FunctionLiteral(*function),
                     function.definition(self.db()),
-                    self.scope.scope(self.db()).node(),
+                    self.index.scope(self.file_scope_id).node(),
                     self.index,
                     &mut seen_overloaded_places,
                     &mut seen_public_functions,
@@ -1806,7 +1803,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let symbol_id = place_id.expect_symbol();
 
             if self.skip_non_global_scopes(file_scope_id, symbol_id)
-                || self.scope.file_scope_id(self.db()).is_global()
+                || self.file_scope_id.is_global()
             {
                 place_and_quals = place_and_quals.or_fall_back_to(db, env, || {
                     module_type_implicit_global_declaration(db, env, symbol.name())
@@ -2001,7 +1998,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         .with_qualifiers(TypeQualifiers::empty())
         .or_fall_back_to(db, env, || {
             // Fallback to bindings declared on `types.ModuleType` if it's a global symbol
-            let scope = self.scope().file_scope_id(self.db());
+            let scope = self.file_scope_id;
             let place = self
                 .index
                 .place_table(scope)
@@ -2063,7 +2060,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 has_explicit_type,
             } if let Some(declared_type) = declared_ty.inner_type() => {
                 let env = self.program_environment();
-                let file_scope_id = self.scope().file_scope_id(self.db());
+                let file_scope_id = self.file_scope_id;
                 if file_scope_id.is_global() {
                     let place_table = self.index.place_table(file_scope_id);
                     let place = place_table.place(definition.place(self.db()));
@@ -2269,7 +2266,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// behaviour to the [`super::nearest_enclosing_class`] function.
     fn class_context_of_current_method(&self) -> Option<ClassType<'db>> {
         let db = self.db();
-        let current_scope_id = self.scope().file_scope_id(db);
+        let current_scope_id = self.file_scope_id;
         let class_definition = self
             .index
             .class_definition_of_method(db, current_scope_id)?;
@@ -2312,7 +2309,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     ///
     /// If the current scope is not a function (or it is a lambda function), return `None`.
     fn current_function_definition(&self) -> Option<&ast::StmtFunctionDef> {
-        let current_scope_id = self.scope().file_scope_id(self.db());
+        let current_scope_id = self.file_scope_id;
         let current_scope = self.index.scope(current_scope_id);
         if !current_scope.kind().is_non_lambda_function() {
             return None;
@@ -2839,7 +2836,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
 
         let loop_header = loop_header_reachability(self.db(), definition);
-        let use_def = self.index.use_def_map(db, self.scope().file_scope_id(db));
+        let use_def = self.index.use_def_map(db, self.file_scope_id);
 
         // Loop-header types are an approximation point for loop fixpoint analysis. Inferring the
         // exact union of every visible loop-back binding can recursively force inference of large
@@ -3842,11 +3839,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     };
 
                     let ty = if target.as_name_expr().is_some()
-                        && self
-                            .index
-                            .scope(self.scope().file_scope_id(self.db()))
-                            .kind()
-                            == ScopeKind::Class
+                        && self.index.scope(self.file_scope_id).kind() == ScopeKind::Class
                     {
                         self.apply_desugared_decorator(callable_type, call_expr, ty)
                     } else {
@@ -4085,7 +4078,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// The caller checks [`Self::sentinel_definition_scope_is_supported`], so every scope
     /// between the definition and the module is a class scope.
     fn expected_sentinel_name<'a>(&self, name: &str, target_name: &'a str) -> Cow<'a, str> {
-        let scope = self.scope.file_scope_id(self.db());
+        let scope = self.file_scope_id;
         if !name.contains('.') || scope.is_global() {
             return Cow::Borrowed(target_name);
         }
@@ -4100,8 +4093,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     fn sentinel_definition_scope_is_supported(&self) -> bool {
-        let db = self.db();
-        let mut scope_id = self.scope.file_scope_id(db);
+        let mut scope_id = self.file_scope_id;
 
         loop {
             let scope = self.index.scope(scope_id);
@@ -4909,7 +4901,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 {
                     continue;
                 }
-                let current_scope_id = self.scope().file_scope_id(self.db());
+                let current_scope_id = self.file_scope_id;
 
                 if self.index.scope(current_scope_id).kind() != ScopeKind::Class {
                     match qualifier {
@@ -5148,7 +5140,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     && !matches!(name_expr.id.as_str(), "_ignore_" | "_value_" | "_name_")
                     // Bare Final is allowed on enum members.
                     && !declared.is_bare_final()
-                    && self.index.scope(self.scope().file_scope_id(db)).kind() == ScopeKind::Class
+                    && self.index.scope(self.file_scope_id).kind() == ScopeKind::Class
                     && let Some(class) = nearest_enclosing_class(db, self.index, self.scope())
                     && is_enum_class_by_inheritance(db, env, class)
                     && !enum_ignored_names(db, self.scope()).contains(&name_expr.id)
@@ -5688,7 +5680,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // For generator functions, the declared return type is e.g.
                 // `Generator[YieldType, SendType, ReturnType]`. The type context
                 // for a `return` statement should be the `ReturnType` type parameter
-                let file_scope_id = self.scope().file_scope_id(self.db());
+                let file_scope_id = self.file_scope_id;
                 let context_ty = if file_scope_id.is_generator_function(self.index) {
                     return_ty
                         .generator_return_type(db, env)
@@ -9782,7 +9774,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let env = self.program_environment();
         let db = self.db();
-        let file_scope_id = self.scope().file_scope_id(db);
+        let file_scope_id = self.file_scope_id;
         let use_def = self.index.use_def_map(db, file_scope_id);
 
         let keyword = argument.as_variadic()?;
@@ -10833,7 +10825,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 bind_typevar(
                     self.db(),
                     self.index,
-                    self.scope().file_scope_id(db),
+                    self.file_scope_id,
                     self.typevar_binding_context,
                     typevar,
                 )
@@ -11742,7 +11734,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             && let Some(bound_typevar) = bind_typevar(
                 db,
                 self.index,
-                self.scope().file_scope_id(db),
+                self.file_scope_id,
                 self.typevar_binding_context,
                 typevar,
             )
@@ -12649,6 +12641,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Consume the results already collected by this builder without compacting them.
     fn into_expression_cache_entry(self) -> FullExpressionCacheEntry<'db> {
         let Self {
+            file_scope_id: _,
             legacy_aliases,
             context,
             expressions,
@@ -12716,6 +12709,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.infer_region();
 
         let Self {
+            file_scope_id: _,
             legacy_aliases,
             context,
             expressions,
@@ -12848,6 +12842,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         let Self {
+            file_scope_id: _,
             legacy_aliases,
             context,
             expressions,
@@ -12904,6 +12899,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     fn finish_inferred_definition(self, definition: Definition<'db>) -> DefinitionInference<'db> {
         let Self {
+            file_scope_id: _,
             legacy_aliases,
             context,
             expressions,
@@ -13064,7 +13060,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         let db = self.db();
-        let function = self.scope().node(db).as_function()?.node(self.module());
+        let function = self
+            .index
+            .scope(self.file_scope_id)
+            .node()
+            .as_function()?
+            .node(self.module());
 
         // We never infer types for functions with an explicit return type annotation
         if function.returns.is_some() {
@@ -13110,6 +13111,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let return_type = self.inferred_return_type();
 
         let Self {
+            file_scope_id: _,
             legacy_aliases,
             context,
             string_annotations,
@@ -13192,6 +13194,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn speculate(&self) -> Self {
         let db = self.db();
         let Self {
+            file_scope_id: _,
             region,
             index,
             cycle_recovery,
@@ -13224,15 +13227,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             type_expression_flags: _,
         } = *self;
 
-        let mut builder = TypeInferenceBuilder::new(
-            db,
-            self.program_environment(),
-            region,
-            self.file(),
-            self.program_file(),
-            index,
-            self.module(),
-        );
+        let mut builder =
+            TypeInferenceBuilder::new(db, self.program_environment(), region, index, self.module());
 
         // Speculated builders are often discarded immediately.
         builder.context.defuse();
@@ -13271,6 +13267,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Extend the current region with the results of a speculative [`TypeInferenceBuilder`].
     fn extend(&mut self, other: Self) {
         let Self {
+            file_scope_id: _,
             legacy_aliases,
             context,
             expressions,
