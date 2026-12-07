@@ -451,6 +451,10 @@ impl<'db> Type<'db> {
             // might inherit `Any`, but subtyping is still reflexive
             Type::ClassLiteral(_) => true,
 
+            // `check_typeddict_pair` accepts an identical non-generic defining class
+            // before consulting any fields, even when a field has a gradual type.
+            Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(_))) => true,
+
             Type::BoundMethod(_)
             | Type::Dynamic(_)
             | Type::Divergent(_)
@@ -3431,6 +3435,14 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             (Type::ProtocolInstance(_), _) => self.never(),
 
             (Type::TypedDict(source_td), Type::TypedDict(target_td)) => {
+                // Shared fields can recurse through an entire union before we encounter
+                // the tag that distinguishes two variants. Reject a tag mismatch before
+                // comparing any other fields, unless we need the usual diagnostic context.
+                if !self.is_context_collection_enabled()
+                    && source_td.has_conflicting_tag(db, target_td)
+                {
+                    return Ok(self.never());
+                }
                 self.with_recursion_guard(db, source, target, || {
                     self.check_typeddict_pair(db, source_td, target_td)
                 })
