@@ -9699,16 +9699,19 @@ impl<'db> Binding<'db> {
 
         // If this is a generic call, specialize the parameter type using the computed constraints.
         if let Some(generic_context) = self.signature.generic_context {
+            let context_for = |tcx| {
+                self.argument_type_context_specialization(
+                    db,
+                    env,
+                    generic_context,
+                    self.inference,
+                    tcx,
+                )
+            };
             let ordinary_context = || {
-                cache.ordinary.get_or_init(|| {
-                    self.argument_type_context_specialization(
-                        db,
-                        env,
-                        generic_context,
-                        self.inference,
-                        call_expression_tcx,
-                    )
-                })
+                cache
+                    .ordinary
+                    .get_or_init(|| context_for(call_expression_tcx))
             };
 
             // A `P.args`/`P.kwargs` parameter receives context from the `ParamSpec` specialization
@@ -9742,7 +9745,30 @@ impl<'db> Binding<'db> {
                 ));
             }
 
-            let ordinary_context = ordinary_context();
+            // In the first pass, a parameter such as `list[str] | None` has the same
+            // specialized type for every expected return type. For these type forms the
+            // visitor sees all substitutable arguments, including tuple elements.
+            // Share one specialization across return types and still apply the mapping
+            // below to normalize the parameter. Leave the per-overload cache available
+            // for parameters that need the return constraints.
+            let ordinary_context = if self.inference.is_none()
+                && call_expression_tcx.expected_type().is_some()
+                && cache.ordinary.get().is_none()
+                && matched_parameter.expected_type.is_none()
+                && !any_over_type(db, env, parameter_type, false, |ty| {
+                    !matches!(
+                        ty,
+                        Type::Dynamic(_)
+                            | Type::NominalInstance(_)
+                            | Type::ClassLiteral(_)
+                            | Type::GenericAlias(_)
+                            | Type::Union(_)
+                    )
+                }) {
+                &context_for(TypeContext::default())
+            } else {
+                ordinary_context()
+            };
             if let Type::TypeVar(variable) = parameter_type.resolve_type_alias(db)
                 && let Some(parameter_tcx_kind) = ordinary_context.kind_for(db, variable)
             {
