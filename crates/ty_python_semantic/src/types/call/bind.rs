@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use itertools::{Either, Itertools};
 use ruff_db::parsed::parsed_module;
@@ -543,6 +543,26 @@ impl<'db> BindingsElement<'db> {
         }
     }
 
+    /// Whether this finalized element rules out narrowing the call to a non-generic class.
+    fn rules_out_target(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        target: NominalInstanceType<'db>,
+    ) -> bool {
+        if self.as_result(db).is_err() {
+            return true;
+        }
+
+        // Forming the union can remove a subtype that fails a structural check.
+        // For a non-generic class target, an unrelated class rules out the entire call.
+        let result = self.return_type(db, env);
+        result
+            .as_nominal_instance()
+            .is_some_and(|ty| ty.has_unrelated_class(db, target))
+            && !result.is_assignable_to(db, env, Type::NominalInstance(target))
+    }
+
     /// Check types for all bindings in this element.
     #[expect(clippy::too_many_arguments)]
     fn check_types(
@@ -579,7 +599,7 @@ impl<'db> BindingsElement<'db> {
             .iter_constructor_items_mut()
             .filter_map(ConstructorBinding::downstream_constructor_mut)
         {
-            let _ = downstream.check_types_impl(
+            downstream.check_types_impl(
                 db,
                 env,
                 constraints,
@@ -741,11 +761,6 @@ pub(crate) enum CheckTypesMode {
     /// evaluation.
     Finalize,
 
-    /// Finalize a speculative attempt to narrow the result to the expected type.
-    /// The caller discards all bindings on failure, so checking can stop as soon
-    /// as one alternative rules out the target.
-    Narrowing,
-
     /// Finalize the call with inferred parameter types for every arity-compatible overload.
     /// Signature help and keyword completion also display parameters from unmatched overloads.
     SignatureDetails,
@@ -765,7 +780,8 @@ impl CheckTypesMode {
 }
 
 impl<'db> Bindings<'db> {
-    fn as_result(&self, db: &'db dyn Db) -> Result<(), CallErrorKind> {
+    /// Return the outcome of the call after all bindings have been finalized.
+    pub(in crate::types) fn as_result(&self, db: &'db dyn Db) -> Result<(), CallErrorKind> {
         let mut all_ok = true;
         let mut any_binding_error = false;
         let mut all_not_callable = true;
@@ -1477,7 +1493,7 @@ impl<'db> Bindings<'db> {
         call_expression_tcx: TypeContext<'db>,
         dataclass_field_specifiers: &[Type<'db>],
     ) -> Result<Self, CallError<'db>> {
-        match self.check_types_impl(
+        self.check_types_impl(
             db,
             env,
             constraints,
@@ -1485,7 +1501,12 @@ impl<'db> Bindings<'db> {
             call_expression_tcx,
             dataclass_field_specifiers,
             CheckTypesMode::Finalize,
-        ) {
+        );
+        self.into_result(db)
+    }
+
+    pub(in crate::types) fn into_result(self, db: &'db dyn Db) -> Result<Self, CallError<'db>> {
+        match self.as_result(db) {
             Ok(()) => Ok(self),
             Err(err) => Err(CallError(err, Box::new(self))),
         }
@@ -1501,16 +1522,37 @@ impl<'db> Bindings<'db> {
         call_expression_tcx: TypeContext<'db>,
         dataclass_field_specifiers: &[Type<'db>],
         mode: CheckTypesMode,
-    ) -> Result<(), CallErrorKind> {
-        let (mode, target) = if mode == CheckTypesMode::Narrowing {
-            let target = call_expression_tcx
-                .expected_type()
-                .and_then(Type::as_nominal_instance)
-                .filter(|ty| self.elements.len() > 1 && !ty.is_definition_generic(db));
-            (CheckTypesMode::Finalize, target)
-        } else {
-            (mode, None)
-        };
+    ) {
+        let _ = self.check_union_elements(
+            db,
+            env,
+            constraints,
+            call_arguments,
+            call_expression_tcx,
+            dataclass_field_specifiers,
+            mode,
+            None,
+        );
+    }
+
+    /// Check each union element, stopping if one rules out a required return type.
+    /// On an early exit, the caller must discard these bindings.
+    #[expect(clippy::too_many_arguments)]
+    pub(in crate::types) fn check_union_elements(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        constraints: &ConstraintSetBuilder<'db>,
+        call_arguments: &CallArguments<'_, 'db>,
+        call_expression_tcx: TypeContext<'db>,
+        dataclass_field_specifiers: &[Type<'db>],
+        mode: CheckTypesMode,
+        required_return_ty: Option<Type<'db>>,
+    ) -> ControlFlow<()> {
+        debug_assert!(required_return_ty.is_none() || mode == CheckTypesMode::Finalize);
+        let target = required_return_ty
+            .and_then(Type::as_nominal_instance)
+            .filter(|ty| self.elements.len() > 1 && !ty.is_definition_generic(db));
 
         for element in &mut self.elements {
             element.check_types(
@@ -1523,26 +1565,12 @@ impl<'db> Bindings<'db> {
                 mode,
             );
 
-            // Forming the union can remove a subtype that fails a structural check.
-            // For a non-generic class target, an unrelated class rules out the entire call.
-            if let Some(target) = target {
-                element.as_result(db)?;
-                let result = element.return_type(db, env);
-                if result
-                    .as_nominal_instance()
-                    .is_some_and(|ty| ty.has_unrelated_class(db, target))
-                    && !result.is_assignable_to(db, env, Type::NominalInstance(target))
-                {
-                    return Err(CallErrorKind::BindingError);
-                }
+            if target.is_some_and(|target| element.rules_out_target(db, env, target)) {
+                return ControlFlow::Break(());
             }
         }
 
-        if mode.is_provisional() {
-            return Ok(());
-        }
-
-        self.as_result(db)
+        ControlFlow::Continue(())
     }
 
     /// Finalize the bindings after a provisional check, retaining only those that contribute
@@ -1553,7 +1581,7 @@ impl<'db> Bindings<'db> {
         env: &ProgramEnvironment<'db>,
         call_arguments: &CallArguments<'_, 'db>,
         dataclass_field_specifiers: &[Type<'db>],
-    ) -> Result<(), CallErrorKind> {
+    ) {
         for element in &mut self.elements {
             element.evaluate_known_cases(db, env, call_arguments, dataclass_field_specifiers);
         }
@@ -1562,7 +1590,7 @@ impl<'db> Bindings<'db> {
             if constructor.discard_downstream_constructor(db, env)
                 && let Some(downstream) = constructor.downstream_constructor_mut()
             {
-                let _ = downstream.finalize_argument_inference(
+                downstream.finalize_argument_inference(
                     db,
                     env,
                     call_arguments,
@@ -1574,8 +1602,6 @@ impl<'db> Bindings<'db> {
         for element in &mut self.elements {
             element.retain_successful(db);
         }
-
-        self.as_result(db)
     }
 
     /// Returns true if this is a single callable (not a union or intersection).
@@ -9556,7 +9582,7 @@ impl<'db> Binding<'db> {
             callable
                 .bindings(db, env)
                 .match_parameters(db, env, &sub_arguments);
-        let _ = specialized_bindings.check_types_impl(
+        specialized_bindings.check_types_impl(
             db,
             env,
             constraints,
