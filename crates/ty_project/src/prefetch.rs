@@ -30,7 +30,9 @@ impl StubPrefetch {
 
     /// Only the walker that crosses the threshold should submit the jobs.
     fn crosses_threshold(&self, bytes: usize) -> bool {
-        let bytes = bytes.min(Self::MIN_BYTES);
+        // Even a very large file can just contain data. Require a contribution
+        // from multiple files before doing work intended to unblock their checks.
+        let bytes = bytes.min(Self::MIN_BYTES / 2);
         let previous = self.bytes.fetch_add(bytes, Ordering::Relaxed);
         previous < Self::MIN_BYTES && previous + bytes >= Self::MIN_BYTES
     }
@@ -168,7 +170,8 @@ mod tests {
     #[test]
     fn only_one_walker_starts_indexing_shared_stubs() {
         let prefetch = StubPrefetch::default();
-        assert!(!prefetch.crosses_threshold(StubPrefetch::MIN_BYTES - 1));
+        assert!(!prefetch.crosses_threshold(usize::MAX));
+        assert!(!prefetch.crosses_threshold(StubPrefetch::MIN_BYTES / 2 - 1));
         assert!(!prefetch.crosses_threshold(0));
 
         let crossings = (0..8)
