@@ -125,6 +125,8 @@ from typing_extensions import Never
 key = object()
 values = {key: [cast(Never, None)]}
 values[key].pop()
+# A later call that returns normally cannot make this path reachable again.
+values[key].clear()
 reveal_type(key)  # revealed: Never
 ```
 
@@ -141,6 +143,45 @@ key = object()
 values = {key: {0: cast(Never, None)}}
 values[key].setdefault(0)  # error: [invalid-argument-type]
 reveal_type(key)  # revealed: Never
+```
+
+### Narrowing a collection before a method call
+
+The guard changes the type of the receiver from a list to `Exit`.
+
+```py
+from typing_extensions import Never, TypeGuard
+
+class Exit:
+    def clear(self) -> Never:
+        raise ValueError
+
+def is_exit_map(value: object) -> TypeGuard[dict[object, Exit]]:
+    return False
+
+key = object()
+values = {key: []}
+if is_exit_map(values):
+    values[key].clear()
+    reveal_type(key)  # revealed: Never
+```
+
+### Inferring list elements from slice assignments
+
+Assigning to a slice adds the elements of the right-hand side to the list.
+
+```py
+from typing_extensions import Never
+
+class Exit:
+    def clear(self) -> Never:
+        raise ValueError
+
+items = []
+items[:] = [Exit()]
+i = 0
+items[i].clear()
+reveal_type(i)  # revealed: Never
 ```
 
 ### Reassigning an imported `Final` dictionary
