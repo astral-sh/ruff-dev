@@ -30,7 +30,7 @@ pub(super) struct ProjectionKey<'db> {
 pub(crate) struct SolutionBudget {
     /// Satisfied paths collected before per-variable solution selection can reject them.
     pub(crate) paths: usize,
-    /// Interior and terminal visits per walk, including a separate allowance for the fast path.
+    /// Interior and terminal visits, shared by preprocessing and path collection.
     pub(crate) visits: usize,
     /// Set-theoretic terms contributed to the result, including terms exposed by aliases.
     /// Also bounds storage when retaining alternatives.

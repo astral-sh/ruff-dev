@@ -4639,13 +4639,11 @@ impl<'a, 'db> SolutionContext<'a, 'db> {
     }
 }
 
-#[derive(Clone)]
 struct SolutionLimits<'a> {
     traversal: Option<BoundedSolutionLimits>,
     construction: &'a ConstructionBudget,
 }
 
-#[derive(Clone)]
 struct BoundedSolutionLimits {
     remaining_paths: usize,
     remaining_visits: usize,
@@ -4694,15 +4692,15 @@ enum CandidateSearch {
 impl<'db> CandidateSolutions<'db> {
     /// Collects the lower and upper bounds for each type variable on each path in source order.
     ///
-    /// The fast path and the general solver each have their own traversal limits. The path
-    /// limit counts materialized constrained paths. No partially collected family is returned
-    /// when either limit is exhausted.
+    /// Visits include the concrete-conjunction fast path and both BDD walks. The path limit
+    /// counts materialized constrained paths; an unconstrained or unsatisfiable result needs no
+    /// path allowance. No partially collected family is returned when either limit is exhausted.
     fn compute(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         set: ConstraintSet<'db, '_>,
         inferable: TypeVarSet<'db>,
-        context: SolutionContext<'_, 'db>,
+        mut context: SolutionContext<'_, 'db>,
         unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
         search: CandidateSearch,
     ) -> Result<Self, ProjectionError> {
@@ -4719,7 +4717,7 @@ impl<'db> CandidateSolutions<'db> {
             &mut source_orders,
             node,
             inferable,
-            &context,
+            &mut context,
             unspecialized_type_var_policy,
             match search {
                 CandidateSearch::All(report_diagnostics) => report_diagnostics,
@@ -4765,13 +4763,10 @@ impl<'db> CandidateSolutions<'db> {
         source_orders: &mut Option<FxIndexSet<AtomicConstraintId>>,
         node: NodeId,
         inferable: TypeVarSet<'db>,
-        context: &SolutionContext<'_, 'db>,
+        context: &mut SolutionContext<'_, 'db>,
         unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
         report_diagnostics: ReportDiagnostics,
     ) -> ControlFlow<ProjectionError, Option<Self>> {
-        // The general solver starts at the root if this scan encounters a branch or a
-        // dependent bound. Give it the full traversal budget regardless of how far we get.
-        let mut limits = context.limits.clone();
         let mentions_typevar =
             |bound| any_over_type_expanding_aliases(db, env, bound, Type::is_type_var);
         let mut has_upper_bound = false;
@@ -4779,7 +4774,7 @@ impl<'db> CandidateSolutions<'db> {
         let mut constraints = SmallVec::<[_; 1]>::new();
         let mut current = node;
         loop {
-            limits.visit_node()?;
+            context.limits.visit_node()?;
             match current.node() {
                 Node::AlwaysTrue => {
                     if constraints.is_empty() {
@@ -4851,6 +4846,20 @@ impl<'db> CandidateSolutions<'db> {
                         {
                             return ControlFlow::Continue(None);
                         }
+                        // The scan and the general solver share a visit budget. Check for
+                        // declared bounds at the first external typevar so we don't spend
+                        // more visits on a conjunction we already know we can't solve.
+                        if !has_external_typevar
+                            && storage.node_support(node).is_some_and(|support| {
+                                support.iter().any(|id| {
+                                    let var = storage.typevar_data(id);
+                                    var.is_inferable(db, inferable)
+                                        && var.typevar(db).bound_or_constraints(db, env).is_some()
+                                })
+                            })
+                        {
+                            return ControlFlow::Continue(None);
+                        }
                         has_external_typevar = true;
                     }
 
@@ -4909,7 +4918,7 @@ impl<'db> CandidateSolutions<'db> {
             bounds.add_upper(ConstraintProvenance::VALIDITY, bound);
         }
 
-        limits.satisfied_path()?;
+        context.limits.satisfied_path()?;
         let mut typevars = Vec::with_capacity(mappings.len());
         for (bound_typevar, bounds) in mappings {
             let Some(solution) =
@@ -6942,7 +6951,7 @@ mod tests {
                 &mut None,
                 diagram.node,
                 inferable,
-                &SolutionContext::unbounded(build.budget, &SolutionCache::default()),
+                &mut SolutionContext::unbounded(build.budget, &SolutionCache::default()),
                 UnspecializedTypeVarPolicy::Ignore,
                 ReportDiagnostics::Yes,
             )
@@ -6961,7 +6970,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_fast_path_preserves_the_walkers_visit_budget() {
+    fn failed_fast_path_shares_the_walkers_visit_budget() {
         let db = &setup_db();
         let env = db.program_environment();
         let builder = ConstraintSetBuilder::new();
@@ -6974,15 +6983,15 @@ mod tests {
         let set = create_constraint_set_with_bounds(db, &env, build, t, Some(list), None);
         let inferable = TypeVarSet::from_typevars(db, [t]);
 
-        // The fast path reaches the terminal before it sees T's declared upper bound.
+        // The fast path spends one visit before falling back because of T's declared upper bound.
         // The walker needs one visit each for the lower bound, terminal and bound check.
         assert_matches!(
-            bounded_path_bounds(db, build.budget, set, inferable, 1, 3),
+            bounded_path_bounds(db, build.budget, set, inferable, 1, 4),
             Ok(CandidateSolutions::Constrained(paths))
                 if paths.len() == 1 && paths[0].typevars[0].inference_lower() == Some(list)
         );
         assert_eq!(
-            bounded_path_bounds(db, build.budget, set, inferable, 1, 2),
+            bounded_path_bounds(db, build.budget, set, inferable, 1, 3),
             Err(ProjectionError::TraversalBudgetExceeded)
         );
     }
