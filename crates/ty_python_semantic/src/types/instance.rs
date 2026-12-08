@@ -1,6 +1,7 @@
 //! Instance types: both nominal and structural.
 
 use crate::ProgramEnvironment;
+use ruff_python_ast::helpers::is_dunder;
 use ruff_python_ast::name::Name;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -189,6 +190,26 @@ impl<'db> Type<'db> {
         ))
     }
 
+    /// Name of an ordinary attribute tested by a synthesized `hasattr` protocol.
+    pub(super) fn tested_attribute_name(self, db: &'db dyn Db) -> Option<&'db str> {
+        let Protocol::Synthesized(protocol) = self.as_protocol_instance()?.inner else {
+            return None;
+        };
+        let name = protocol
+            .interface()
+            .single_readonly_member(db, Type::object())?;
+        (!is_dunder(name)).then_some(name)
+    }
+
+    pub(super) fn excluded_attribute(self, db: &'db dyn Db) -> Option<(Self, &'db str)> {
+        let arm = self.as_intersection()?;
+        if !arm.is_simple_negation(db) {
+            return None;
+        }
+        let term = arm.iter_negative(db).next()?;
+        Some((term, term.tested_attribute_name(db)?))
+    }
+
     /// Synthesize a protocol instance type with a given set of methods.
     pub(super) fn protocol_with_methods<'a, M>(
         db: &'db dyn Db,
@@ -306,6 +327,9 @@ impl<'db> NominalInstanceType<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> ClassLiteral<'db> {
+        if let NominalInstanceInner::ExactTuple(tuple) = self.0 {
+            return ClassLiteral::Static(tuple.class_literal(db));
+        }
         self.class(db, env).class_literal(db)
     }
 

@@ -2577,6 +2577,44 @@ fn benchmark_replacing_class_exclusions(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[replacing_class_exclusions]", &code);
 }
 
+const NUM_INDEPENDENT_GUARD_PAIRS: usize = 9;
+
+/// At least one attribute is missing from each pair on the fallthrough path.
+/// Enumerating which attribute is missing doubles the alternatives at each check.
+fn benchmark_independent_attribute_exclusions(criterion: &mut Criterion) {
+    let mut code = String::from("def dispatch(x: object):\n");
+    for i in 0..NUM_INDEPENDENT_GUARD_PAIRS {
+        writeln!(
+            code,
+            "    if hasattr(x, 'a{i}') and hasattr(x, 'b{i}'): return {i}"
+        )
+        .unwrap();
+    }
+    code.push_str("    return x\n");
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[independent_attribute_exclusions]",
+        &code,
+    );
+}
+
+/// Both arms of `item` exclude the same 48 fields. Each read under the final
+/// guard can reuse the result of requiring `extra` on both arms.
+fn benchmark_repeated_reads_after_attribute_exclusions(criterion: &mut Criterion) {
+    let mut code = String::from("def dispatch(x: object):\n");
+    for i in 0..48 {
+        writeln!(code, "    if hasattr(x, 'field{i}'): return").unwrap();
+    }
+    code.push_str("    if hasattr(x, 'left') and hasattr(x, 'right'): return\n");
+    code.push_str("    item = x\n    if hasattr(item, 'extra'):\n");
+    writeln!(code, "        return ({})", "item, ".repeat(1_024)).unwrap();
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[repeated_reads_after_attribute_exclusions]",
+        &code,
+    );
+}
+
 const NUM_LITERAL_FALLTHROUGH_ARMS: usize = 40;
 const NUM_LITERAL_OR_PATTERN_ALTERNATIVES: usize = 23;
 
@@ -3874,6 +3912,8 @@ criterion_group!(
     benchmark_class_pattern_fallthrough,
     benchmark_generic_class_pattern_fallthrough,
     benchmark_replacing_class_exclusions,
+    benchmark_independent_attribute_exclusions,
+    benchmark_repeated_reads_after_attribute_exclusions,
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
     benchmark_returning_match_cases,

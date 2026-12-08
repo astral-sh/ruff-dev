@@ -206,8 +206,8 @@ use crate::{
         class_pattern_coverage_target, definite_match_pattern_type,
         definite_match_pattern_type_for_subject, equality_truthiness, expand_type,
         infer_narrowing_constraints, infer_predicate_truthiness, infer_same_file_expression_type,
-        mapping_pattern_type, pattern_binding_fallthrough_type, same_enum_or_pattern_type,
-        sequence_pattern_type_builder, singleton_pattern_type,
+        mapping_pattern_type, narrow::NarrowingPath, pattern_binding_fallthrough_type,
+        same_enum_or_pattern_type, sequence_pattern_type_builder, singleton_pattern_type,
     },
 };
 use ruff_index::{Idx, IndexSlice};
@@ -577,19 +577,6 @@ fn analyze_pattern_predicate<'db>(db: &'db dyn Db, predicate: PatternPredicate<'
         Truthiness::Ambiguous
     } else {
         truthiness
-    }
-}
-
-/// AND a new optional narrowing constraint with an accumulated one.
-fn accumulate_constraint<'db>(
-    accumulated: Option<NarrowingConstraint<'db>>,
-    new: Option<NarrowingConstraint<'db>>,
-) -> Option<NarrowingConstraint<'db>> {
-    match (accumulated, new) {
-        (Some(acc), Some(new_c)) => Some(new_c.merge_constraint_and(acc)),
-        (None, Some(new_c)) => Some(new_c),
-        (Some(acc), None) => Some(acc),
-        (None, None) => None,
     }
 }
 
@@ -1041,20 +1028,6 @@ pub(crate) fn narrow_type_by_constraint<'db>(
     .narrow(id, base_ty, ProjectionSharing::Isolated)
 }
 
-fn apply_accumulated_narrowing<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    base_ty: Type<'db>,
-    accumulated: Option<NarrowingConstraint<'db>>,
-) -> Type<'db> {
-    match accumulated {
-        Some(constraint) => NarrowingConstraint::intersection(base_ty)
-            .merge_constraint_and(constraint)
-            .evaluate_constraint_type(db, env),
-        None => base_ty,
-    }
-}
-
 /// Identifier for a node in a projected narrowing graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ProjectedNarrowingNodeId(usize);
@@ -1349,7 +1322,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
             graph: &self.graph,
             join_cache: &mut self.narrowed_cache,
         };
-        let narrowed = context.narrow(root, None);
+        let narrowed = context.narrow(root, NarrowingPath::default());
         self.narrowed_cache.insert(key, narrowed);
         narrowed
     }
@@ -1361,29 +1334,24 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
             .is_ok()
     }
 
-    /// Returns the cached positive and negative narrowing constraints for a predicate.
-    fn predicate_constraints(
-        &mut self,
-        predicate_id: ScopedPredicateId,
-    ) -> (
-        Option<NarrowingConstraint<'db>>,
-        Option<NarrowingConstraint<'db>>,
-    ) {
+    /// Cache the constraints for evaluation and check whether this predicate narrows the place.
+    fn has_predicate_constraints(&mut self, predicate_id: ScopedPredicateId) -> bool {
         if !self.can_narrow(predicate_id) {
-            return (None, None);
+            return false;
         }
 
-        let db = self.db;
-        if let Some(cached) = self.graph.predicate_constraints_cache.get(&predicate_id) {
-            return cached.clone();
-        }
-
-        let constraints =
-            infer_narrowing_constraints(db, self.predicates.entries[predicate_id], self.place);
-        self.graph
+        let (positive, negative) = self
+            .graph
             .predicate_constraints_cache
-            .insert(predicate_id, constraints.clone());
-        constraints
+            .entry(predicate_id)
+            .or_insert_with(|| {
+                infer_narrowing_constraints(
+                    self.db,
+                    self.predicates.entries[predicate_id],
+                    self.place,
+                )
+            });
+        positive.is_some() || negative.is_some()
     }
 
     /// Interns a projected node, collapsing nodes with identical branches.
@@ -1718,9 +1686,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                         self.project_cache.insert(id, if_uncertain);
                         continue;
                     }
-                    let (pos_constraint, neg_constraint) = self.predicate_constraints(node.atom);
-
-                    let projected = if pos_constraint.is_none() && neg_constraint.is_none() {
+                    let projected = if !self.has_predicate_constraints(node.atom) {
                         // This node represents `if_uncertain || (P && if_true) || (!P && if_false)`.
                         // Since the predicate `P` cannot narrow this place, remove it while retaining only branches that `P` can take.
                         // Including a statically unreachable branch could erase narrowing from the reachable branch.
@@ -1768,7 +1734,7 @@ struct ProjectedNarrowingContext<'a, 'db> {
     join_cache: &'a mut FxHashMap<(ProjectedNarrowingNodeId, Type<'db>), Type<'db>>,
 }
 
-impl<'db> ProjectedNarrowingContext<'_, 'db> {
+impl<'graph, 'db> ProjectedNarrowingContext<'graph, 'db> {
     fn is_join(&self, id: ProjectedNarrowingNodeId) -> bool {
         !id.is_terminal() && self.graph.joins[id.0]
     }
@@ -1780,7 +1746,7 @@ impl<'db> ProjectedNarrowingContext<'_, 'db> {
             return *cached;
         }
 
-        let result = self.narrow_uncached(id, None);
+        let result = self.narrow_uncached(id, NarrowingPath::default());
         self.join_cache.insert(key, result);
         result
     }
@@ -1789,24 +1755,24 @@ impl<'db> ProjectedNarrowingContext<'_, 'db> {
     fn narrow(
         &mut self,
         id: ProjectedNarrowingNodeId,
-        accumulated: Option<NarrowingConstraint<'db>>,
+        path: NarrowingPath<'graph, 'db>,
     ) -> Type<'db> {
         let db = self.db;
         if self.is_join(id) {
             // Preserve replacement narrowing order at a join: evaluate the shared suffix once,
             // then apply the constraints accumulated before the join to its narrowed type.
             let suffix_ty = self.narrow_join(id);
-            return apply_accumulated_narrowing(db, self.env, suffix_ty, accumulated);
+            return path.apply(db, self.env, suffix_ty);
         }
 
-        self.narrow_uncached(id, accumulated)
+        self.narrow_uncached(id, path)
     }
 
     /// Recursively evaluates an unshared projected path while accumulating narrowing constraints.
     fn narrow_uncached(
         &mut self,
         id: ProjectedNarrowingNodeId,
-        accumulated: Option<NarrowingConstraint<'db>>,
+        path: NarrowingPath<'graph, 'db>,
     ) -> Type<'db> {
         let db = self.db;
         if id == ProjectedNarrowingNodeId::ALWAYS_FALSE {
@@ -1814,35 +1780,30 @@ impl<'db> ProjectedNarrowingContext<'_, 'db> {
         }
 
         if id == ProjectedNarrowingNodeId::ALWAYS_TRUE {
-            apply_accumulated_narrowing(db, self.env, self.base_ty, accumulated)
+            path.apply(db, self.env, self.base_ty)
         } else {
             let node = match self.graph.node(id) {
                 ProjectedNarrowingEntry::Predicate(node) => node,
                 ProjectedNarrowingEntry::Checkpoint { ty, .. } => {
-                    return apply_accumulated_narrowing(db, self.env, ty, accumulated);
+                    return path.apply(db, self.env, ty);
                 }
             };
             let (pos_constraint, neg_constraint) =
-                self.graph.predicate_constraints_cache[&node.atom].clone();
+                &self.graph.predicate_constraints_cache[&node.atom];
 
             if node.if_true == ProjectedNarrowingNodeId::ALWAYS_FALSE
                 && node.if_uncertain == ProjectedNarrowingNodeId::ALWAYS_FALSE
             {
-                let false_accumulated = accumulate_constraint(accumulated, neg_constraint);
-                self.narrow(node.if_false, false_accumulated)
+                self.narrow(node.if_false, path.with(neg_constraint.as_ref()))
             } else if node.if_false == ProjectedNarrowingNodeId::ALWAYS_FALSE
                 && node.if_uncertain == ProjectedNarrowingNodeId::ALWAYS_FALSE
             {
-                let true_accumulated = accumulate_constraint(accumulated, pos_constraint);
-                self.narrow(node.if_true, true_accumulated)
+                self.narrow(node.if_true, path.with(pos_constraint.as_ref()))
             } else {
-                let true_accumulated = accumulate_constraint(accumulated.clone(), pos_constraint);
-                let true_ty = self.narrow(node.if_true, true_accumulated);
-
-                let uncertain_ty = self.narrow(node.if_uncertain, accumulated.clone());
-
-                let false_accumulated = accumulate_constraint(accumulated, neg_constraint);
-                let false_ty = self.narrow(node.if_false, false_accumulated);
+                let path = path.for_branches();
+                let true_ty = self.narrow(node.if_true, path.clone().with(pos_constraint.as_ref()));
+                let uncertain_ty = self.narrow(node.if_uncertain, path.clone());
+                let false_ty = self.narrow(node.if_false, path.with(neg_constraint.as_ref()));
 
                 let true_or_uncertain =
                     UnionType::from_two_elements(db, self.env, true_ty, uncertain_ty);

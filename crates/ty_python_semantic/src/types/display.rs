@@ -730,6 +730,17 @@ impl<'db> TypeVisitor<'db> for AmbiguousNameCollector<'_, 'db> {
             walk_specialization_types(db, arguments, self);
         }
     }
+
+    fn visit_union_type(&self, db: &'db dyn Db, union: UnionType<'db>) {
+        if let Some(product) = union.attribute_product(db) {
+            // Every arm draws from these same terms. Visit each once to collect its names.
+            for term in product.attributes(db) {
+                self.visit_type(db, term);
+            }
+        } else {
+            crate::types::set_theoretic::walk_union(db, union, self);
+        }
+    }
 }
 
 impl<'db> Type<'db> {
@@ -1194,6 +1205,19 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
             Type::RecursiveVar(_) => unreachable!("display of an unbound recursive variable"),
             Type::Never => f.with_type(self.ty).write_str("Never"),
             Type::NominalInstance(instance) => {
+                // Specializing the tuple class computes the union of its element types.
+                // Its display uses just the original tuple spec.
+                if let Some(tuple) = instance.own_tuple_spec(db)
+                    && let class = instance.class_literal(db, self.env)
+                    && class.is_known(db, KnownClass::Tuple)
+                    && class
+                        .generic_context(db)
+                        .is_some_and(|context| context.variables(db).len() == 1)
+                {
+                    return tuple
+                        .display_with(db, self.env, self.settings.clone())
+                        .fmt_detailed(f);
+                }
                 let class = instance.class(db, self.env);
 
                 match (class, class.known(db)) {
@@ -3089,20 +3113,33 @@ impl TruncationPolicy {
 
 #[derive(Debug)]
 struct DisplayOmitted {
-    count: usize,
+    count: Option<usize>,
     singular: &'static str,
     plural: &'static str,
 }
 
+impl DisplayOmitted {
+    fn union(count: Option<usize>) -> Self {
+        Self {
+            count,
+            singular: "union element",
+            plural: "union elements",
+        }
+    }
+}
+
 impl<'db> FmtDetailed<'db> for DisplayOmitted {
     fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
-        let noun = if self.count == 1 {
+        f.set_invalid_type_annotation();
+        let Some(count) = self.count else {
+            return write!(f, "... omitted {}", self.plural);
+        };
+        let noun = if count == 1 {
             self.singular
         } else {
             self.plural
         };
-        f.set_invalid_type_annotation();
-        write!(f, "... omitted {} {}", self.count, noun)
+        write!(f, "... omitted {count} {noun}")
     }
 }
 
@@ -3253,6 +3290,27 @@ impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
         }
         let db = self.db;
 
+        if !self.settings.preserve_full_unions
+            && let Some(product) = self.ty.attribute_product(db)
+            && let total = product.checked_len(db)
+            && total.is_none_or(|n| n > UNION_POLICY.max)
+        {
+            // Each intersection of attribute protocols displays as a single entry.
+            // Its own attributes determine its label, so we can format the prefix in isolation.
+            let limit = UNION_POLICY.max_when_elided;
+            let mut join = f.join(" | ");
+            for ty in product.iter(db).take(limit) {
+                join.entry(&DisplayMaybeParenthesizedType {
+                    ty,
+                    db,
+                    env: self.env,
+                    settings: self.settings.singleline(),
+                });
+            }
+            join.entry(&DisplayOmitted::union(total.map(|n| n - limit)));
+            return join.finish();
+        }
+
         let elements = self.ty.elements(db);
         let numeric_tower = matches!(
             self.settings.numeric_tower_display,
@@ -3389,11 +3447,7 @@ impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
         if !self.settings.preserve_full_unions {
             let omitted_entries = total_entries.saturating_sub(display_limit);
             if omitted_entries > 0 {
-                join.entry(&DisplayOmitted {
-                    count: omitted_entries,
-                    singular: "union element",
-                    plural: "union elements",
-                });
+                join.entry(&DisplayOmitted::union(Some(omitted_entries)));
             }
         }
         join.finish()
@@ -3536,7 +3590,7 @@ impl<'db> FmtDetailed<'db> for DisplaySubclassOfGroup<'_, 'db> {
             let omitted_entries = total_entries.saturating_sub(displayed_entries);
             if omitted_entries > 0 {
                 join.entry(&DisplayOmitted {
-                    count: omitted_entries,
+                    count: Some(omitted_entries),
                     singular: "type",
                     plural: "types",
                 });
@@ -3588,7 +3642,7 @@ impl<'db> FmtDetailed<'db> for DisplayLiteralGroup<'_, 'db> {
             let omitted_entries = total_entries.saturating_sub(display_limit);
             if omitted_entries > 0 {
                 join.entry(&DisplayOmitted {
-                    count: omitted_entries,
+                    count: Some(omitted_entries),
                     singular: "literal",
                     plural: "literals",
                 });

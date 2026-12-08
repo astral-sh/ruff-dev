@@ -2971,13 +2971,27 @@ impl<'db> Type<'db> {
         self.is_dynamic() && !self.is_divergent()
     }
 
+    /// For operations that only inspect positive intersection terms, select a single arm
+    /// of an attribute product. Its arms differ only in which attributes they exclude.
+    /// Return other types as given.
+    #[must_use]
+    pub fn representative_for_positive_checks(self, db: &'db dyn Db) -> Self {
+        if let Self::Union(union) = self
+            && let Some(product) = union.attribute_product(db)
+        {
+            Self::Intersection(product.first(db))
+        } else {
+            self
+        }
+    }
+
     /// Returns `true` if this type is an awaitable that should be awaited before being discarded.
     ///
     /// Currently checks for instances of `types.CoroutineType` (returned by `async def` calls).
     /// Unions are considered awaitable only if every element is awaitable.
     /// Intersections are considered awaitable if any positive element is awaitable.
     fn is_awaitable(self, db: &'db dyn Db) -> bool {
-        match self {
+        match self.representative_for_positive_checks(db) {
             Type::NominalInstance(instance) => {
                 matches!(instance.known_class(db), Some(KnownClass::CoroutineType))
             }
@@ -6227,7 +6241,7 @@ impl<'db> Type<'db> {
         env: &ProgramEnvironment<'db>,
         name: &str,
     ) -> bool {
-        let class = match self {
+        let class = match self.representative_for_positive_checks(db) {
             Type::Union(union) => {
                 return union
                     .elements(db)
@@ -6485,6 +6499,21 @@ impl<'db> Type<'db> {
                     unreachable!("semantic operation on an unbound recursive variable")
                 }
                 Type::Union(union) => {
+                    // Each arm has the same required attributes, all typed as object.
+                    // Inherited members can bind to the particular arm as their receiver.
+                    if receiver.is_none()
+                        && let Some(product) = union.attribute_product(db)
+                        && product.is_independent(db, program)
+                        && Type::object()
+                            .member(db, env, name_str)
+                            .place
+                            .is_undefined()
+                    {
+                        return Type::Intersection(product.first(db))
+                            .member_lookup_with_policy_and_receiver(
+                                db, env, name_str, policy, None,
+                            );
+                    }
                     let mut error = None;
                     let mut properties = None;
                     let member = union.map_with_boundness_and_qualifiers(db, env, |elem| {
@@ -11247,7 +11276,7 @@ impl<'db> Type<'db> {
             Self::ModuleLiteral(module) => Some(TypeDefinition::Module(module.module(db))),
             Self::ClassLiteral(class_literal) => class_literal.type_definition(db),
             Self::GenericAlias(alias) => Some(TypeDefinition::StaticClass(alias.definition(db))),
-            Self::NominalInstance(instance) => instance.class(db, env).type_definition(db),
+            Self::NominalInstance(instance) => instance.class_literal(db, env).type_definition(db),
             Self::KnownInstance(instance) => match instance {
                 KnownInstanceType::TypeVar(var) => {
                     Some(TypeDefinition::TypeVar(var.definition(db)?))

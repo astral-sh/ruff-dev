@@ -18,16 +18,23 @@ use crate::types::{
 use crate::types::{TypeVarBoundOrConstraints, visitor};
 use crate::{Db, FxOrderSet, Program};
 
+mod attribute_product;
 pub(crate) mod builder;
 mod generic_gradual_intersections;
 
+pub(crate) use attribute_product::AttributeProduct;
 pub(crate) use builder::{IntersectionBuilder, UnionBuilder};
 
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub enum UnionStorage<'db> {
+    Elements(Box<[Type<'db>]>),
+    Attributes(AttributeProduct<'db>),
+}
+
+#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct UnionType<'db> {
-    /// The union type includes values in any of these types.
-    #[returns(deref)]
-    pub elements: Box<[Type<'db>]>,
+    #[returns(ref)]
+    storage: UnionStorage<'db>,
     /// Whether the value pointed to by this type is recursively defined.
     /// If `Yes`, union literal widening is performed early.
     #[returns(copy)]
@@ -117,6 +124,51 @@ impl get_size2::GetSize for UnionType<'_> {}
 
 #[salsa::tracked]
 impl<'db> UnionType<'db> {
+    pub(super) fn new(
+        db: &'db dyn Db,
+        elements: Box<[Type<'db>]>,
+        recursively_defined: RecursivelyDefined,
+    ) -> Self {
+        if !recursively_defined.is_yes()
+            && let Some(product) = AttributeProduct::from_elements(db, &elements)
+        {
+            return Self::from_attribute_product(db, product);
+        }
+        Self::new_internal(db, UnionStorage::Elements(elements), recursively_defined)
+    }
+
+    /// The union type includes values in any of these types.
+    pub fn elements<D: salsa::Database + ?Sized>(self, db: &'db D) -> &'db [Type<'db>] {
+        match self.storage(db) {
+            UnionStorage::Elements(elements) => elements,
+            UnionStorage::Attributes(product) => product.elements(db.as_dyn_database()),
+        }
+    }
+
+    pub(crate) fn from_attribute_product(db: &'db dyn Db, product: AttributeProduct<'db>) -> Self {
+        Self::new_internal(
+            db,
+            UnionStorage::Attributes(product),
+            RecursivelyDefined::No,
+        )
+    }
+
+    pub(crate) fn attribute_product(self, db: &'db dyn Db) -> Option<AttributeProduct<'db>> {
+        match self.storage(db) {
+            UnionStorage::Attributes(product) => Some(*product),
+            UnionStorage::Elements(_) => None,
+        }
+    }
+
+    pub(super) fn has_independent_attributes(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> bool {
+        self.attribute_product(db)
+            .is_some_and(|product| product.is_independent(db, env.program(db)))
+    }
+
     /// Create a union from a list of elements
     /// (which may be eagerly simplified into a different variant of [`Type`] altogether).
     ///
@@ -167,6 +219,12 @@ impl<'db> UnionType<'db> {
         env: &ProgramEnvironment<'db>,
         types: &[Type<'db>],
     ) -> Type<'db> {
+        // Every arm of an independent attribute product is already normalized.
+        if let [Type::Union(union)] = types
+            && union.has_independent_attributes(db, env)
+        {
+            return Type::Union(*union);
+        }
         // Most reads see one binding. The builder still needs to expand aliases,
         // normalize literals and unions, and turn `Top[Divergent]` into plain `object`.
         if let [ty] = types
@@ -180,12 +238,18 @@ impl<'db> UnionType<'db> {
         }
 
         // Successive reads often merge the same few bindings. Even two inputs can
-        // require quadratic work if one is a wide union. Bound the key size so a
-        // series of conditional assignments doesn't retain a growing list at each use.
+        // require quadratic work if one is a wide union, or a scan of every
+        // excluded attribute to recover a product. Bound the key size so a series
+        // of conditional assignments doesn't retain a growing list at each use.
+        let could_form_attribute_product = matches!(
+            types, [Type::Intersection(first), Type::Intersection(_), ..]
+            if matches!(first.iter_negative(db).next(), Some(Type::ProtocolInstance(_)))
+        );
         if types.len() <= WIDE_UNION
-            && types.iter().any(
-                |ty| matches!(ty, Type::Union(union) if union.elements(db).len() >= WIDE_UNION),
-            )
+            && (could_form_attribute_product
+                || types.iter().any(
+                    |ty| matches!(ty, Type::Union(union) if union.elements(db).len() >= WIDE_UNION),
+                ))
         {
             return OrderedUnionInput::new(
                 db,
@@ -307,7 +371,11 @@ impl<'db> UnionType<'db> {
             union.elements(db).iter().copied().collect()
         }
 
-        let elements = self.elements(db);
+        let elements = match self.storage(db) {
+            UnionStorage::Elements(elements) => elements.as_ref(),
+            UnionStorage::Attributes(product) if ty.is_intersection() => product.elements(db),
+            UnionStorage::Attributes(_) => return false,
+        };
         if elements.len() >= WIDE_UNION {
             element_set(db, self).contains(&ty)
         } else {
@@ -317,7 +385,10 @@ impl<'db> UnionType<'db> {
 
     /// Returns `true` if any direct element of this union is a type alias.
     pub(crate) fn has_aliases(self, db: &'db dyn Db) -> bool {
-        self.elements(db).iter().copied().any(Type::is_alias_like)
+        match self.storage(db) {
+            UnionStorage::Elements(elements) => elements.iter().copied().any(Type::is_alias_like),
+            UnionStorage::Attributes(_) => false,
+        }
     }
 
     /// Recursively expands aliases that expose top-level union elements.
@@ -821,10 +892,14 @@ impl<'db> UnionType<'db> {
     /// Identify some specific unions of known classes, currently the ones that `float` and
     /// `complex` expand into in type position.
     pub(crate) fn known(self, db: &'db dyn Db) -> Option<KnownUnion> {
+        // Every arm of an attribute product is an intersection.
+        let UnionStorage::Elements(elements) = self.storage(db) else {
+            return None;
+        };
         let mut has_int = false;
         let mut has_float = false;
         let mut has_complex = false;
-        for element in self.elements(db) {
+        for element in elements {
             match element.as_nominal_instance()?.known_class(db)? {
                 KnownClass::Int => has_int = true,
                 KnownClass::Float => has_float = true,

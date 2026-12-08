@@ -292,7 +292,7 @@ pub trait HasNavigationTargets {
 
 impl HasNavigationTargets for Type<'_> {
     fn navigation_targets(&self, db: &dyn Db, env: &ProgramEnvironment<'_>) -> NavigationTargets {
-        match self {
+        match self.representative_for_positive_checks(db) {
             Type::Union(union) => union
                 .elements(db)
                 .iter()

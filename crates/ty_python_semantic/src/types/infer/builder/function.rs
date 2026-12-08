@@ -352,12 +352,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .iter()
                     .copied()
                     .filter_map(|ty_range| match ty_range.ty {
-                        // We skip `is_assignable_to` checks for `NotImplemented`,
-                        // so we remove it beforehand.
-                        Type::Union(union) => Some(TypeAndRange {
-                            ty: union.filter(db, |ty| !ty.is_notimplemented(db)),
-                            range: ty_range.range,
-                        }),
+                        // We skip assignability checks for `NotImplemented`. Only nominal
+                        // instances can match that filter. Every attribute product arm is
+                        // an intersection, so we can check the product directly.
+                        Type::Union(union) if union.attribute_product(db).is_none() => {
+                            Some(TypeAndRange {
+                                ty: union.filter(db, |ty| !ty.is_notimplemented(db)),
+                                range: ty_range.range,
+                            })
+                        }
                         ty if ty.is_notimplemented(db) => None,
                         _ => Some(ty_range),
                     })

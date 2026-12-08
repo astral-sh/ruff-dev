@@ -13,6 +13,7 @@ use crate::types::function::KnownFunction;
 use crate::types::infer::{ExpressionInference, infer_same_file_expression_type};
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::match_pattern::PatternCacheKey;
+use crate::types::set_theoretic::AttributeProduct;
 use crate::types::special_form::TypeQualifier;
 use crate::types::tuple::{TupleElement, TupleLength, TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictSchema, TypedDictType};
@@ -1128,6 +1129,8 @@ enum NarrowingConstraintKind<'db> {
 
 #[derive(Hash, PartialEq, Debug, Eq, Clone, get_size2::GetSize, salsa::SalsaValue)]
 struct CombinedNarrowingConstraint<'db> {
+    /// Initially true. Before sharing a predicate across reads, rule out unsupported disjuncts.
+    may_form_attribute_group: bool,
     /// Intersection constraints are retained as disjunctions of conjunctions to avoid eagerly
     /// constructing union and intersection types when combining conditions.
     intersection_disjuncts: SmallVec<[Conjunctions<'db>; 1]>,
@@ -1176,7 +1179,130 @@ impl<'db> NarrowingInput<'db> {
     }
 }
 
+/// Constraints on a projected path, ordered from the use back to its binding.
+/// Borrow the graph's predicates until we need to combine them.
+#[derive(Clone, Default)]
+pub(crate) struct NarrowingPath<'graph, 'db>(SmallVec<[Cow<'graph, NarrowingConstraint<'db>>; 1]>);
+
+impl<'graph, 'db> NarrowingPath<'graph, 'db> {
+    pub(crate) fn with(mut self, earlier: Option<&'graph NarrowingConstraint<'db>>) -> Self {
+        // Once every alternative replaces the input, only the constraints from
+        // that replacement to the use can affect the narrowed type.
+        if let Some(earlier) = earlier
+            && self
+                .0
+                .last()
+                .is_none_or(|constraint| constraint.has_intersection_disjuncts())
+        {
+            self.0.push(Cow::Borrowed(earlier));
+        }
+        self
+    }
+
+    /// Distribute the shared path's disjunctions once before branching.
+    pub(crate) fn for_branches(self) -> Self {
+        Self(self.merge().into_iter().collect())
+    }
+
+    fn merge(self) -> Option<Cow<'graph, NarrowingConstraint<'db>>> {
+        self.0.into_iter().reduce(|accumulated, earlier| {
+            Cow::Owned(earlier.merge_constraint_and(accumulated.into_owned()))
+        })
+    }
+
+    pub(crate) fn apply(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        base: Type<'db>,
+    ) -> Type<'db> {
+        if !self.0.is_empty()
+            && let Some(product) = self.attribute_product(db, env, base)
+        {
+            return Type::Union(UnionType::from_attribute_product(db, product));
+        }
+        let Some(combined) = self.merge() else {
+            return base;
+        };
+        NarrowingConstraint::intersection(base)
+            .merge_constraint_and(combined.into_owned())
+            .evaluate_constraint_type(db, env)
+    }
+
+    /// Each failed pair of attribute tests on an object permits two alternatives.
+    /// When all names are distinct, every combination of these alternatives is
+    /// possible and contributes a distinct arm. Keep the factors until a consumer
+    /// needs to enumerate the union.
+    fn attribute_product(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        base: Type<'db>,
+    ) -> Option<AttributeProduct<'db>> {
+        let has_attribute_group = || {
+            self.0.iter().any(|c| {
+                matches!(&c.0, NarrowingConstraintKind::Combined(group) if group.may_form_attribute_group)
+            })
+        };
+        let base = if base == Type::object() {
+            if !has_attribute_group() {
+                return None;
+            }
+            None
+        } else {
+            Some(base.as_union()?.attribute_product(db)?)
+        };
+        // An extension interns its entire path. Reject repeated terms within
+        // an aliased condition or across successive guards before storing the key.
+        let mut seen = (base.is_some() && (self.0.len() > 1 || has_attribute_group()))
+            .then(FxHashSet::default);
+        let groups = self
+            .0
+            .iter()
+            .rev()
+            .map(|constraint| constraint.attribute_alternatives(seen.as_mut()));
+        let product = AttributeProduct::from_groups(db, base, groups)?;
+        product
+            .is_independent(db, env.program(db))
+            .then_some(product)
+    }
+}
+
 impl<'db> NarrowingConstraint<'db> {
+    fn classify_attribute_group(&mut self, db: &'db dyn Db) {
+        let NarrowingConstraintKind::Combined(group) = &mut self.0 else {
+            return;
+        };
+        // Every alternative must exclude a single ordinary attribute. Check the
+        // shape once. Product construction checks for repeated attributes across guards.
+        group.may_form_attribute_group = group.replacement_disjuncts.is_empty()
+            && group.intersection_disjuncts.iter().all(|disjunct| {
+                matches!(disjunct.conjuncts.as_slice(), [NarrowingOperation::Intersection(ty)]
+                    if ty.excluded_attribute(db).is_some())
+            });
+    }
+
+    fn attribute_alternatives(
+        &self,
+        mut seen: Option<&mut FxHashSet<Type<'db>>>,
+    ) -> Option<Box<[Type<'db>]>> {
+        if matches!(&self.0, NarrowingConstraintKind::Combined(group) if !group.may_form_attribute_group)
+            || self.disjuncts(false).next().is_some()
+        {
+            return None;
+        }
+        self.disjuncts(true)
+            .map(|disjunct| match disjunct.conjuncts.as_slice() {
+                [
+                    NarrowingOperation::Intersection(
+                        ty @ (Type::Intersection(_) | Type::ProtocolInstance(_)),
+                    ),
+                ] if seen.as_mut().is_none_or(|seen| seen.insert(*ty)) => Some(*ty),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Create an "intersection" constraint: the previous type will be
     /// intersected with this constraint
     pub(crate) fn intersection(constraint: Type<'db>) -> Self {
@@ -1218,6 +1344,7 @@ impl<'db> NarrowingConstraint<'db> {
             }
             _ => Self(NarrowingConstraintKind::Combined(Box::new(
                 CombinedNarrowingConstraint {
+                    may_form_attribute_group: true,
                     intersection_disjuncts,
                     replacement_disjuncts,
                 },
@@ -1781,7 +1908,11 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             PredicateNode::StarImportPlaceholder(_) => return None,
         };
 
-        constraints.map(FrozenNarrowingConstraints::from)
+        let mut constraints = FrozenNarrowingConstraints::from(constraints?);
+        for (_, constraint) in &mut constraints {
+            constraint.classify_attribute_group(self.db);
+        }
+        Some(constraints)
     }
 
     fn evaluate_expression_predicate(
