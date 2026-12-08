@@ -2985,6 +2985,67 @@ reveal_type(result)  # revealed: int
 choose(reveal_type(first()), "x")  # revealed: Never
 ```
 
+## Value arguments to generic overloads
+
+Even when the arguments already have types, each overload must solve for its own type variables.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from collections.abc import Sequence
+from typing import overload
+
+class Box[T]:
+    value: T
+
+type Items[T] = Box[T] | Sequence[T]
+type Source[T] = Items[T] | None
+
+@overload
+def pick[T](x: Source[T], y: Source[T], **options: str) -> T: ...
+@overload
+def pick(x: int, y: int, **options: str) -> int: ...
+def pick(x, y, **options): ...
+def _(a: Box[str], b: Sequence[str], i: int, xs: list[int]):
+    options: dict[str, str] = {"method": "linear"}
+    reveal_type(pick(a, b, **options))  # revealed: str
+    reveal_type(pick(a, b))  # revealed: str
+    reveal_type(pick(i + 1, xs[i]))  # revealed: int
+    reveal_type(pick(a, []))  # revealed: str
+    pick(a, i)  # error: [no-matching-overload]
+```
+
+The inferred type of one argument can still determine the parameter type of a sibling lambda.
+
+```py
+from collections.abc import Callable
+
+@overload
+def visit[T](values: Source[T], fn: Callable[[T], T]) -> T: ...
+@overload
+def visit(values: int, fn: int) -> int: ...
+def visit(values, fn): ...
+def _(values: Box[int]):
+    reveal_type(visit(values, lambda n: n + 1))  # revealed: int
+```
+
+A parameter that expects a type form can change the interpretation of a string literal.
+
+```py
+from typing_extensions import TypeForm
+
+@overload
+def read[T](target: TypeForm[T], x: Source[T]) -> T: ...
+@overload
+def read(target: int, x: int) -> int: ...
+def read(target, x): ...
+def _(x: Box[str]):
+    reveal_type(read("str", x))  # revealed: str
+```
+
 ## Bidirectional Type Inference
 
 ```toml
