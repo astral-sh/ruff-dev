@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -39,12 +41,21 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
     let python_version = file.python_version(db);
     let _span = tracing::trace_span!("parsed_module", ?source_file, %python_version).entered();
 
-    let retention = TokenRetention::for_file(db, source_file);
-    let indexed = parse_and_index(db, source_file, python_version, retention);
+    let (tokens, dependency_asts) = cache_policy(db, source_file);
+    let indexed = parse_and_index(db, source_file, python_version, tokens);
+    let slot = Arc::new(AstSlot {
+        ast: ArcSwapOption::new(Some(indexed.clone())),
+        visited: AtomicBool::new(false),
+        admissions: AtomicU8::new(0),
+    });
+    if let Some(cache) = dependency_asts {
+        cache.insert(&slot, &indexed);
+    }
     ParsedModule {
         file: source_file,
         python_version,
-        inner: Arc::new(ArcSwapOption::new(Some(indexed))),
+        one_shot_dependency: dependency_asts.is_some(),
+        inner: slot,
     }
 }
 
@@ -57,22 +68,20 @@ enum TokenRetention {
     Defer,
 }
 
-impl TokenRetention {
-    /// A root's kind can become stale when search paths change. A wrong guess only
-    /// affects the cost of loading tokens.
-    fn for_file(db: &dyn Db, file: File) -> Self {
-        match file.path(db) {
-            FilePath::Vendored(_) => Self::Defer,
-            FilePath::SystemVirtual(_) => Self::Keep,
-            FilePath::System(path) => {
-                let root = db.files().root(db, path);
-                if root.is_some_and(|root| {
-                    root.kind_at_time_of_creation(db) == FileRootKind::SitePackages
-                }) {
-                    Self::Defer
-                } else {
-                    Self::Keep
-                }
+/// A root's kind can become stale when search paths change. A wrong guess
+/// only affects when an AST or its tokens need to be loaded again.
+fn cache_policy(db: &dyn Db, file: File) -> (TokenRetention, Option<&DependencyAstCache>) {
+    match file.path(db) {
+        FilePath::Vendored(_) => (TokenRetention::Defer, None),
+        FilePath::SystemVirtual(_) => (TokenRetention::Keep, None),
+        FilePath::System(path) => {
+            let root = db.files().root(db, path);
+            if root
+                .is_some_and(|root| root.kind_at_time_of_creation(db) == FileRootKind::SitePackages)
+            {
+                (TokenRetention::Defer, db.files().dependency_asts())
+            } else {
+                (TokenRetention::Keep, None)
             }
         }
     }
@@ -151,6 +160,87 @@ pub fn parsed_string_annotation(
     Ok(expr)
 }
 
+/// A queue of installed package ASTs eligible for eviction during a one-shot check.
+///
+/// We clear a project file's AST after checking it. Dependencies typically aren't
+/// checked, and Salsa only evicts memos across revisions, so without this queue
+/// dependency ASTs stay in memory until the check finishes.
+#[derive(Default)]
+pub(crate) struct DependencyAstCache {
+    recent: Mutex<VecDeque<DependencyAst>>,
+}
+
+impl DependencyAstCache {
+    // Keep a window of recently used dependencies. Smaller windows save memory
+    // at the cost of reparsing dependencies shared by many project files.
+    const CAPACITY: usize = 64;
+
+    // A working set larger than the queue can cycle through the same dependencies.
+    // After three evictions, leave a module in its Salsa memo for the rest of the check.
+    const MAX_EVICTIONS: u8 = 3;
+
+    fn insert(&self, slot: &Arc<AstSlot>, ast: &Arc<indexed::IndexedModule>) {
+        let mut recent = self.recent.lock().unwrap();
+        // Only the insertion path changes this counter, under the queue lock.
+        let admissions = slot.admissions.load(Ordering::Relaxed);
+        if admissions >= Self::MAX_EVICTIONS {
+            return;
+        }
+        slot.admissions.store(admissions + 1, Ordering::Relaxed);
+
+        let victim = if recent.len() == Self::CAPACITY {
+            // Give recently loaded trees a second chance. Bound the scan even if
+            // other workers keep accessing these modules.
+            for _ in 0..2 * Self::CAPACITY {
+                if !recent.front().is_some_and(DependencyAst::second_chance) {
+                    break;
+                }
+                recent.rotate_left(1);
+            }
+            recent.pop_front()
+        } else {
+            None
+        };
+
+        recent.push_back(DependencyAst {
+            slot: Arc::downgrade(slot),
+            ast: Arc::downgrade(ast),
+        });
+        drop(recent);
+
+        // Free the tree outside the lock. A clear followed by a reload may have
+        // replaced it, in which case the replacement gets its own turn in the queue.
+        if let Some(victim) = victim
+            && let Some(slot) = victim.slot.upgrade()
+            && let Some(ast) = victim.ast.upgrade()
+        {
+            slot.ast.compare_and_swap(&Some(ast), None);
+        }
+    }
+}
+
+struct DependencyAst {
+    slot: Weak<AstSlot>,
+    ast: Weak<indexed::IndexedModule>,
+}
+
+impl DependencyAst {
+    fn second_chance(&self) -> bool {
+        let Some(slot) = self.slot.upgrade() else {
+            return false;
+        };
+        let readers = self.ast.strong_count();
+        // The cache slot itself owns one strong reference.
+        readers > 1 || (readers == 1 && slot.visited.swap(false, Ordering::Relaxed))
+    }
+}
+
+struct AstSlot {
+    ast: ArcSwapOption<indexed::IndexedModule>,
+    visited: AtomicBool,
+    admissions: AtomicU8,
+}
+
 /// A wrapper around a parsed module.
 ///
 /// This type manages instances of the module AST. A particular instance of the AST
@@ -159,7 +249,8 @@ pub fn parsed_string_annotation(
 pub struct ParsedModule {
     file: File,
     python_version: PythonVersion,
-    inner: Arc<ArcSwapOption<indexed::IndexedModule>>,
+    one_shot_dependency: bool,
+    inner: Arc<AstSlot>,
 }
 
 impl ParsedModule {
@@ -168,20 +259,14 @@ impl ParsedModule {
     /// Note that holding on to the reference will prevent garbage collection
     /// of the AST. This method will reparse the module if it has been collected.
     pub fn load(&self, db: &dyn Db) -> ParsedModuleRef {
-        let parsed = match self.inner.load_full() {
-            Some(parsed) => parsed,
-            None => {
-                // Keep the tokens on reload so a call to `tokens` doesn't parse the file again.
-                let parsed =
-                    parse_and_index(db, self.file, self.python_version, TokenRetention::Keep);
-                tracing::debug!(
-                    "File `{}` was reparsed after being collected in the current Salsa revision",
-                    self.file.path(db)
-                );
-
-                self.inner.store(Some(parsed.clone()));
+        let parsed = match self.inner.ast.load_full() {
+            Some(parsed) => {
+                if self.one_shot_dependency && !self.inner.visited.load(Ordering::Relaxed) {
+                    self.inner.visited.store(true, Ordering::Relaxed);
+                }
                 parsed
             }
+            None => self.reload(db),
         };
 
         ParsedModuleRef {
@@ -189,6 +274,39 @@ impl ParsedModule {
             file: self.file,
             python_version: self.python_version,
         }
+    }
+
+    #[cold]
+    fn reload(&self, db: &dyn Db) -> Arc<indexed::IndexedModule> {
+        // One-shot dependency lookups rarely need tokens. After an explicit clear
+        // of a project file, callers may be about to request them.
+        let tokens = if self.one_shot_dependency {
+            TokenRetention::Defer
+        } else {
+            TokenRetention::Keep
+        };
+        let parsed = parse_and_index(db, self.file, self.python_version, tokens);
+        tracing::debug!(
+            "File `{}` was reparsed after being collected in the current Salsa revision",
+            self.file.path(db)
+        );
+
+        if self.one_shot_dependency
+            && let Some(cache) = db.files().dependency_asts()
+        {
+            // Readers can race to reload a tree. Only enqueue the one we publish.
+            let previous = self
+                .inner
+                .ast
+                .compare_and_swap(&None::<Arc<indexed::IndexedModule>>, Some(parsed.clone()));
+            if let Some(existing) = previous.as_ref() {
+                return existing.clone();
+            }
+            cache.insert(&self.inner, &parsed);
+        } else {
+            self.inner.ast.store(Some(parsed.clone()));
+        }
+        parsed
     }
 
     /// Loads the parsed module and simultaneously notes whether the underlying
@@ -221,13 +339,15 @@ impl ParsedModule {
 
     /// Clear the parsed module, dropping the AST once all references to it are dropped.
     pub fn clear(&self) {
-        self.inner.store(None);
+        self.inner.ast.store(None);
     }
 }
 
 impl std::fmt::Debug for ParsedModule {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ParsedModule").field(&self.inner).finish()
+        f.debug_tuple("ParsedModule")
+            .field(&self.inner.ast)
+            .finish()
     }
 }
 
@@ -247,7 +367,7 @@ impl GetSize for ParsedModule {
 
         // The cache slot stays allocated even after the AST is cleared.
         let slot_size = size_of_val(&*self.inner);
-        let (ast_size, tracker) = self.inner.load().get_heap_size_with_tracker(tracker);
+        let (ast_size, tracker) = self.inner.ast.load().get_heap_size_with_tracker(tracker);
         (slot_size + ast_size, tracker)
     }
 }
@@ -1063,8 +1183,8 @@ class C[T](Base, metaclass=Meta):
 mod tests {
     use crate::Db;
     use crate::PythonFile;
-    use crate::files::{system_path_to_file, vendored_path_to_file};
-    use crate::parsed::parsed_module;
+    use crate::files::{FileRootKind, system_path_to_file, vendored_path_to_file};
+    use crate::parsed::{DependencyAstCache, parsed_module};
     use crate::source::source_text;
     use crate::system::{
         DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemVirtualPath,
@@ -1180,6 +1300,126 @@ else:
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::WillExecute { .. }))
         );
+    }
+
+    #[test]
+    fn evicts_inactive_dependencies_only_during_one_shot_checks() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        let site = SystemPath::new("site-packages");
+        db.files()
+            .try_add_root(&db, site, FileRootKind::SitePackages);
+
+        for index in 0..=DependencyAstCache::CAPACITY {
+            db.write_file(site.join(format!("dep{index}.pyi")), "type Alias = int")?;
+        }
+        db.write_file("main.py", "x = 1")?;
+
+        let parse = |path: &SystemPath, version| {
+            let file = system_path_to_file(&db, path).unwrap();
+            parsed_module(&db, PythonFile::new(&db, file, version))
+        };
+        let dep = site.join("dep0.pyi");
+        let incremental = parse(&dep, PythonVersion::PY312);
+        assert!(!incremental.one_shot_dependency);
+
+        db.files().freeze();
+
+        let project = parse(SystemPath::new("main.py"), PythonVersion::PY311);
+        let active = parse(&site.join("dep1.pyi"), PythonVersion::PY311);
+        let held = active.load(&db);
+        let dependency = parse(&dep, PythonVersion::PY311);
+        let original = dependency.load(&db);
+        let node_count = original.node_count();
+        let tokens = original.tokens(&db).clone();
+        drop(original);
+
+        for index in 2..=DependencyAstCache::CAPACITY {
+            let _ = parse(&site.join(format!("dep{index}.pyi")), PythonVersion::PY311).load(&db);
+        }
+
+        assert!(std::sync::Arc::ptr_eq(
+            &held.indexed,
+            &active.load(&db).indexed
+        ));
+        assert!(project.inner.ast.load().is_some());
+        assert!(incremental.inner.ast.load().is_some());
+        assert!(dependency.inner.ast.load().is_none());
+        let reloaded = dependency.load(&db);
+        assert!(!reloaded.unsupported_syntax_errors().is_empty());
+        assert_eq!(reloaded.node_count(), node_count);
+        assert_eq!(reloaded.tokens(&db), &tokens);
+
+        Ok(())
+    }
+
+    #[test]
+    fn eviction_does_not_clear_a_newer_tree() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        let site = SystemPath::new("site-packages");
+        db.files()
+            .try_add_root(&db, site, FileRootKind::SitePackages);
+        for i in 0..DependencyAstCache::CAPACITY {
+            db.write_file(site.join(format!("dep{i}.py")), "x = 1")?;
+        }
+        db.files().freeze();
+
+        let module = |i| {
+            let path = site.join(format!("dep{i}.py"));
+            let file = system_path_to_file(&db, &path).unwrap();
+            parsed_module(&db, PythonFile::new(&db, file, PythonVersion::PY312))
+        };
+
+        let first = module(0);
+        let old = first.inner.ast.load_full().unwrap();
+        first.clear();
+        let new = first.load(&db);
+        assert!(!std::sync::Arc::ptr_eq(&old, &new.indexed));
+
+        // Push the old tree off the front while a reader still holds it.
+        for i in 1..DependencyAstCache::CAPACITY {
+            module(i);
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &new.indexed,
+            &first.load(&db).indexed
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_repeatedly_reloaded_dependencies() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        let site = SystemPath::new("site-packages");
+        db.files()
+            .try_add_root(&db, site, FileRootKind::SitePackages);
+
+        let paths = (0..=DependencyAstCache::CAPACITY)
+            .map(|index| site.join(format!("dep{index}.py")))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            db.write_file(path, "x = 1")?;
+        }
+        db.files().freeze();
+        let modules = paths
+            .iter()
+            .map(|path| {
+                let file = system_path_to_file(&db, path).unwrap();
+                parsed_module(&db, PythonFile::new(&db, file, PythonVersion::PY312))
+            })
+            .collect::<Vec<_>>();
+
+        // Revisit a working set just larger than the queue in a fixed order.
+        for _ in 0..=DependencyAstCache::MAX_EVICTIONS {
+            for module in &modules {
+                let _ = module.load(&db);
+            }
+        }
+        assert!(
+            modules
+                .iter()
+                .all(|module| module.inner.ast.load().is_some())
+        );
+        Ok(())
     }
 
     #[test]

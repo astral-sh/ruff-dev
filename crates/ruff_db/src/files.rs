@@ -19,6 +19,7 @@ use crate::diagnostic::{Span, UnifiedFile};
 use crate::file_revision::FileRevision;
 use crate::files::file_root::FileRoots;
 use crate::files::private::FileStatus;
+use crate::parsed::DependencyAstCache;
 use crate::source::SourceText;
 use crate::system::{
     SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf, deduplicate_nested_paths,
@@ -68,6 +69,8 @@ struct FilesInner {
     /// Whether inputs on newly created files should be frozen.
     frozen: AtomicBool,
 
+    dependency_asts: DependencyAstCache,
+
     /// Lookup table that maps [`SystemPathBuf`]s to salsa interned [`File`] instances.
     ///
     /// The map also stores entries for files that don't exist on the file system. This is necessary
@@ -91,6 +94,13 @@ impl Files {
     /// discovering any files if they need the freeze to apply to the entire project.
     pub fn freeze(&self) {
         self.inner.frozen.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dependency_asts(&self) -> Option<&DependencyAstCache> {
+        self.inner
+            .frozen
+            .load(Ordering::Relaxed)
+            .then_some(&self.inner.dependency_asts)
     }
 
     fn input_durability(&self, default: Durability) -> Durability {
