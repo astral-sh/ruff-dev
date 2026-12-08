@@ -4751,15 +4751,9 @@ impl<'db> CandidateSolutions<'db> {
         Ok(walker.finish())
     }
 
-    /// Solves a constraint set when it represents a _simple conjunction_: it can be expressed as a
-    /// single conjunction of constraints, and the lower/upper bounds of those constraints do not
-    /// mention any other typevars. That lets us use a fast path that doesn't require constructing
-    /// a [`PathAssignments`] or its sequent map.
-    ///
-    /// We do still have to consider the declared upper bound/constraints of the typevars in the
-    /// constraint set. To be eligible for this fast path, the solution cannot mention any
-    /// _constrained_ typevars, since those introduce a disjunction. And like the constraints in
-    /// the BDD itself, the declared upper bound of each type cannot mention any other typevars.
+    /// Solves a single conjunction of independent bounds without constructing
+    /// [`PathAssignments`] or its sequent map. If any upper bound is present,
+    /// including a declared one, we require each bound to be free of typevars.
     #[expect(clippy::too_many_arguments)]
     fn compute_simple_bound_conjunction(
         db: &'db dyn Db,
@@ -4775,11 +4769,8 @@ impl<'db> CandidateSolutions<'db> {
     ) -> ControlFlow<ProjectionError, Option<Self>> {
         let mentions_typevar =
             |bound| any_over_type_expanding_aliases(db, env, bound, Type::is_type_var);
-        let bound_is_eligible = |constraint: AtomicConstraint<'db>, bound| {
-            constraint.provides_candidate_bound(db, env, Some(bound), unspecialized_type_var_policy)
-                && !mentions_typevar(bound)
-        };
-
+        let mut has_upper_bound = false;
+        let mut has_external_typevar = false;
         let mut constraints = SmallVec::<[_; 1]>::new();
         let mut current = node;
         loop {
@@ -4812,9 +4803,37 @@ impl<'db> CandidateSolutions<'db> {
                         return ControlFlow::Continue(None);
                     };
 
-                    if !typevar.is_inferable(db, inferable) || !bound_is_eligible(constraint, bound)
+                    if !typevar.is_inferable(db, inferable)
+                        || !constraint.provides_candidate_bound(
+                            db,
+                            env,
+                            Some(bound),
+                            unspecialized_type_var_policy,
+                        )
                     {
                         return ControlFlow::Continue(None);
+                    }
+
+                    // With only lower bounds, we can take their union even if they contain
+                    // typevars from another scope. For example, inferring the element type of
+                    // a list of generic functions doesn't require comparing every pair of
+                    // signatures. A reference to an inferable typevar can still couple bounds.
+                    has_upper_bound |= constraint.provides_upper();
+                    if has_upper_bound && has_external_typevar {
+                        return ControlFlow::Continue(None);
+                    }
+                    if mentions_typevar(bound) {
+                        if has_upper_bound
+                            || any_over_type_expanding_aliases(
+                                db,
+                                env,
+                                bound,
+                                |ty| matches!(ty, Type::TypeVar(var) if var.is_inferable(db, inferable)),
+                            )
+                        {
+                            return ControlFlow::Continue(None);
+                        }
+                        has_external_typevar = true;
                     }
 
                     // No other bound can precede or follow a lone constraint.
@@ -4865,9 +4884,7 @@ impl<'db> CandidateSolutions<'db> {
                 None => continue,
             };
 
-            if mentions_typevar(bound) {
-                // If this declared upper bound mentions other typevars, we don't have a simple
-                // conjunction that's eligible for this fast path.
+            if has_external_typevar || mentions_typevar(bound) {
                 return ControlFlow::Continue(None);
             }
 
@@ -6878,6 +6895,43 @@ mod tests {
             ),
             Ok(CandidateSolutions::Constrained(_))
         ));
+    }
+
+    #[test]
+    fn lower_bounds_with_external_typevars_need_only_one_walk() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let builder = ConstraintSetBuilder::new();
+        let build = builder.unlimited();
+        let t = create_typevar(db, "T");
+        let u = create_typevar(db, "U");
+        let str = known_instance(db, KnownClass::Str);
+        let list = KnownClass::List.to_specialized_instance(db, &env, &[Type::TypeVar(u)]);
+        let set = create_constraint_set_with_bounds(db, &env, build, t, Some(str), None).and(
+            db,
+            build,
+            || create_constraint_set_with_bounds(db, &env, build, t, Some(list), None),
+        );
+
+        // When only T is inferable, str <= T and list[U] <= T can be solved
+        // by visiting the two bounds and the terminal once.
+        let inferable = TypeVarSet::from_typevars(db, [t]);
+        let result = bounded_path_bounds(db, build.budget, set, inferable, 1, 3);
+        assert_matches!(
+            result,
+            Ok(CandidateSolutions::Constrained(paths))
+                if paths.len() == 1
+                    && paths[0].typevars.len() == 1
+                    && paths[0].typevars[0].inference_lower()
+                        == Some(UnionType::from_two_elements(db, &env, str, list))
+        );
+
+        // If U is also inferable, the nested bound may depend on its solution.
+        assert_eq!(
+            bounded_path_bounds(db, build.budget, set, TypeVarSet::All, 1, 3),
+            Err(ProjectionError::TraversalBudgetExceeded)
+        );
     }
 
     #[test]
