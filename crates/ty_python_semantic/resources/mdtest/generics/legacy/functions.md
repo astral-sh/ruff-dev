@@ -3238,6 +3238,30 @@ def _(xs: list[int]):
     reveal_type(store(list(), first(xs, [])))  # revealed: Unknown
 ```
 
+## Constructor arguments with inferred protocol members
+
+When validating a constructor call, keep the variables needed to match the predecessor's inferred
+attribute against the protocol.
+
+```py
+from typing import Protocol, TypeVar
+
+V_co = TypeVar("V_co", covariant=True)
+V = TypeVar("V")
+
+class HasValue(Protocol[V_co]):
+    @property
+    def value(self) -> V_co: ...
+
+class Link:
+    def __init__(self, value: V, prev: HasValue[V] | None = None):
+        self.value = value
+        self.prev = prev
+
+node = Link(1)
+Link(1, node)  # ok
+```
+
 ## Nested constructors with recursive union parameters
 
 In `Tree(Tree(Branch()), value)`, we use `value` alone to get a hint for the inner `Tree`. When

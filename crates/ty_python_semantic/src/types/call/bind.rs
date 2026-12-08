@@ -82,7 +82,7 @@ use crate::types::typevar::{
 use crate::types::variance::VarianceInferable;
 use crate::types::visitor::{
     TypeCollector, TypeKind, TypeVisitor, any_over_type, any_over_type_expanding_aliases,
-    walk_non_atomic_type, walk_type_with_recursion_guard,
+    any_over_type_including_alias_arguments, walk_non_atomic_type, walk_type_with_recursion_guard,
 };
 use crate::types::{
     BoundTypeVarInstance, CallableType, CallableTypes, ClassLiteral, CycleDetector,
@@ -6021,6 +6021,52 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
     }
 }
 
+/// Whether ordinary substitution leaves this argument or parameter type unchanged.
+///
+/// Only accept types whose variable occurrences the visitor can see. In particular, a
+/// function can refer to variables in its lazy signature. A module-level alias cannot
+/// capture a function's variables, but substitution can fill in missing alias arguments.
+fn is_fixed_argument_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
+    fn fixed_compound_argument<'db>(db: &'db dyn Db, program: Program<'db>, ty: Type<'db>) -> bool {
+        let env = &ProgramEnvironment::from_program(program);
+        !any_over_type_including_alias_arguments(db, env, ty, |nested| match nested {
+            Type::Dynamic(_)
+            | Type::ClassLiteral(_)
+            | Type::LiteralValue(_)
+            | Type::Never
+            | Type::Union(_)
+            | Type::NominalInstance(_)
+            | Type::GenericAlias(_) => false,
+            Type::ProtocolInstance(protocol) => protocol.class_origin(db).is_none_or(|class| {
+                !class
+                    .definition(db)
+                    .is_some_and(|def| def.file_scope(db).is_global())
+            }),
+            Type::TypeAlias(alias) => {
+                !alias.definition(db).file_scope(db).is_global()
+                    || (alias.specialization(db).is_none() && alias.generic_context(db).is_some())
+            }
+            _ => true,
+        })
+    }
+
+    match ty {
+        Type::Dynamic(_) | Type::ClassLiteral(_) | Type::LiteralValue(_) | Type::Never => true,
+        Type::NominalInstance(instance) if !instance.is_definition_generic(db) => true,
+        Type::Union(_)
+        | Type::NominalInstance(_)
+        | Type::ProtocolInstance(_)
+        | Type::GenericAlias(_)
+        | Type::TypeAlias(_) => fixed_compound_argument(db, env.program(db), ty),
+        _ => false,
+    }
+}
+
 struct ArgumentTypeChecker<'a, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
@@ -8381,10 +8427,12 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
 
         let mut expected_ty = declared_type;
         if let Some(specialization) = self.merged_specialization() {
-            if !constructor_receiver {
+            if !constructor_receiver && !is_fixed_argument_type(db, self.env, argument_type) {
                 argument_type = argument_type.apply_specialization(db, specialization);
             }
-            expected_ty = expected_ty.apply_specialization(db, specialization);
+            if !is_fixed_argument_type(db, self.env, declared_type) {
+                expected_ty = declared_type.apply_specialization(db, specialization);
+            }
         }
 
         // Some typing special forms are valid class-info arguments at runtime but are not
@@ -9739,7 +9787,10 @@ impl<'db> Binding<'db> {
         let mut tcx_kind = TypeContextKind::preference();
 
         // If this is a generic call, specialize the parameter type using the computed constraints.
-        if let Some(generic_context) = self.signature.generic_context {
+        if let Some(generic_context) = self.signature.generic_context
+            && (original_parameter_type != parameter_type
+                || !is_fixed_argument_type(db, env, parameter_type))
+        {
             let ordinary_context = || {
                 cache.ordinary.get_or_init(|| {
                     self.argument_type_context_specialization(
