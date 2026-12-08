@@ -49,7 +49,6 @@ pub(crate) fn unspecialized_method_signatures<'db>(
 /// Find the collection class shared by every entry of an unannotated dictionary.
 /// Use the same sources of element types as ordinary collection inference. Unpacking
 /// and operations like `registry.update(other)` require the full value types.
-#[salsa::tracked(returns(copy), cycle_result = |_, _, _| None, heap_size = ruff_memory_usage::heap_size)]
 fn dict_value_class<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,

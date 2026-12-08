@@ -1552,6 +1552,48 @@ dict = Exit
 }
 
 #[test]
+fn dictionary_update_with_a_cyclic_constructor() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    // Resolving the implicit builtin `dict` requires knowing whether `Factory` is
+    // reachable, which in turn depends on whether `registry[key].update()` returns.
+    let cyclic = "from dependency import Factory as dict\n__all__ = ['dict']";
+    db.write_files([
+        ("/src/main.py", "from dependency import answer"),
+        ("/src/__builtins__.pyi", cyclic),
+        (
+            "/src/dependency.py",
+            r#"
+key = object()
+registry = {key: dict()}
+registry[key].update()
+
+from builtins import dict as Factory
+
+def answer() -> int:
+    return 42
+"#,
+        ),
+    ])?;
+    let file = system_path_to_file(&db, "/src/main.py")?;
+    let answer = global_symbol(&db, file, "answer").place.expect_type();
+    assert!(answer.as_function_literal().is_some());
+
+    db.write_file(
+        "/src/__builtins__.pyi",
+        "from typing import Never\nclass dict:\n    def update(self) -> Never: ...",
+    )?;
+    assert_eq!(
+        global_symbol(&db, file, "answer").place.expect_type(),
+        Type::Never
+    );
+
+    db.write_file("/src/__builtins__.pyi", cyclic)?;
+    let answer = global_symbol(&db, file, "answer").place.expect_type();
+    assert!(answer.as_function_literal().is_some());
+    Ok(())
+}
+
+#[test]
 fn star_import_infers_unused_bindings_on_demand() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_files([
