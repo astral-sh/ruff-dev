@@ -69,10 +69,16 @@ fn dict_value_class<'db>(
     let module = parsed_module(db, index.python_file).load(db);
     let dict = assignment.value(&module).as_dict_expr()?;
     let model = SemanticModel::new(db, file);
+    let has_project_builtins = crate::place::project_builtins_scope(db, file.program(db)).is_some();
     let value_class = |value: &ast::Expr| {
         let Some(call) = value.as_call_expr() else {
             return collection_literal_class(value);
         };
+        // A constructor re-exported from `__builtins__.pyi` can depend on this
+        // very call being reachable. Let normal inference resolve that cycle.
+        if has_project_builtins {
+            return None;
+        }
         let name = call.func.as_name_expr()?;
         let class = collection_constructor_class(name)?;
         model

@@ -1563,17 +1563,27 @@ fn dictionary_update_with_a_cyclic_constructor() -> anyhow::Result<()> {
         (
             "/src/dependency.py",
             r#"
+from typing import Never
+
+class Exit:
+    def update(self) -> Never: ...
+
 key = object()
-registry = {key: dict()}
+registry = {}
+registry[key] = dict()
 registry[key].update()
 
-from builtins import dict as Factory
+Factory = Exit
 
 def answer() -> int:
     return 42
 "#,
         ),
     ])?;
+    // Start the cycle while inferring the dictionary entry. Resolving the
+    // re-export ahead of normal inference would make the function unreachable.
+    let dependency = system_path_to_file(&db, "/src/dependency.py")?;
+    let _ = check_types(&db, program_file(&db, dependency));
     let file = system_path_to_file(&db, "/src/main.py")?;
     let answer = global_symbol(&db, file, "answer").place.expect_type();
     assert!(answer.as_function_literal().is_some());
