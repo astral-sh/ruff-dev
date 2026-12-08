@@ -1820,28 +1820,36 @@ fn benchmark_list_of_generic_callable(criterion: &mut Criterion) {
 /// types. Only the left operand of this signature contributes to the specialization.
 fn benchmark_generic_call_with_fixed_operand(criterion: &mut Criterion) {
     const OPERANDS: usize = 24;
-    let mut code = String::from(
-        "class Scalar: ...\ntype Operand = int | Scalar\n\
-         def add[T: Scalar](left: T, right: Operand, /) -> T: return left\n",
-    );
+    let mut setup = String::from("class Scalar: ...\ntype Operand = int | Scalar\n");
     for i in 0..OPERANDS {
-        writeln!(code, "class Scalar{i}(Scalar): ...").unwrap();
+        writeln!(setup, "class Scalar{i}(Scalar): ...").unwrap();
     }
-    code.push_str("def check(");
-    for i in 0..OPERANDS {
-        write!(code, "x{i}: Scalar{i}, ").unwrap();
-    }
-    code.push_str(") -> None:\n");
-    for left in 0..OPERANDS {
-        for right in 0..OPERANDS {
-            writeln!(code, "    add(x{left}, x{right})").unwrap();
+    for (name, annotation, prefix) in [
+        ("fixed_operand", "Operand", "x"),
+        ("literal_operand", "int", ""),
+    ] {
+        let mut code = setup.clone();
+        writeln!(
+            code,
+            "def add[T: Scalar](left: T, right: {annotation}, /) -> T: return left"
+        )
+        .unwrap();
+        code.push_str("def check(");
+        for i in 0..OPERANDS {
+            write!(code, "x{i}: Scalar{i}, ").unwrap();
         }
+        code.push_str(") -> None:\n");
+        for left in 0..OPERANDS {
+            for right in 0..OPERANDS {
+                writeln!(code, "    add(x{left}, {prefix}{right})").unwrap();
+            }
+        }
+        benchmark_micro_case(
+            criterion,
+            &format!("ty_micro[generic_call_with_{name}]"),
+            &code,
+        );
     }
-    benchmark_micro_case(
-        criterion,
-        "ty_micro[generic_call_with_fixed_operand]",
-        &code,
-    );
 }
 
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4796>.

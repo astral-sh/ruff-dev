@@ -2876,9 +2876,14 @@ fn inference_step<'db>(
             return InferenceStep::Skip;
         }
         // Nominal inference matches tuple elements or the formal class's type arguments.
-        // Even a non-generic subclass of tuple can have a tuple shape.
-        (Type::NominalInstance(instance), Type::NominalInstance(_))
-            if !instance.is_definition_generic(db) && instance.tuple_spec(db, env).is_none() =>
+        // Even a non-generic subclass of tuple can have a tuple shape. A literal
+        // would retry this same step with its fallback instance.
+        (Type::NominalInstance(instance), Type::NominalInstance(_) | Type::LiteralValue(_))
+            if !instance.is_definition_generic(db)
+                && instance.tuple_spec(db, env).is_none()
+                && actual.as_literal_value().is_none_or(|literal| {
+                    literal.fallback_instance(db, env).is_nominal_instance()
+                }) =>
         {
             return InferenceStep::Skip;
         }

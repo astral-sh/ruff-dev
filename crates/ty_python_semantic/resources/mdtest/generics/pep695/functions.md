@@ -7456,6 +7456,37 @@ def check(tag: Any):
     callback("oops")  # error: [invalid-argument-type]
 ```
 
+## Literal arguments to nominal parameters
+
+Different integer literals give the same return type. Each call still checks the literal against the
+parameter type.
+
+```py
+def repeat[T](item: T, count: int) -> list[T]:
+    return [item] * count
+
+reveal_type(repeat(42, 1))  # revealed: list[int]
+repeat(42, "two")  # error: [invalid-argument-type]
+reveal_type(repeat(42, 2))  # revealed: list[int]
+```
+
+For a generic parameter, the literal's fallback class can supply a type argument through a base
+class.
+
+```py
+from enum import Enum
+
+class Box[T]: ...
+
+class Code(Box[int], Enum):
+    RED = 1
+
+def unbox[T](value: Box[T]) -> T:
+    raise NotImplementedError
+
+reveal_type(unbox(Code.RED))  # revealed: int
+```
+
 ## Enum literals as protocol arguments
 
 `Color.RED` satisfies `Red` because its name is always `"RED"`. During inference, the fallback type
