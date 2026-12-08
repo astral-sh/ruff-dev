@@ -57,11 +57,17 @@ fn dict_value_class<'db>(
     let file = definition.program_file(db);
     let index = semantic_index(db, file);
     let scope = definition.file_scope(db);
+    // An imported `Final` can supply the dictionary's type after an invalid
+    // reassignment even though the import does not declare the name locally.
     if assignment.unpack().is_some()
         || index
             .place_table(scope)
             .place(definition.place(db))
             .is_declared()
+        || index
+            .use_def_map(db, scope)
+            .declaration_sources_at_binding(definition)
+            .is_some_and(|sources| sources.imported_final_candidates().next().is_some())
     {
         return None;
     }
