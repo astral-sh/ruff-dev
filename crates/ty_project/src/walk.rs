@@ -1,5 +1,6 @@
 use crate::files::IndexedFile;
 use crate::glob::IncludeExcludeFilter;
+use crate::prefetch::StubPrefetch;
 use crate::script::script_tag;
 use crate::{Db, GlobFilterCheckMode, IncludeResult, Project};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, Severity};
@@ -185,6 +186,7 @@ impl ProjectFilesWalker {
         let files = std::sync::Mutex::new(Vec::new());
         let diagnostics = std::sync::Mutex::new(Vec::new());
         let cancellation = OnceLock::new();
+        let prefetch = StubPrefetch::new(db);
 
         walker.run(|| {
             let db = Db::dyn_clone(db);
@@ -193,6 +195,7 @@ impl ProjectFilesWalker {
             let files = &files;
             let diagnostics = &diagnostics;
             let cancellation = &cancellation;
+            let prefetch = prefetch.as_ref();
             let force_exclude = filter.force_exclude();
 
             // The memory walker runs on the caller's thread, where a different database may
@@ -288,6 +291,10 @@ impl ProjectFilesWalker {
                                     }
 
                                     files.lock().unwrap().push(IndexedFile { file, is_script });
+                                    // Scripts can use a different program from the project's.
+                                    if !is_script && let Some(prefetch) = prefetch {
+                                        prefetch.discovered(&*db, file);
+                                    }
                                 }
                             }
                         }
