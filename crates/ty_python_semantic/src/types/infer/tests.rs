@@ -1506,6 +1506,7 @@ fn import_after_a_dictionary_value_mutation_skips_entry_inference() -> anyhow::R
 key = object()
 registry = {}
 registry[key] = dict(x=1)
+registry[key].update(x=2)
 registry[key].update(y=2)
 
 def answer() -> int:
@@ -1548,6 +1549,39 @@ dict = Exit
         global_symbol(&db, main, "answer").place.expect_type(),
         Type::Never
     );
+    Ok(())
+}
+
+#[test]
+fn import_after_calls_on_mixed_collections_skips_element_inference() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_files([
+        ("/src/main.py", "from dependency import answer"),
+        (
+            "/src/dependency.py",
+            r#"
+key = "first"
+index = 0
+groups = dict(first=[1], second=set())
+rows = [[1], {2}, {}]
+print("ready")
+groups[key].clear()
+rows[index].clear()
+
+answer = 42
+"#,
+        ),
+    ])?;
+    let main = system_path_to_file(&db, "/src/main.py")?;
+    let dependency = system_path_to_file(&db, "/src/dependency.py")?;
+    db.clear_salsa_events();
+    let answer = global_symbol(&db, main, "answer").place.expect_type();
+    assert_eq!(answer, Type::int_literal(42));
+    let events = db.take_salsa_events();
+    for name in ["groups", "rows"] {
+        let binding = first_public_binding(&db, dependency, name);
+        assert_function_query_was_not_run(&db, infer_definition_types, binding, &events);
+    }
     Ok(())
 }
 

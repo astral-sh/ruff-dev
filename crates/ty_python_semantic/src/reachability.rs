@@ -2041,13 +2041,15 @@ fn analyze_non_terminal_call<'db>(db: &'db dyn Db, call: CallableAndCallExpr<'db
     let env = ProgramEnvironment::from_scope(callable.scope(db));
     let is_await = call.is_await(db);
 
-    // If all overloads agree for every specialization, we can skip inferring
-    // the receiver's type arguments, which may depend on a large collection.
+    // Only skip inference if every possible receiver and specialization
+    // agrees that the call returns. Earlier calls have their own predicates.
     if call.is_subscript_method(db)
+        && !is_await
         && let Some(signatures) = unspecialized_method_signatures(db, &env, callable)
-        && let Some(result) = non_terminal_from_signatures(db, &env, signatures.iter(), is_await)
+        && non_terminal_from_signatures(db, &env, signatures, is_await)
+            == Some(Truthiness::AlwaysTrue)
     {
-        return result;
+        return Truthiness::AlwaysTrue;
     }
 
     // Inferring just the callable usually avoids checking the call arguments.
