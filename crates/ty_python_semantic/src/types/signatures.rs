@@ -1969,22 +1969,62 @@ impl<'db> Signature<'db> {
             .is_some_and(|parameter| parameter.is_positional() && parameter.inferred_annotation)
     }
 
-    /// Returns the receiver's `Self` type variable if it is unused in the rest of the signature.
-    fn unused_self_typevar(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-    ) -> Option<BoundTypeVarInstance<'db>> {
-        let (receiver, parameters) = self.parameters.as_slice().split_first()?;
+    fn receiver_self_typevar(&self, db: &'db dyn Db) -> Option<BoundTypeVarInstance<'db>> {
+        let receiver = self.parameters.get(0)?;
         let typevar = match receiver.annotated_type() {
             Type::TypeVar(typevar) => typevar,
             Type::SubclassOf(subclass) => subclass.into_type_var()?,
             _ => return None,
         };
-        (receiver.is_positional()
-            && typevar.typevar(db).is_self(db)
-            && !self.needs_self_mapping(db, env, parameters))
-        .then_some(typevar)
+        (receiver.is_positional() && typevar.typevar(db).is_self(db)).then_some(typevar)
+    }
+
+    /// Return the implicit receiver's `Self` if it is the only variable bound by this signature.
+    fn sole_implicit_self(&self, db: &'db dyn Db) -> Option<BoundTypeVarInstance<'db>> {
+        let context = self.generic_context?;
+        if context.len(db) != 1 || !self.has_implicit_positional_receiver_annotation() {
+            return None;
+        }
+        let variable = self.receiver_self_typevar(db)?;
+        context
+            .contains(db, variable.identity(db))
+            .then_some(variable)
+    }
+
+    /// Return the solution for a bare `Self` determined by the receiver alone.
+    /// The caller checks the supplied arguments and the expected return type.
+    pub(super) fn self_return_instance(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        receiver: Type<'db>,
+    ) -> Option<Type<'db>> {
+        let variable = self.return_ty.as_typevar()?;
+        if self.sole_implicit_self(db)? != variable
+            || self.generic_context?.program(db) != env.program(db)
+        {
+            return None;
+        }
+        let instance = match (self.parameters[0].annotated_type(), receiver) {
+            (Type::TypeVar(_), _) => receiver,
+            (Type::SubclassOf(_), Type::ClassLiteral(_) | Type::SubclassOf(_)) => {
+                receiver.to_instance_approximation(db, env)?
+            }
+            _ => return None,
+        };
+        let bound = variable.typevar(db).upper_bound(db, env)?;
+        // All supplied arguments after the receiver match `Any`, so a captured
+        // TypeVarTuple can only be matched against an empty tuple. Keep the
+        // general solver if the bound of `Self` could depend on that pack.
+        if bound
+            .as_nominal_instance()
+            .is_none_or(|instance| instance.class(db, env).is_generic())
+            && self.parameters.starred_variadic().is_some()
+        {
+            return None;
+        }
+        (instance.is_nominal_instance() && instance.is_subtype_of(db, env, bound))
+            .then_some(instance)
     }
 
     /// Replaces an unused implicit `Self` receiver with its upper bound.
@@ -1993,12 +2033,8 @@ impl<'db> Signature<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<Self> {
-        let context = self.generic_context?;
-        if context.len(db) != 1 || !self.has_implicit_positional_receiver_annotation() {
-            return None;
-        }
-        let self_typevar = self.unused_self_typevar(db, env)?;
-        if !context.contains(db, self_typevar.identity(db)) {
+        let self_typevar = self.sole_implicit_self(db)?;
+        if self.needs_self_mapping(db, env, &self.parameters.as_slice()[1..]) {
             return None;
         }
 
@@ -2026,7 +2062,10 @@ impl<'db> Signature<'db> {
         self_type: Type<'db>,
     ) -> Option<Self> {
         let context = self.generic_context?;
-        let self_typevar = self.unused_self_typevar(db, env)?;
+        let self_typevar = self.receiver_self_typevar(db)?;
+        if self.needs_self_mapping(db, env, &self.parameters.as_slice()[1..]) {
+            return None;
+        }
 
         // Also ensure that the receiver satisfies the upper bound of `Self`.
         let bound = self_typevar.typevar(db).upper_bound(db, env)?;
@@ -5825,6 +5864,11 @@ impl<'db> Parameters<'db> {
         self.iter()
             .enumerate()
             .find(|(_, parameter)| parameter.is_variadic())
+    }
+
+    pub(super) fn starred_variadic(&self) -> Option<&Parameter<'db>> {
+        let (_, parameter) = self.variadic()?;
+        parameter.has_starred_annotation().then_some(parameter)
     }
 
     /// Return parameter (with index) for given name, or `None` if no such parameter.
