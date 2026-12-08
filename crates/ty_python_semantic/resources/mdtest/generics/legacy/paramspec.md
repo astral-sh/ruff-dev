@@ -2685,6 +2685,29 @@ def decorate_with(fn: Callable[P, R], decorator: Callable[[Callable[P, R]], X]) 
 reveal_type(decorate_with(empty, passthrough))  # revealed: [T]() -> list[T]
 ```
 
+### An upper bound on a captured type variable
+
+Even though `empty` takes no arguments, `P` captures its type variable `T`. Since `T` is bounded by
+`Never`, the returned list cannot accept any elements.
+
+```py
+from typing import Callable, Never, ParamSpec, TypeVar
+
+P = ParamSpec("P")
+R = TypeVar("R")
+T = TypeVar("T", bound=Never)
+
+def wrap(fn: Callable[P, R]) -> Callable[P, R]:
+    return fn
+
+def empty() -> list[T]:
+    return []
+
+values = wrap(empty)()
+reveal_type(values)  # revealed: list[Never]
+values.append(1)  # error: [invalid-argument-type]
+```
+
 ### A transform that returns a generic callback
 
 `accept` requires the result of `replace` to be usable as its input. Comparing the two signatures
