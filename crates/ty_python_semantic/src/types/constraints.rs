@@ -4752,8 +4752,8 @@ impl<'db> CandidateSolutions<'db> {
     }
 
     /// Solves a single conjunction of independent bounds without constructing
-    /// [`PathAssignments`] or its sequent map. If any upper bound is present,
-    /// including a declared one, we require each bound to be free of typevars.
+    /// [`PathAssignments`] or its sequent map. Bounds must be free of typevars unless
+    /// we're inferring simple typevars from lower bounds alone.
     #[expect(clippy::too_many_arguments)]
     fn compute_simple_bound_conjunction(
         db: &'db dyn Db,
@@ -4769,6 +4769,12 @@ impl<'db> CandidateSolutions<'db> {
     ) -> ControlFlow<ProjectionError, Option<Self>> {
         let mentions_typevar =
             |bound| any_over_type_expanding_aliases(db, env, bound, Type::is_type_var);
+        // Simple typevars have no declared bounds or constraints. This also excludes
+        // ParamSpecs, which can bring a generic callable's own typevars into scope.
+        let all_simple = LazyCell::new(|| {
+            inferable != TypeVarSet::All
+                && inferable.iter(db).all(|var| var.typevar(db).is_simple(db))
+        });
         let mut has_upper_bound = false;
         let mut has_external_typevar = false;
         let mut constraints = SmallVec::<[_; 1]>::new();
@@ -4814,29 +4820,11 @@ impl<'db> CandidateSolutions<'db> {
                         return ControlFlow::Continue(None);
                     }
 
-                    // A ParamSpec can capture a generic signature whose typevars also occur
-                    // in other bounds. SolutionWalker adds those variables to the inferable
-                    // set and checks their declarations.
-                    if let Type::Callable(callable) = bound
-                        && typevar.is_paramspec(db)
-                        && callable
-                            .signatures(db)
-                            .iter()
-                            .any(|sig| sig.generic_context.is_some())
-                    {
-                        return ControlFlow::Continue(None);
-                    }
-
-                    // With only lower bounds, we can take their union even if they contain
-                    // typevars from another scope. For example, inferring the element type of
-                    // a list of generic functions doesn't require comparing every pair of
-                    // signatures. A reference to an inferable typevar can still couple bounds.
-                    has_upper_bound |= constraint.provides_upper();
-                    if has_upper_bound && has_external_typevar {
-                        return ControlFlow::Continue(None);
-                    }
+                    // When inferring the element type of a list of generic functions, for
+                    // example, we can just union their types. Their own typevars are fixed
+                    // for this solve, but a reference to the element type itself isn't.
                     if mentions_typevar(bound) {
-                        if has_upper_bound
+                        if !*all_simple
                             || any_over_type_expanding_aliases(
                                 db,
                                 env,
@@ -4846,21 +4834,11 @@ impl<'db> CandidateSolutions<'db> {
                         {
                             return ControlFlow::Continue(None);
                         }
-                        // The scan and the general solver share a visit budget. Check for
-                        // declared bounds at the first external typevar so we don't spend
-                        // more visits on a conjunction we already know we can't solve.
-                        if !has_external_typevar
-                            && storage.node_support(node).is_some_and(|support| {
-                                support.iter().any(|id| {
-                                    let var = storage.typevar_data(id);
-                                    var.is_inferable(db, inferable)
-                                        && var.typevar(db).bound_or_constraints(db, env).is_some()
-                                })
-                            })
-                        {
-                            return ControlFlow::Continue(None);
-                        }
                         has_external_typevar = true;
+                    }
+                    has_upper_bound |= constraint.provides_upper();
+                    if has_upper_bound && has_external_typevar {
+                        return ControlFlow::Continue(None);
                     }
 
                     // No other bound can precede or follow a lone constraint.
@@ -6965,7 +6943,16 @@ mod tests {
                         == Some(UnionType::from_two_elements(db, &env, str, list))
         );
 
-        // If U is also inferable, the nested bound may depend on its solution.
+        // Another simple variable is fine as long as no bound depends on it.
+        let v = create_typevar(db, "V");
+        assert_matches!(
+            solve(TypeVarSet::from_typevars(db, [t, v])),
+            ControlFlow::Continue(Some(_))
+        );
+        assert_matches!(
+            solve(TypeVarSet::from_typevars(db, [t, u])),
+            ControlFlow::Continue(None)
+        );
         assert_matches!(solve(TypeVarSet::All), ControlFlow::Continue(None));
     }
 
