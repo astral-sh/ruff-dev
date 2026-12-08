@@ -7158,6 +7158,47 @@ add_offset(1)  # ok
 add_offset("oops")  # error: [invalid-argument-type]
 ```
 
+A recursive union can match the argument through `Base` alone. Matching the `HasOffset` arm also
+constrains the callback's parameter through the inferred `offset` attribute.
+
+```py
+from typing_extensions import TypeAliasType
+
+class Base: ...
+
+Source = TypeAliasType("Source", Base | HasOffset | list["Source"])
+
+class RecursiveAdder(Base):
+    def bind(self, source: Source, offset: T | None = None) -> Callable[[T], int]:
+        if offset is not None:
+            self.offset = offset
+        return lambda value: value + 1
+
+callback = RecursiveAdder().bind(RecursiveAdder())
+reveal_type(callback)  # revealed: (int, /) -> int
+callback("oops")  # error: [invalid-argument-type]
+```
+
+The same inference applies when an `Any` tag lets the tuple match either arm of a nonrecursive
+union.
+
+```py
+from typing import Any
+
+Pair = TypeAliasType("Pair", tuple[HasOffset, str] | tuple[object, int | None])
+
+class TaggedAdder:
+    def bind(self, source: Pair, offset: T | None = None) -> Callable[[T], int]:
+        if offset is not None:
+            self.offset = offset
+        return lambda value: value + 1
+
+def check(tag: Any):
+    callback = TaggedAdder().bind((TaggedAdder(), tag))
+    reveal_type(callback)  # revealed: (int, /) -> int
+    callback("oops")  # error: [invalid-argument-type]
+```
+
 When validating a constructor call, keep the variables needed to match the predecessor's inferred
 attribute against the protocol.
 
@@ -7176,6 +7217,33 @@ class Link:
 
 node = Link(1)
 Link(1, node)  # ok
+```
+
+## Enum literals as protocol arguments
+
+`Color.RED` satisfies `Red` because its name is always `"RED"`. During inference, the fallback type
+`Color` has a less precise name, so error recovery preserves the literal type of `item`.
+
+```py
+from enum import Enum
+from typing import Literal, Protocol, TypeVar
+
+T = TypeVar("T")
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+
+class Red(Protocol):
+    @property
+    def name(self) -> Literal["RED"]: ...
+
+def collect(item: T, color: Red) -> list[T]:
+    return [item]
+
+items = collect(42, Color.RED)
+reveal_type(items)  # revealed: list[Literal[42]]
+only_42: list[Literal[42]] = items  # ok
 ```
 
 ## Recursive calls preserve captured type variables

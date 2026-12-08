@@ -7474,38 +7474,13 @@ impl<'db> CallInference<'_, 'db> {
                 .variadic()
                 .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
         {
-            // Calls can share a solution when varying a fixed operand contributes no
-            // constraints. The caller still validates its arguments against each overload.
+            // Each call still validates all arguments against its own overloads.
             let relations: SmallVec<[_; 4]> = self
                 .argument_relations()
-                .filter(|r| {
-                    if r.declared_type == r.argument_type
-                        || (matches!(r.declared_type, Type::Dynamic(_))
-                            && matches!(
-                                r.argument_type,
-                                Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)
-                            ))
-                    {
-                        return false;
-                    }
-                    !is_fixed_argument_type(db, self.env, r.declared_type)
-                        || !is_fixed_argument_type(db, self.env, r.argument_type)
-                        // Comparing a class with a protocol can expose a variable in a
-                        // member's type. Check for an unconditional relation with the same
-                        // inferable variables the solver uses, and keep failures for recovery.
-                        || !r.argument_type
-                            .inference_relation(
-                                db,
-                                self.env,
-                                r.declared_type,
-                                self.inferable_typevars,
-                                ConstraintProvenance::INFERRED,
-                            )
-                            .is_some_and(|relation| {
-                                relation.query(|_, when| when.is_trivially_always_satisfied())
-                            })
-                })
                 .map(|r| (r.declared_type, r.argument_type))
+                .filter(|&(formal, actual)| {
+                    !generic_context.is_unconstrained_argument(db, self.env, formal, actual)
+                })
                 .collect();
             let context = self.call_expression_tcx;
             // Inferred and preferred contexts produce the same constraints. A validity
