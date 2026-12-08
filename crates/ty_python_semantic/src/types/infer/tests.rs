@@ -1500,6 +1500,62 @@ fn first_public_binding<'db>(db: &'db TestDb, file: File, name: &str) -> Definit
 }
 
 #[test]
+fn import_after_a_dictionary_value_mutation_skips_entry_inference() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    let source = r#"
+key = object()
+registry = {}
+registry[key] = dict(x=1)
+registry[key].update(y=2)
+
+def answer() -> int:
+    return 42
+"#;
+    db.write_files([
+        ("/src/main.py", "from dependency import answer"),
+        ("/src/dependency.py", source),
+    ])?;
+    let main = system_path_to_file(&db, "/src/main.py")?;
+    let dependency = system_path_to_file(&db, "/src/dependency.py")?;
+    let registry = first_public_binding(&db, dependency, "registry");
+
+    db.clear_salsa_events();
+    let answer = global_symbol(&db, main, "answer").place.expect_type();
+    assert!(answer.as_function_literal().is_some());
+    assert_function_query_was_not_run(
+        &db,
+        infer_definition_types,
+        registry,
+        &db.take_salsa_events(),
+    );
+
+    // Reading the dictionary itself still infers the entry types.
+    let ty = global_symbol(&db, dependency, "registry")
+        .place
+        .expect_type();
+    assert_eq!(
+        ty.display(&db, &db.program_environment()).to_string(),
+        "dict[object, dict[str, int]]"
+    );
+
+    // Shadowing the constructor can make the same statement terminal.
+    let shadow = r#"
+from typing import Never
+class Exit:
+    def __init__(self, **kwargs): ...
+    def update(self, **kwargs) -> Never:
+        raise ValueError
+dict = Exit
+"#;
+    db.write_file("/src/dependency.py", &format!("{shadow}{source}"))?;
+    assert_eq!(
+        global_symbol(&db, main, "answer").place.expect_type(),
+        Type::Never
+    );
+    Ok(())
+}
+
+#[test]
 fn star_import_infers_unused_bindings_on_demand() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_files([

@@ -199,19 +199,23 @@ use std::cell::RefCell;
 use crate::{
     Db,
     dunder_all::dunder_all_names,
-    place::{DefinedPlace, Definedness, Place, RequiresExplicitReExport, imported_symbol},
+    place::{
+        DefinedPlace, Definedness, Place, RequiresExplicitReExport, implicit_builtins_symbol,
+        imported_symbol,
+    },
     types::{
-        CallableType, ComparisonSoundnessPolicy, EnumClassLiteral, IntersectionType,
-        KnownInstanceType, NarrowingConstraint, SpecialFormType, Type, TypeContext, UnionType,
-        class_pattern_coverage_target, definite_match_pattern_type,
+        CallableType, ComparisonSoundnessPolicy, EnumClassLiteral, IntersectionType, KnownClass,
+        KnownInstanceType, MemberLookupPolicy, NarrowingConstraint, SpecialFormType, Type,
+        TypeContext, UnionType, class_pattern_coverage_target, definite_match_pattern_type,
         definite_match_pattern_type_for_subject, equality_truthiness, expand_type,
         infer_narrowing_constraints, infer_predicate_truthiness, infer_same_file_expression_type,
         mapping_pattern_type, pattern_binding_fallthrough_type, same_enum_or_pattern_type,
         sequence_pattern_type_builder, singleton_pattern_type,
     },
 };
+use ruff_db::parsed::parsed_module;
 use ruff_index::{Idx, IndexSlice};
-use ruff_python_ast::name::Name;
+use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -219,7 +223,7 @@ use ty_python_core::{
     BindingWithConstraints, DeclarationWithConstraint, DeclarationsIterator, EvaluationMode,
     FileScopeId, NarrowingEvaluator, PredicateNarrowingTargets, ScopedDefinitionId, SemanticIndex,
     Truthiness, UseDefMap,
-    definition::{DefinitionKind, DefinitionState},
+    definition::{Definition, DefinitionKind, DefinitionState},
     expression::Expression,
     narrowing_constraints::{
         InteriorNode as NarrowingNode, NarrowingConstraints, ScopedNarrowingConstraint,
@@ -234,6 +238,8 @@ use ty_python_core::{
         InteriorNode, ReachabilityConstraints, ScopedReachabilityConstraintId,
     },
     scope::ScopeId,
+    semantic_index,
+    statement::Statement,
     use_def_map,
 };
 
@@ -2039,6 +2045,20 @@ fn analyze_single_pattern_predicate_kind<'db>(
 fn analyze_non_terminal_call<'db>(db: &'db dyn Db, call: CallableAndCallExpr<'db>) -> Truthiness {
     let callable = call.callable(db);
     let env = ProgramEnvironment::from_scope(callable.scope(db));
+    // Importing a name defined after `registry[key].update(...)` can require
+    // inferring every entry in the registry just to check reachability. If the
+    // method returns None for every specialization, the entries cannot matter.
+    if !call.is_await(db)
+        && let Some(Type::BoundMethod(method)) = dictionary_value_method(db, &env, callable)
+        && let Some(function) = method.function(db)
+        && function
+            .signature(db)
+            .iter()
+            .all(|overload| overload.return_ty.is_none(db))
+    {
+        return Truthiness::AlwaysTrue;
+    }
+
     // We first infer just the type of the callable. In the most likely case that the function is
     // not marked with `NoReturn`, or that it always returns `NoReturn`, doing so allows us to avoid
     // the more expensive work of inferring the entire call expression (which could involve
@@ -2050,6 +2070,107 @@ fn analyze_non_terminal_call<'db>(db: &'db dyn Db, call: CallableAndCallExpr<'db
     is_non_terminal_call(db, &env, ty, call.is_await(db), || {
         infer_same_file_expression_type(db, call.call_expr(db), TypeContext::default())
     })
+}
+
+/// Looks up a method on a dictionary value without inferring the complete dictionary.
+fn dictionary_value_method<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callable: Expression<'db>,
+) -> Option<Type<'db>> {
+    let scope = callable.scope(db).file_scope_id(db);
+    if scope != FileScopeId::global() {
+        return None;
+    }
+    let module = parsed_module(db, callable.python_file(db)).load(db);
+    let attribute = callable.node_ref(db).node(&module).as_attribute_expr()?;
+    let subscript = attribute.value.as_subscript_expr()?;
+    let receiver = subscript.value.as_name_expr()?;
+    let index = semantic_index(db, callable.program_file(db));
+    // A tracked subscript can have its own binding or narrowing constraint.
+    if index.try_expression_use_id(subscript.into()).is_some() {
+        return None;
+    }
+
+    let use_id = index.try_expression_use_id(receiver.into())?;
+    let definition = index
+        .use_def_map(db, scope)
+        .bindings_at_use(use_id)
+        .single_unconstrained_binding()?;
+    let instance = dictionary_value_class(db, definition)?;
+    instance
+        .member_lookup_with_policy(db, env, &attribute.attr, MemberLookupPolicy::default())
+        .place
+        .ignore_possibly_undefined()
+}
+
+/// Returns the built-in collection type common to every value in an unannotated
+/// module-level dictionary, leaving its type parameters unspecialized.
+#[salsa::tracked(returns(copy), cycle_result = |_, _, _| None, heap_size = ruff_memory_usage::heap_size)]
+fn dictionary_value_class<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<Type<'db>> {
+    let index = semantic_index(db, definition.program_file(db));
+    let module = parsed_module(db, index.python_file).load(db);
+    let assignment = definition.kind(db).as_unannotated_assignment()?;
+    let dict = assignment.value(&module).as_dict_expr()?;
+    let places = index.place_table(FileScopeId::global());
+    if assignment.unpack().is_some()
+        || places
+            .symbol(definition.place(db).expect_symbol())
+            .is_declared()
+    {
+        return None;
+    }
+    let env = &ProgramEnvironment::from_definition(definition);
+    let collection_class = |expr: &ast::Expr| match expr {
+        ast::Expr::Dict(_) => Some(KnownClass::Dict),
+        ast::Expr::List(_) => Some(KnownClass::List),
+        ast::Expr::Set(_) => Some(KnownClass::Set),
+        ast::Expr::Call(call) => {
+            let name = &call.func.as_name_expr()?.id;
+            let symbol = places.symbol(places.symbol_id(name)?);
+            if symbol.is_bound() || symbol.is_declared() {
+                return None;
+            }
+            let class = implicit_builtins_symbol(db, env, name)
+                .place
+                .ignore_possibly_undefined()?
+                .as_class_literal()?;
+            match class.known(db)? {
+                known @ (KnownClass::Dict | KnownClass::List | KnownClass::Set) => Some(known),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+
+    let initial = dict.items.iter().map(|item| {
+        item.key.as_ref()?;
+        collection_class(&item.value)
+    });
+    // A subscript assignment adds one value. For other uses, such as
+    // `registry.update(other)`, we need ordinary collection inference.
+    let writes = index
+        .constraining_collection_uses(definition)
+        .map(|(statement, _)| {
+            let Statement::Other(statement) = statement else {
+                return None;
+            };
+            if statement.file_scope(db) != FileScopeId::global() {
+                return None;
+            }
+            let assignment = statement.node_ref(db).node(&module).as_assign_stmt()?;
+            collection_class(&assignment.value)
+        });
+    let mut classes = initial.chain(writes);
+    let class = classes.next()??;
+    if !classes.all(|value| value == Some(class)) {
+        return None;
+    }
+    let class = class.try_to_class_literal(db, env)?;
+    if !class.file(db).path(db).is_vendored_path() {
+        return None;
+    }
+    Some(Type::instance(db, env, class.identity_specialization(db)))
 }
 
 /// Shares terminal-call classification between scope reachability and defensive-check exemptions.
