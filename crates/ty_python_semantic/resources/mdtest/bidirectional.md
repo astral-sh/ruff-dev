@@ -4150,6 +4150,47 @@ reveal_type(x14)  # revealed: list[Divergent]
 reveal_type(x15)  # revealed: list[Divergent]
 ```
 
+Mutations can constrain a list independently of each other. The calls are still checked against the
+inferred list type.
+
+```py
+def formats(extra: list[dict[str, int]], include_first: bool):
+    items = []
+    if include_first:
+        items.append({"width": 640})
+    items.extend(extra)
+    reveal_type(items)  # revealed: list[dict[str, int]]
+    items.append({}, {})  # error: [too-many-positional-arguments]
+    return {"formats": items}
+```
+
+A return annotation or a call within an unannotated return can give a collection an expected type.
+
+```py
+def annotated() -> dict[str, list[str]]:
+    items = []
+    reveal_type(items)  # revealed: list[str]
+    return {"items": items}
+
+def consume(items: list[str]) -> int:
+    return len(items)
+
+def nested():
+    items = []
+    reveal_type(items)  # revealed: list[str]
+    return consume(items), items
+```
+
+The argument can also depend on the receiver indirectly.
+
+```py
+def recursive():
+    items = []
+    alias = items
+    items.append(alias)
+    reveal_type(items)  # revealed: list[Divergent]
+```
+
 Collection-use constraints must converge when multiple collection literals are used in a container
 literal. This is a regression test for <https://github.com/astral-sh/ty/issues/3778>:
 

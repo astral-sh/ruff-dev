@@ -616,6 +616,37 @@ fn simple_assignment_does_not_enter_salsa_cycle() {
     assert_eq!(cycles, Vec::<String>::new());
 }
 
+#[test]
+fn independent_list_mutations_do_not_reenter_initializer_inference() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    let path = "/src/main.py";
+    for (argument, expected) in [("1", "list[int]"), ("'s'", "list[str]")] {
+        db.write_file(
+            path,
+            format!(
+                "from typing import reveal_type
+def collect():
+    items = []
+    items.append({argument})
+    items.extend([{argument}])
+    reveal_type(items)
+    return {{'items': items}}
+"
+            ),
+        )?;
+        db.clear_salsa_events();
+        assert_revealed_type(&db, path, expected);
+        for event in db.take_salsa_events() {
+            if let salsa::EventKind::WillIterateCycle { database_key, .. } = event.kind {
+                let query = db.ingredient_debug_name(database_key.ingredient_index());
+                assert_ne!(query, "infer_definition_types");
+                assert_ne!(query, "infer_expression_types_impl");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Mutually dependent loop conditions must not select different fixed points depending on which
 /// imported variable is inferred first. Both inputs are `Never`, so neither conditional assignment
 /// can execute. Regression test for <https://github.com/astral-sh/ty/issues/4577>.

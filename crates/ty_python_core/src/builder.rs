@@ -5614,7 +5614,16 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
         self.push_statement(CurrentStatement::new(stmt));
         self.visit_stmt_impl(stmt);
-        let current_statement = self.pop_statement();
+        let mut current_statement = self.pop_statement();
+        if !current_statement.collection_uses.is_empty()
+            && let ast::Stmt::Return(ret) = stmt
+            && let Some(value) = ret.value.as_deref()
+            && let Some(function) = self.scopes[self.current_scope()].node().as_function()
+            && function.node(self.module).returns.is_none()
+            && current_statement.returns_collections_directly(value)
+        {
+            current_statement.collection_uses.clear();
+        }
 
         if current_statement.lambda_expressions.is_empty()
             && current_statement.collection_uses.is_empty()
@@ -6057,6 +6066,35 @@ impl<'ast> CurrentStatement<'ast, '_> {
             lambda_expressions: Vec::new(),
             collection_uses: Vec::new(),
         }
+    }
+
+    /// A bare name receives no expected type from an unannotated return, even
+    /// when it's returned as a member of a container. Match reads in source order
+    /// so we can skip the statement only if *all* collection uses are this simple.
+    /// For example, `return consume(items)` can still provide an argument context.
+    fn returns_collections_directly(&self, value: &ast::Expr) -> bool {
+        let mut uses = self.collection_uses.iter().map(|(_, key)| *key).peekable();
+        let mut visit = |expr: &ast::Expr| {
+            if expr.is_name_expr() {
+                uses.next_if_eq(&ExpressionNodeKey::from(expr));
+            }
+        };
+        match value {
+            ast::Expr::Name(_) => return true,
+            ast::Expr::Dict(dict) => {
+                for item in &dict.items {
+                    visit(&item.value);
+                }
+            }
+            ast::Expr::List(ast::ExprList { elts, .. })
+            | ast::Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+                for element in elts {
+                    visit(element);
+                }
+            }
+            _ => return false,
+        }
+        uses.next().is_none()
     }
 
     /// Can this read constrain the type of an unannotated collection initializer?
