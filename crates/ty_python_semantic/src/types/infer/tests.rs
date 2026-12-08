@@ -1517,17 +1517,13 @@ def answer() -> int:
     ])?;
     let main = system_path_to_file(&db, "/src/main.py")?;
     let dependency = system_path_to_file(&db, "/src/dependency.py")?;
-    let registry = first_public_binding(&db, dependency, "registry");
 
     db.clear_salsa_events();
     let answer = global_symbol(&db, main, "answer").place.expect_type();
     assert!(answer.as_function_literal().is_some());
-    assert_function_query_was_not_run(
-        &db,
-        infer_definition_types,
-        registry,
-        &db.take_salsa_events(),
-    );
+    let events = db.take_salsa_events();
+    let registry = first_public_binding(&db, dependency, "registry");
+    assert_function_query_was_not_run(&db, infer_definition_types, registry, &events);
 
     // Reading the dictionary itself still infers the entry types.
     let ty = global_symbol(&db, dependency, "registry")

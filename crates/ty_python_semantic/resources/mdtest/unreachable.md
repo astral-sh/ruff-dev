@@ -103,6 +103,24 @@ def f():
     print("unreachable")
 ```
 
+### Method calls on dictionary values
+
+Even if `append` always returns `None`, checking its arguments requires the element type. For `pop`,
+the element type also determines reachability.
+
+```py
+from typing import cast
+from typing_extensions import Never
+
+key = object()
+numbers = {key: [1]}
+numbers[key].append("bad")  # error: [invalid-argument-type]
+
+values = {key: [cast(Never, None)]}
+values[key].pop()
+reveal_type(numbers)  # revealed: Never
+```
+
 ### Reading an unchanged parameter after nested branches
 
 Both inner branches end in a call that never returns. The read of `y` must see the merged conditions
