@@ -58,6 +58,7 @@ impl StubPrefetch {
             KnownModule::Sys,
             KnownModule::Typeshed,
             KnownModule::Enum,
+            KnownModule::Inspect,
         ] {
             let db = Db::dyn_clone(db);
             rayon::spawn(move || {
