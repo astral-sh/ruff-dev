@@ -12,7 +12,7 @@ use ruff_text_size::{Ranged, TextRange};
 use std::cell::{LazyCell, RefCell};
 
 use super::implicit_attributes::{ClassMemberSources, implicit_attribute_names};
-use super::member_names::{NameFilter, NameProbe};
+use super::member_names::NameFilter;
 use crate::{
     Db, FxIndexMap, FxIndexSet, TypeQualifiers,
     place::{
@@ -226,21 +226,16 @@ impl ClassNamespace<'_> {
     /// Possible sources outside the slot layout. Inherited override discovery
     /// already includes the resolved slot names in its inventory.
     pub(in crate::types) fn may_contain_non_slot(&self, name: &str) -> bool {
-        self.may_contain_non_slot_probe(NameProbe::new(name))
-    }
-
-    fn may_contain_non_slot_probe(&self, probe: NameProbe<'_>) -> bool {
-        let name = probe.name;
-        self.sources.names.matches(probe)
+        self.sources.names.may_contain(name)
             || name == "__attrs_attrs__"
             || FrozenDataclassMethod::from_name(name).is_some()
             || django::may_synthesize_member(name)
     }
 
-    pub(super) fn may_have_class_member(&self, probe: NameProbe<'_>) -> bool {
+    pub(super) fn may_have_class_member(&self, name: &str) -> bool {
         // Leave the linear scan of slot names to `own_class_member` so a
         // successful lookup only scans the list once.
-        self.may_have_slot_descriptors || self.may_contain_non_slot_probe(probe)
+        self.may_have_slot_descriptors || self.may_contain_non_slot(name)
     }
 }
 
@@ -1783,29 +1778,6 @@ impl<'db> StaticClassLiteral<'db> {
         specialization: Option<Specialization<'db>>,
         name: &str,
     ) -> Member<'db> {
-        let namespace = self.class_namespace(db);
-        if !namespace.may_have_class_member(NameProbe::new(name)) {
-            return Member::unbound();
-        }
-        self.own_class_member_in(
-            db,
-            env,
-            inherited_generic_context,
-            specialization,
-            name,
-            namespace,
-        )
-    }
-
-    pub(super) fn own_class_member_in(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        inherited_generic_context: Option<GenericContext<'db>>,
-        specialization: Option<Specialization<'db>>,
-        name: &str,
-        namespace: &ClassNamespace<'db>,
-    ) -> Member<'db> {
         fn into_dunder_paramspec_callable<'d>(
             db: &'d dyn Db,
             env: &ProgramEnvironment<'d>,
@@ -1828,6 +1800,10 @@ impl<'db> StaticClassLiteral<'db> {
             }
         }
 
+        let namespace = self.class_namespace(db);
+        if !namespace.may_have_class_member(name) {
+            return Member::unbound();
+        }
         let code_generator = namespace.generator;
         if name == "__attrs_attrs__"
             && let Some(ty) = attrs::field_metadata_type(db, env, self)

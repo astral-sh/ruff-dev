@@ -1,32 +1,9 @@
 use std::hash::BuildHasher;
 
-use ruff_python_ast::name::Name;
-use ty_python_core::place::PlaceTable;
-
 use super::StaticClassLiteral;
 use crate::Db;
-
-/// Hash a name once when looking it up across several namespaces.
-#[derive(Clone, Copy)]
-pub(super) struct NameProbe<'a> {
-    pub(super) name: &'a str,
-    word: usize,
-    mask: u64,
-}
-
-impl<'a> NameProbe<'a> {
-    pub(super) fn new(name: &'a str) -> Self {
-        let [low, high, ..] = rustc_hash::FxBuildHasher.hash_one(name).to_le_bytes();
-        let hash = u16::from_le_bytes([low, high]);
-        // The top three bits select a word. Two groups of six low bits select
-        // positions within it so each lookup only needs to read one word.
-        Self {
-            name,
-            word: usize::from(hash >> 13),
-            mask: (1u64 << (hash % 64)) | (1u64 << ((hash >> 6) % 64)),
-        }
-    }
-}
+use ruff_python_ast::name::Name;
+use ty_python_core::place::PlaceTable;
 
 /// Negative lookup filter for class-body symbols and receiver writes. A
 /// collision retains a candidate for the ordinary member lookup.
@@ -76,9 +53,20 @@ impl NameFilter {
         }
     }
 
+    fn word_and_mask(name: &str) -> (usize, u64) {
+        let [low, high, ..] = rustc_hash::FxBuildHasher.hash_one(name).to_le_bytes();
+        let hash = u16::from_le_bytes([low, high]);
+        // The top three bits select a word. Two groups of six low bits select
+        // positions within it so each lookup only needs to read one word.
+        (
+            usize::from(hash >> 13),
+            (1u64 << (hash % 64)) | (1u64 << ((hash >> 6) % 64)),
+        )
+    }
+
     pub(in crate::types) fn add(&mut self, name: &str) {
-        let probe = NameProbe::new(name);
-        self.0[probe.word] |= probe.mask;
+        let (word, mask) = Self::word_and_mask(name);
+        self.0[word] |= mask;
     }
 
     pub(super) fn union_with(&mut self, other: &Self) {
@@ -95,10 +83,7 @@ impl NameFilter {
     }
 
     pub(in crate::types) fn may_contain(&self, name: &str) -> bool {
-        self.matches(NameProbe::new(name))
-    }
-
-    pub(super) fn matches(&self, probe: NameProbe<'_>) -> bool {
-        self.0[probe.word] & probe.mask == probe.mask
+        let (word, mask) = Self::word_and_mask(name);
+        self.0[word] & mask == mask
     }
 }
