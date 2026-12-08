@@ -7389,6 +7389,51 @@ def check_overloads(values: list[Integer], other: Integer):
     pick(values, "wrong")  # error: [no-matching-overload]
 ```
 
+## Type variables in instance attributes
+
+A class can expose a method's type parameter through an inferred attribute. Matching that attribute
+against a protocol member can contribute a bound when solving a call.
+
+```py
+from collections.abc import Callable
+from typing import Protocol
+
+class HasOffset(Protocol):
+    @property
+    def offset(self) -> int: ...
+
+class Adder:
+    def bind[T: int](self, offset: T | None = None, source: HasOffset | None = None) -> Callable[[T], int]:
+        if offset is not None:
+            self.offset = offset
+        delta = source.offset if source is not None else (offset or 0)
+        return lambda value: value + delta
+
+first = Adder()
+first.bind(42)
+add_offset = Adder().bind(source=first)
+reveal_type(add_offset)  # revealed: (int, /) -> int
+add_offset(1)  # ok
+add_offset("oops")  # error: [invalid-argument-type]
+```
+
+When validating a constructor call, keep the variables needed to match the predecessor's inferred
+attribute against the protocol.
+
+```py
+class HasValue[T](Protocol):
+    @property
+    def value(self) -> T: ...
+
+class Link:
+    def __init__[T](self, value: T, prev: HasValue[T] | None = None):
+        self.value = value
+        self.prev = prev
+
+node = Link(1)
+Link(1, node)  # ok
+```
+
 ## Recursive calls preserve captured type variables
 
 A recursive call can infer a new specialization of the function's type parameter. A nested function

@@ -7474,9 +7474,8 @@ impl<'db> CallInference<'_, 'db> {
                 .variadic()
                 .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
         {
-            // Fixed parameters still participate in overload resolution, but varying the
-            // corresponding argument need not produce a new generic solution. Keep pairs
-            // where either type can refer to a variable, including a recursive caller's.
+            // Calls can share a solution when varying a fixed operand contributes no
+            // constraints. The caller still validates its arguments against each overload.
             let relations: SmallVec<[_; 4]> = self
                 .argument_relations()
                 .filter(|r| {
@@ -7491,9 +7490,20 @@ impl<'db> CallInference<'_, 'db> {
                     }
                     !is_fixed_argument_type(db, self.env, r.declared_type)
                         || !is_fixed_argument_type(db, self.env, r.argument_type)
-                        // An incompatible pair can force the solver into recovery and change
-                        // the specialization used for diagnostics, even with no variables.
-                        || !r.argument_type.is_assignable_to(db, self.env, r.declared_type)
+                        // Comparing a class with a protocol can expose a variable in a
+                        // member's type. Check for an unconditional relation with the same
+                        // inferable variables the solver uses, and keep failures for recovery.
+                        || !r.argument_type
+                            .inference_relation(
+                                db,
+                                self.env,
+                                r.declared_type,
+                                self.inferable_typevars,
+                                ConstraintProvenance::INFERRED,
+                            )
+                            .is_some_and(|relation| {
+                                relation.query(|_, when| when.is_trivially_always_satisfied())
+                            })
                 })
                 .map(|r| (r.declared_type, r.argument_type))
                 .collect();
@@ -8434,30 +8444,12 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             );
 
         let mut expected_ty = declared_type;
-        let mut inferable = self.inferable_typevars;
         if let Some(specialization) = self.merged_specialization() {
-            let specialize = |ty| {
-                if is_fixed_argument_type(db, self.env, ty) {
-                    (ty, true)
-                } else {
-                    let specialized = ty.apply_specialization(db, specialization);
-                    (
-                        specialized,
-                        specialized != ty && is_fixed_argument_type(db, self.env, specialized),
-                    )
-                }
-            };
-            let (actual, actual_fixed) = if constructor_receiver {
-                (argument_type, false)
-            } else {
-                specialize(argument_type)
-            };
-            let (expected, expected_fixed) = specialize(declared_type);
-            argument_type = actual;
-            expected_ty = expected;
-            if actual_fixed && expected_fixed {
-                // Different overloads can now share the same assignability check.
-                inferable = TypeVarSet::None;
+            if !constructor_receiver && !is_fixed_argument_type(db, self.env, argument_type) {
+                argument_type = argument_type.apply_specialization(db, specialization);
+            }
+            if !is_fixed_argument_type(db, self.env, declared_type) {
+                expected_ty = declared_type.apply_specialization(db, specialization);
             }
         }
 
@@ -8501,8 +8493,8 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             && (!has_starred_annotation || matched_parameter.expected_type.is_some())
             && !is_valid_isinstance_target()
             && argument_type
-                .when_assignable_to_owned(db, self.env, expected_ty, inferable)
-                .query(|_, when| when.is_never_satisfied(db, self.env, inferable))
+                .when_assignable_to_owned(db, self.env, expected_ty, self.inferable_typevars)
+                .query(|_, when| when.is_never_satisfied(db, self.env, self.inferable_typevars))
             && !self.should_defer_typevartuple_callable_check(
                 parameter.annotated_type(),
                 expected_ty,
