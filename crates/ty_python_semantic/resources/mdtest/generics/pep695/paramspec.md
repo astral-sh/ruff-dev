@@ -1909,6 +1909,39 @@ def log(value: int) -> None: ...
 reveal_type(wrap(echo, log)(True))  # revealed: Literal[True]
 ```
 
+### Captured overloads that forward another `ParamSpec`
+
+`choose` can return either callback. Both accept an integer or the arguments described by `Q`.
+Only `broad` is guaranteed to accept a string.
+
+```pyi
+from collections.abc import Callable
+from typing import overload
+
+class Box[**P]:
+    callback: Callable[P, int]
+    def __init__(self, callback: Callable[P, int]) -> None: ...
+
+def choose[**P](box: Box[P], other: Callable[P, int]) -> Callable[P, int]: ...
+
+class Callbacks[**Q]:
+    @overload
+    def broad[T: (int, str)](self, x: T) -> int: ...
+    @overload
+    def broad(self, *args: Q.args, **kwargs: Q.kwargs) -> int: ...
+    @overload
+    def narrow(self, x: int) -> int: ...
+    @overload
+    def narrow(self, *args: Q.args, **kwargs: Q.kwargs) -> int: ...
+
+def check[**Q](c: Callbacks[Q], *args: Q.args, **kwargs: Q.kwargs):
+    result = choose(Box(c.narrow), c.broad)
+    reveal_type(result)  # revealed: Overload[(x: int) -> int, (**Q@check) -> int]
+    result(1)  # ok
+    result(*args, **kwargs)  # ok
+    result("x")  # error: [invalid-argument-type]
+```
+
 ### A fixed type variable in the callback's parameter and return types
 
 The callback can return `None`, but it only accepts `T` as an argument. Capturing its parameter list

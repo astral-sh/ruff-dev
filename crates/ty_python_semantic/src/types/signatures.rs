@@ -2999,7 +2999,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                         // Substituting a type variable in a captured ParamSpec can change just
                         // one of its overloads. For each unchanged signature, try its counterpart
                         // first. An unconditional match satisfies the disjunction on its own.
+                        // A bare ParamSpec binds to the entire source overload set instead.
                         if target_signature.is_paramspec_value()
+                            && target_signature.parameters().as_paramspec().is_none()
                             && source_overloads.len() == target_overloads.len()
                             && source_overloads[index] == *target_signature
                         {
