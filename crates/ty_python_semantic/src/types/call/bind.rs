@@ -6021,48 +6021,94 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
     }
 }
 
-/// Whether ordinary substitution leaves this argument or parameter type unchanged.
-///
-/// Only accept types whose variable occurrences the visitor can see. In particular, a
-/// function can refer to variables in its lazy signature. A module-level alias cannot
-/// capture a function's variables, but substitution can fill in missing alias arguments.
-fn is_fixed_argument_type<'db>(
+/// Ordinary substitution only maps an alias's arguments. When inferring an argument, we
+/// can also expand the alias to specialize union members or apply a hint from a sibling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+enum ArgumentSpecialization {
+    Required,
+    FixedWithAliases,
+    Fixed,
+}
+
+/// Only accept types whose variable occurrences the visitor can see. For example, a
+/// function can refer to variables in its lazy signature.
+fn argument_specialization<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
-) -> bool {
-    #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
-    fn fixed_compound_argument<'db>(db: &'db dyn Db, program: Program<'db>, ty: Type<'db>) -> bool {
+) -> ArgumentSpecialization {
+    #[salsa::tracked(
+        returns(copy),
+        cycle_initial=|_, _, _, _, _| ArgumentSpecialization::Required,
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    fn fixed_compound_argument<'db>(
+        db: &'db dyn Db,
+        program: Program<'db>,
+        ty: Type<'db>,
+    ) -> ArgumentSpecialization {
         let env = &ProgramEnvironment::from_program(program);
-        !any_over_type_including_alias_arguments(db, env, ty, |nested| match nested {
-            Type::Dynamic(_)
-            | Type::ClassLiteral(_)
-            | Type::LiteralValue(_)
-            | Type::Never
-            | Type::Union(_)
-            | Type::NominalInstance(_)
-            | Type::GenericAlias(_) => false,
-            Type::ProtocolInstance(protocol) => protocol.class_origin(db).is_none_or(|class| {
-                !class
-                    .definition(db)
-                    .is_some_and(|def| def.file_scope(db).is_global())
-            }),
-            Type::TypeAlias(alias) => {
-                !alias.definition(db).file_scope(db).is_global()
-                    || (alias.specialization(db).is_none() && alias.generic_context(db).is_some())
-            }
-            _ => true,
-        })
+        let has_alias = Cell::new(false);
+        let needs_specialization =
+            any_over_type_including_alias_arguments(db, env, ty, |nested| match nested {
+                Type::Dynamic(_)
+                | Type::ClassLiteral(_)
+                | Type::LiteralValue(_)
+                | Type::Never
+                | Type::Union(_)
+                | Type::NominalInstance(_)
+                | Type::GenericAlias(_) => false,
+                Type::ProtocolInstance(protocol) => protocol.class_origin(db).is_none_or(|class| {
+                    !class
+                        .definition(db)
+                        .is_some_and(|def| def.file_scope(db).is_global())
+                }),
+                Type::TypeAlias(alias) => {
+                    has_alias.set(true);
+                    !alias.definition(db).file_scope(db).is_global()
+                        || (alias.specialization(db).is_none()
+                            && alias.generic_context(db).is_some())
+                }
+                _ => true,
+            });
+        if needs_specialization {
+            ArgumentSpecialization::Required
+        } else if has_alias.get() {
+            ArgumentSpecialization::FixedWithAliases
+        } else {
+            ArgumentSpecialization::Fixed
+        }
     }
 
     match ty {
-        Type::Dynamic(_) | Type::ClassLiteral(_) | Type::LiteralValue(_) | Type::Never => true,
-        Type::NominalInstance(instance) if !instance.is_definition_generic(db) => true,
+        Type::Dynamic(_) | Type::ClassLiteral(_) | Type::LiteralValue(_) | Type::Never => {
+            ArgumentSpecialization::Fixed
+        }
+        Type::NominalInstance(instance) if !instance.is_definition_generic(db) => {
+            ArgumentSpecialization::Fixed
+        }
         Type::Union(_)
         | Type::NominalInstance(_)
         | Type::ProtocolInstance(_)
         | Type::GenericAlias(_)
         | Type::TypeAlias(_) => fixed_compound_argument(db, env.program(db), ty),
+        _ => ArgumentSpecialization::Required,
+    }
+}
+
+fn is_fixed_argument_context<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    match (ty, argument_specialization(db, env, ty)) {
+        (_, ArgumentSpecialization::Fixed) => true,
+        // A module-level alias can refer to a generic class member. Resolve the outer
+        // alias chain as argument inference would, but leave nested aliases lazy.
+        (Type::TypeAlias(_), ArgumentSpecialization::FixedWithAliases) => {
+            argument_specialization(db, env, ty.resolve_type_alias(db))
+                == ArgumentSpecialization::Fixed
+        }
         _ => false,
     }
 }
@@ -8427,10 +8473,15 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
 
         let mut expected_ty = declared_type;
         if let Some(specialization) = self.merged_specialization() {
-            if !constructor_receiver && !is_fixed_argument_type(db, self.env, argument_type) {
+            if !constructor_receiver
+                && argument_specialization(db, self.env, argument_type)
+                    == ArgumentSpecialization::Required
+            {
                 argument_type = argument_type.apply_specialization(db, specialization);
             }
-            if !is_fixed_argument_type(db, self.env, declared_type) {
+            if argument_specialization(db, self.env, declared_type)
+                == ArgumentSpecialization::Required
+            {
                 expected_ty = declared_type.apply_specialization(db, specialization);
             }
         }
@@ -9789,7 +9840,7 @@ impl<'db> Binding<'db> {
         // If this is a generic call, specialize the parameter type using the computed constraints.
         if let Some(generic_context) = self.signature.generic_context
             && (original_parameter_type != parameter_type
-                || !is_fixed_argument_type(db, env, parameter_type))
+                || !is_fixed_argument_context(db, env, parameter_type))
         {
             let ordinary_context = || {
                 cache.ordinary.get_or_init(|| {
