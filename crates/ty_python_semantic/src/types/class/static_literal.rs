@@ -12,7 +12,7 @@ use ruff_text_size::{Ranged, TextRange};
 use std::cell::{LazyCell, RefCell};
 
 use super::implicit_attributes::{ClassMemberSources, implicit_attribute_names};
-use super::member_names::NameFilter;
+use super::member_names::{NameFilter, NameProbe};
 use crate::{
     Db, FxIndexMap, FxIndexSet, TypeQualifiers,
     place::{
@@ -226,16 +226,21 @@ impl ClassNamespace<'_> {
     /// Possible sources outside the slot layout. Inherited override discovery
     /// already includes the resolved slot names in its inventory.
     pub(in crate::types) fn may_contain_non_slot(&self, name: &str) -> bool {
-        self.sources.names.may_contain(name)
+        self.may_contain_non_slot_probe(NameProbe::new(name))
+    }
+
+    fn may_contain_non_slot_probe(&self, probe: NameProbe<'_>) -> bool {
+        let name = probe.name;
+        self.sources.names.matches(probe)
             || name == "__attrs_attrs__"
             || FrozenDataclassMethod::from_name(name).is_some()
             || django::may_synthesize_member(name)
     }
 
-    pub(super) fn may_have_class_member(&self, name: &str) -> bool {
+    pub(super) fn may_have_class_member(&self, probe: NameProbe<'_>) -> bool {
         // Leave the linear scan of slot names to `own_class_member` so a
         // successful lookup only scans the list once.
-        self.may_have_slot_descriptors || self.may_contain_non_slot(name)
+        self.may_have_slot_descriptors || self.may_contain_non_slot_probe(probe)
     }
 }
 
@@ -1690,6 +1695,37 @@ impl<'db> StaticClassLiteral<'db> {
         member
     }
 
+    /// Class-body symbols and receiver writes across the MRO, shared by all specializations.
+    /// This excludes synthesized members and slot descriptors, so it cannot rule out a
+    /// general class attribute lookup. Only compute it for lookups that need the ancestors.
+    #[salsa::tracked(
+        returns(ref),
+        cycle_initial=|_, _, _, _| NameFilter::ALL,
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    pub(in crate::types) fn mro_member_names(self, db: &'db dyn Db) -> NameFilter {
+        let Ok(ancestors) = self.try_mro_ancestors(db, None) else {
+            return NameFilter::ALL;
+        };
+        let mut names = self.member_sources(db).names;
+        for base in ancestors {
+            match base {
+                ClassBase::Generic | ClassBase::Protocol => {}
+                ClassBase::Class(class) => {
+                    let Some(literal) = class.static_class_literal(db) else {
+                        return NameFilter::ALL;
+                    };
+                    names.union_with(&literal.member_sources(db).names);
+                }
+                ClassBase::Any
+                | ClassBase::Dynamic(_)
+                | ClassBase::Divergent(_)
+                | ClassBase::TypedDict(_) => return NameFilter::ALL,
+            }
+        }
+        names
+    }
+
     /// Collects the namespace and generated-member sources for a class lookup.
     #[salsa::tracked(
         returns(ref),
@@ -1747,6 +1783,29 @@ impl<'db> StaticClassLiteral<'db> {
         specialization: Option<Specialization<'db>>,
         name: &str,
     ) -> Member<'db> {
+        let namespace = self.class_namespace(db);
+        if !namespace.may_have_class_member(NameProbe::new(name)) {
+            return Member::unbound();
+        }
+        self.own_class_member_in(
+            db,
+            env,
+            inherited_generic_context,
+            specialization,
+            name,
+            namespace,
+        )
+    }
+
+    pub(super) fn own_class_member_in(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inherited_generic_context: Option<GenericContext<'db>>,
+        specialization: Option<Specialization<'db>>,
+        name: &str,
+        namespace: &ClassNamespace<'db>,
+    ) -> Member<'db> {
         fn into_dunder_paramspec_callable<'d>(
             db: &'d dyn Db,
             env: &ProgramEnvironment<'d>,
@@ -1769,10 +1828,6 @@ impl<'db> StaticClassLiteral<'db> {
             }
         }
 
-        let namespace = self.class_namespace(db);
-        if !namespace.may_have_class_member(name) {
-            return Member::unbound();
-        }
         let code_generator = namespace.generator;
         if name == "__attrs_attrs__"
             && let Some(ty) = attrs::field_metadata_type(db, env, self)

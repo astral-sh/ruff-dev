@@ -7,6 +7,8 @@ pub(crate) use self::dynamic_literal::{
 pub(super) use self::enum_literal::{DynamicEnumAnchor, DynamicEnumLiteral, EnumSpec};
 use self::implicit_attributes::{AugmentedBindings, ImplicitAttribute};
 pub use self::known::KnownClass;
+pub(super) use self::member_names::NameFilter;
+use self::member_names::NameProbe;
 use self::named_tuple::synthesize_namedtuple_class_member;
 pub(super) use self::named_tuple::{
     DynamicNamedTupleAnchor, DynamicNamedTupleLiteral, NamedTupleField, NamedTupleSpec,
@@ -85,7 +87,7 @@ impl MemberLookupPolicy {
     fn excludes_mro_base<'db>(
         self,
         db: &'db dyn Db,
-        class: StaticClassLiteral<'db>,
+        class: ClassType<'db>,
         is_self_object: bool,
     ) -> bool {
         if !self.mro_no_object_fallback()
@@ -1931,6 +1933,67 @@ impl<'db> ClassType<'db> {
         inherited_generic_context: Option<GenericContext<'db>>,
         name: &str,
     ) -> Member<'db> {
+        self.lookup_own_class_member(db, env, inherited_generic_context, NameProbe::new(name))
+            .unwrap_or_default()
+    }
+
+    /// A negative class namespace probe also rules out receiver writes.
+    pub(super) fn may_have_own_member(self, db: &'db dyn Db, name: &str) -> bool {
+        self.static_class_literal(db).is_none_or(|literal| {
+            literal
+                .class_namespace(db)
+                .may_have_class_member(NameProbe::new(name))
+        })
+    }
+
+    /// Return `None` when the filter also rules out any pending augmented assignments
+    /// on this base, so the MRO walk can skip it entirely.
+    #[inline]
+    fn lookup_own_class_member(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inherited_generic_context: Option<GenericContext<'db>>,
+        probe: NameProbe<'_>,
+    ) -> Option<Member<'db>> {
+        let name = probe.name;
+        let class_literal = match self.class_literal(db) {
+            ClassLiteral::Dynamic(dynamic) => return Some(dynamic.own_class_member(db, name)),
+            ClassLiteral::DynamicNamedTuple(namedtuple) => {
+                return Some(namedtuple.own_class_member(db, name));
+            }
+            ClassLiteral::DynamicTypedDict(typeddict) => {
+                return Some(typeddict.own_class_member(db, name));
+            }
+            ClassLiteral::DynamicEnum(enum_lit) => {
+                return Some(enum_lit.own_class_member(db, name));
+            }
+            ClassLiteral::Static(class) => class,
+        };
+
+        let namespace = class_literal.class_namespace(db);
+        if !namespace.may_have_class_member(probe) {
+            return None;
+        }
+        Some(self.own_static_class_member(
+            db,
+            env,
+            inherited_generic_context,
+            class_literal,
+            namespace,
+            name,
+        ))
+    }
+
+    fn own_static_class_member(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inherited_generic_context: Option<GenericContext<'db>>,
+        class_literal: StaticClassLiteral<'db>,
+        namespace: &ClassNamespace<'db>,
+        name: &str,
+    ) -> Member<'db> {
         fn synthesize_getitem_overload_signature<'db>(
             index_annotation: Type<'db>,
             return_annotation: Type<'db>,
@@ -1942,28 +2005,19 @@ impl<'db> ClassType<'db> {
             Signature::new(parameters, return_annotation)
         }
 
-        let (class_literal, specialization) = match self {
-            Self::NonGeneric(ClassLiteral::Dynamic(dynamic)) => {
-                return dynamic.own_class_member(db, name);
-            }
-            Self::NonGeneric(ClassLiteral::DynamicNamedTuple(namedtuple)) => {
-                return namedtuple.own_class_member(db, name);
-            }
-            Self::NonGeneric(ClassLiteral::DynamicTypedDict(typeddict)) => {
-                return typeddict.own_class_member(db, name);
-            }
-            Self::NonGeneric(ClassLiteral::DynamicEnum(enum_lit)) => {
-                return enum_lit.own_class_member(db, name);
-            }
-            Self::NonGeneric(ClassLiteral::Static(class)) => (class, None),
-            Self::Generic(generic) => (generic.origin(db), Some(generic.specialization(db))),
-        };
-
+        let specialization = self.specialization(db);
         let fallback_member_lookup = || {
             let specialization = specialization
                 .map(|specialization| specialization.tuple_runtime_element_specialization(db));
             class_literal
-                .own_class_member(db, env, inherited_generic_context, specialization, name)
+                .own_class_member_in(
+                    db,
+                    env,
+                    inherited_generic_context,
+                    specialization,
+                    name,
+                    namespace,
+                )
                 .map_type(|ty| ty.apply_optional_owner_specialization_to_member(db, specialization))
         };
 
@@ -2997,6 +3051,7 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
             Err(LookupError::Undefined(TypeQualifiers::empty()));
         let mut pending_augmented_bindings = Vec::new();
 
+        let probe = NameProbe::new(name);
         for superclass in self.mro_iter {
             match superclass {
                 ClassBase::Generic | ClassBase::Protocol => {
@@ -3013,16 +3068,21 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
                     dynamic_type.get_or_insert(Type::from(superclass));
                 }
                 ClassBase::Class(class) => {
-                    if let Some(literal) = class.static_class_literal(db)
-                        && (policy.excludes_mro_base(db, literal, is_self_object)
-                            || !literal.class_namespace(db).may_have_class_member(name))
-                    {
+                    if policy.excludes_mro_base(db, class, is_self_object) {
                         continue;
                     }
+                    let Some(member) = class.lookup_own_class_member(
+                        db,
+                        &self.env,
+                        inherited_generic_context,
+                        probe,
+                    ) else {
+                        continue;
+                    };
 
                     let implicit = class.member_with_augmented_bindings(
                         db,
-                        class.own_class_member(db, &self.env, inherited_generic_context, name),
+                        member,
                         name,
                         MethodDecorator::ClassMethod,
                     );
@@ -3097,6 +3157,7 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
         let mut provenance = Provenance::Unknown;
         let mut pending_augmented_bindings = Vec::new();
 
+        let probe = NameProbe::new(name);
         for superclass in self.mro_iter {
             match superclass {
                 ClassBase::Generic | ClassBase::Protocol => {
@@ -3112,9 +3173,9 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
                     // A pending augmented assignment can read the class-body
                     // default even when the base has no instance member.
                     if pending_augmented_bindings.is_empty()
-                        && class.static_class_literal(db).is_some_and(|literal| {
-                            !literal.member_sources(db).names.may_contain(name)
-                        })
+                        && class
+                            .static_class_literal(db)
+                            .is_some_and(|literal| !literal.member_sources(db).names.matches(probe))
                     {
                         continue;
                     }
@@ -3197,20 +3258,15 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
                     }
 
                     if !pending_augmented_bindings.is_empty()
-                        && let class_member @ Member {
-                            inner:
-                                PlaceAndQualifiers {
-                                    place:
-                                        Place::Defined(DefinedPlace {
-                                            ty: class_member_ty,
-                                            origin,
-                                            definedness: class_member_definedness,
-                                            provenance: class_member_provenance,
-                                            ..
-                                        }),
-                                    ..
-                                },
-                        } = class.own_class_member(db, &self.env, None, name)
+                        && let Some(class_member) =
+                            class.lookup_own_class_member(db, &self.env, None, probe)
+                        && let Place::Defined(DefinedPlace {
+                            ty: class_member_ty,
+                            origin,
+                            definedness: class_member_definedness,
+                            provenance: class_member_provenance,
+                            ..
+                        }) = class_member.inner.place
                     {
                         if !class_member_ty.is_definitely_non_data_descriptor(db, &self.env) {
                             pending_augmented_bindings.clear();
