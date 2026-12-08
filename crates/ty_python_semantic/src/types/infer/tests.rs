@@ -1543,7 +1543,7 @@ class Exit:
         raise ValueError
 dict = Exit
 "#;
-    db.write_file("/src/dependency.py", &format!("{shadow}{source}"))?;
+    db.write_file("/src/dependency.py", format!("{shadow}{source}"))?;
     assert_eq!(
         global_symbol(&db, main, "answer").place.expect_type(),
         Type::Never
