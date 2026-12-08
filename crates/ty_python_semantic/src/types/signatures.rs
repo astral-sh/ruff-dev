@@ -2993,13 +2993,24 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 return goal.when_all(
                     db,
                     self.constraints,
-                    target_overloads.iter(),
-                    |target_signature| {
-                        self.check_callable_signature_pair_inner(
-                            db,
-                            source_overloads,
-                            std::slice::from_ref(target_signature),
-                        )
+                    target_overloads.iter().enumerate(),
+                    |(index, target_signature)| {
+                        let target = std::slice::from_ref(target_signature);
+                        // Substituting a type variable in a captured ParamSpec can change just
+                        // one of its overloads. For each unchanged signature, try its counterpart
+                        // first. An unconditional match satisfies the disjunction on its own.
+                        if target_signature.is_paramspec_value()
+                            && source_overloads.len() == target_overloads.len()
+                            && source_overloads[index] == *target_signature
+                        {
+                            let when = self.without_context_collection(|| {
+                                self.check_callable_signature_pair_inner(db, target, target)
+                            });
+                            if when.is_trivially_always_satisfied() {
+                                return when;
+                            }
+                        }
+                        self.check_callable_signature_pair_inner(db, source_overloads, target)
                     },
                 );
             }

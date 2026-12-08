@@ -1871,32 +1871,42 @@ def apply[F, R](transform: Callable[[F], F | R], fn: F) -> F | R:
 apply(run, lambda *args, **kwargs: 1)  # ok
 ```
 
-### Forwarding overloaded callbacks with generic return types
+### Result types of captured overloads
 
-Each overload binds its own type parameter. Capturing the parameter lists together must still
-enforce the bounds and the keyword parameter of each overload.
+A string result constrains the element type of the iterable accepted by the first overload. The
+requirement can come from a declared bound or a second callback.
 
-```py
-from typing import Callable, Literal, overload
-
-type Mode = str | int
+```pyi
+from collections.abc import Callable, Iterable
+from typing import overload
 
 @overload
-def get[T: int](value: T, tag: Literal[0], /, *, mode: Mode = ...) -> T: ...
+def first[T: (str, bytes)](items: Iterable[T], /) -> T: ...
 @overload
-def get[S: str](value: S, tag: Literal[1], /, *, mode: Mode = ...) -> S: ...
-def get(value, tag, /, *, mode=0):
-    return value
+def first[T: (str, bytes)](left: T, right: T, /) -> T: ...
+def encode[**P, S: str](f: Callable[P, S], /, *args: P.args, **kwargs: P.kwargs) -> bytes: ...
+def wrap[**P, R](f: Callable[P, R], observe: Callable[[R], object]) -> Callable[P, R]: ...
 
-def invoke[**P, R](f: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
-    return f(*args, **kwargs)
+encode(first, ["ok"])
+encode(first, [b"x"])  # error: [invalid-argument-type]
 
-def check(n: int, s: str):
-    number: int | str = invoke(get, n, 0, mode="check")
-    text: int | str = invoke(get, s, 1)
-    invoke(get, n, 1)  # error: [invalid-argument-type]
-    invoke(get, s, 1, mode=b"bad")  # error: [invalid-argument-type]
-    invalid: bytes = invoke(get, n, 0)  # error: [invalid-assignment]
+wrapped = wrap(first, str.encode)
+wrapped(["ok"])
+wrapped([b"x"])  # error: [invalid-argument-type]
+```
+
+An observer that accepts any integer also accepts the precise result of the one-argument overload.
+
+```pyi
+type Flag = bool
+
+@overload
+def echo[V: (int, bool)](value: V, flag: Flag) -> V: ...
+@overload
+def echo[U: int](value: U) -> U: ...
+def log(value: int) -> None: ...
+
+reveal_type(wrap(echo, log)(True))  # revealed: Literal[True]
 ```
 
 ### A fixed type variable in the callback's parameter and return types
