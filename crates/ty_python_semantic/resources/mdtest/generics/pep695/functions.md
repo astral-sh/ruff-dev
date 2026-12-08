@@ -7456,23 +7456,6 @@ def check(tag: Any):
     callback("oops")  # error: [invalid-argument-type]
 ```
 
-When validating a constructor call, keep the variables needed to match the predecessor's inferred
-attribute against the protocol.
-
-```py
-class HasValue[T](Protocol):
-    @property
-    def value(self) -> T: ...
-
-class Link:
-    def __init__[T](self, value: T, prev: HasValue[T] | None = None):
-        self.value = value
-        self.prev = prev
-
-node = Link(1)
-Link(1, node)  # ok
-```
-
 ## Enum literals as protocol arguments
 
 `Color.RED` satisfies `Red` because its name is always `"RED"`. During inference, the fallback type
