@@ -9825,69 +9825,14 @@ impl<'db> Binding<'db> {
             .ok()
     }
 
-    /// Whether this parameter can provide only instance, dynamic, or bottom types as context.
-    ///
-    /// Specializing `Sequence[T]` can change its element type, but the result is still an
-    /// instance. A bare `T` might become a literal, a callable or a type form instead.
-    pub(crate) fn provides_instance_context(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        binding: &CallableBinding<'db>,
-        argument_index: usize,
-    ) -> bool {
-        fn is_instance(ty: Type<'_>) -> bool {
-            matches!(
-                ty,
-                Type::NominalInstance(_)
-                    | Type::ProtocolInstance(_)
-                    | Type::Dynamic(_)
-                    | Type::Never
-            )
-        }
-
-        #[salsa::tracked(returns(copy), cycle_result = |_, _, _| false, heap_size = ruff_memory_usage::heap_size)]
-        fn is_instance_union<'db>(db: &'db dyn Db, union: UnionType<'db>) -> bool {
-            let mut result = true;
-            union.for_each_expanded_element(db, |ty| result &= is_instance(ty));
-            result
-        }
-
-        let Some(matched) = self.matched_argument_for_call_argument(binding, argument_index) else {
-            return true;
-        };
-        let [matched] = matched.parameters.as_slice() else {
-            return true;
-        };
-        let parameter = &self.signature.parameters()[matched.index];
-        if parameter.has_starred_annotation() {
-            return false;
-        }
-        let Some(mut ty) = matched
-            .expected_type
-            .or_else(|| parameter.argument_context_type())
-        else {
-            return true;
-        };
-        // As in `argument_type_context`, a bare bounded type variable supplies its upper bound.
-        if let Type::TypeVar(var) = ty
-            && !var.is_paramspec(db)
-            && let Some(bound) = var.typevar(db).upper_bound(db, env)
-        {
-            ty = bound;
-        }
-
-        match ty.resolve_type_alias(db) {
-            Type::Union(union) if union.has_aliases(db) => is_instance_union(db, union),
-            Type::Union(union) => union.elements(db).iter().copied().all(is_instance),
-            ty => is_instance(ty),
-        }
-    }
-
     /// Returns the type context to use for bidirectional inference of a source call argument.
     ///
     /// Request the shared argument specialization only when this parameter needs it. Unmatched
     /// arguments and parameters that use their type variable's upper bound do not need one.
+    ///
+    /// `needs_context` may reject an ordinary parameter type if no specialization of
+    /// that type can affect inference of the argument. Keep the original annotation as
+    /// the lookup key even when the argument needs no expected type.
     ///
     /// This method also handles `ParamSpec` forwarding, where a wrapper argument receives context
     /// from the wrapped callable's parameter.
@@ -9908,6 +9853,7 @@ impl<'db> Binding<'db> {
         argument_index: usize,
         call_expression_tcx: TypeContext<'db>,
         cache: &ArgumentContextCache<'db>,
+        needs_context: impl FnOnce(Type<'db>) -> bool,
     ) -> Option<ArgumentTypeContext<'db>> {
         let argument_matches = self.matched_argument_for_call_argument(binding, argument_index)?;
         let [matched_parameter] = argument_matches.parameters.as_slice() else {
@@ -9950,6 +9896,13 @@ impl<'db> Binding<'db> {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
                 TypeContext::new(Some(bound), TypeContextKind::Validity),
+            ));
+        }
+
+        if !needs_context(parameter_type) {
+            return Some(ArgumentTypeContext::standard(
+                original_parameter_type,
+                TypeContext::default(),
             ));
         }
 

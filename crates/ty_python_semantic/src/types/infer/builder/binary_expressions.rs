@@ -250,21 +250,6 @@ impl<'db> BinaryInferenceState<'db> {
     }
 }
 
-/// Classify the operands that receive a binary expression's expected type.
-pub(super) fn operand_accepts_context(expr: &ast::Expr) -> bool {
-    matches!(
-        expr,
-        ast::Expr::List(_)
-            | ast::Expr::Tuple(_)
-            | ast::Expr::Set(_)
-            | ast::Expr::Dict(_)
-            | ast::Expr::ListComp(_)
-            | ast::Expr::SetComp(_)
-            | ast::Expr::DictComp(_)
-            | ast::Expr::BinOp(_)
-    )
-}
-
 impl<'db> TypeInferenceBuilder<'db, '_> {
     pub(super) fn infer_binary_expression(
         &mut self,
@@ -367,10 +352,17 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // TODO: When we support passing `tcx` through generic method calls, we can remove this
         // special case and handle the relevant dunder method instead.
         let operand_tcx = |expr: &ast::Expr| -> TypeContext<'db> {
-            if operand_accepts_context(expr) {
-                tcx
-            } else {
-                TypeContext::default()
+            match expr {
+                ast::Expr::List(_)
+                | ast::Expr::Tuple(_)
+                | ast::Expr::Set(_)
+                | ast::Expr::Dict(_)
+                | ast::Expr::ListComp(_)
+                | ast::Expr::SetComp(_)
+                | ast::Expr::DictComp(_) => tcx,
+                // Also pass `tcx` to nested binary expressions.
+                ast::Expr::BinOp(_) => tcx,
+                _ => TypeContext::default(),
             }
         };
 

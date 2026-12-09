@@ -2985,9 +2985,10 @@ reveal_type(result)  # revealed: int
 choose(reveal_type(first()), "x")  # revealed: Never
 ```
 
-## Value arguments to generic overloads
+## Names passed to generic overloads
 
-Even when the arguments already have types, each overload must solve for its own type variables.
+The type of a name can constrain a sibling argument even when the name itself needs no expected
+type.
 
 ```toml
 [environment]
@@ -2995,7 +2996,7 @@ python-version = "3.12"
 ```
 
 ```py
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import overload
 
 class Box[T]:
@@ -3005,23 +3006,15 @@ type Items[T] = Box[T] | Sequence[T]
 type Source[T] = Items[T] | None
 
 @overload
-def pick[T](x: Source[T], y: Source[T], **options: str) -> T: ...
+def pick[T](x: Source[T], y: Source[T]) -> T: ...
 @overload
-def pick(x: int, y: int, **options: str) -> int: ...
-def pick(x, y, **options): ...
-def _(a: Box[str], b: Sequence[str], i: int, xs: list[int]):
-    options: dict[str, str] = {"method": "linear"}
-    reveal_type(pick(a, b, **options))  # revealed: str
-    reveal_type(pick(a, b))  # revealed: str
-    reveal_type(pick(i + 1, xs[i]))  # revealed: int
-    reveal_type(pick(a, []))  # revealed: str
-    pick(a, i)  # error: [no-matching-overload]
-```
-
-The inferred type of one argument can still determine the parameter type of a sibling lambda.
-
-```py
-from collections.abc import Callable
+def pick(x: int, y: int) -> int: ...
+def pick(x, y): ...
+def _(left: Box[str], right: Box[Sequence[str]], i: int):
+    reveal_type(pick(left, right.value))  # revealed: str
+    reveal_type(pick(*(left,), right.value))  # revealed: str
+    reveal_type(pick(left, []))  # revealed: str
+    pick(left, i)  # error: [no-matching-overload]
 
 @overload
 def visit[T](values: Source[T], fn: Callable[[T], T]) -> T: ...
@@ -3032,18 +3025,24 @@ def _(values: Box[int]):
     reveal_type(visit(values, lambda n: n + 1))  # revealed: int
 ```
 
-A parameter that expects a type form can change the interpretation of a string literal.
+The same name can be a type expression for one overload and an ordinary value for another. This also
+applies when an alias hides the type form inside a union.
 
 ```py
+from typing import Literal
 from typing_extensions import TypeForm
 
+type Form[T] = TypeForm[T] | None
+type Target[T] = Form[T] | int
+
 @overload
-def read[T](target: TypeForm[T], x: Source[T]) -> T: ...
+def read(target: object, as_type: Literal[False]) -> int: ...
 @overload
-def read(target: int, x: int) -> int: ...
-def read(target, x): ...
-def _(x: Box[str]):
-    reveal_type(read("str", x))  # revealed: str
+def read[T](target: Target[T], as_type: Literal[True]) -> T: ...
+def read(target, as_type): ...
+def _():
+    reveal_type(read(str, False))  # revealed: int
+    reveal_type(read(str, True))  # revealed: str
 ```
 
 ## Bidirectional Type Inference
