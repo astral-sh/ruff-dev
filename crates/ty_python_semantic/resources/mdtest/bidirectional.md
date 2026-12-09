@@ -604,6 +604,24 @@ x3: list[A] | str = [reveal_type({"value": 1})]  # revealed: A
 reveal_type(x3)  # revealed: list[A]
 ```
 
+If the first callback rules out a list specialization, we still infer the later callbacks against
+the matching specialization.
+
+```py
+callbacks: list[Callable[[str, str], object]] | list[Callable[[int], object]] = [
+    lambda x: x,
+    lambda y: reveal_type(y),  # revealed: int
+]
+reveal_type(callbacks)  # revealed: list[(int, /) -> object]
+```
+
+If no list specialization fits, we infer every element to report the mismatch.
+
+```py
+# error: [invalid-assignment] "Object of type `list[int | str]` is not assignable to `list[int] | list[str] | None`"
+mixed: list[int] | list[str] | None = [1, "x", reveal_type(0)]  # revealed: Literal[0]
+```
+
 When a literal instead produces multiple valid specializations, diagnostics fall back to the types
 inferred without type context.
 

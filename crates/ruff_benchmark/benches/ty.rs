@@ -1982,6 +1982,24 @@ fn benchmark_dict_literal_union_context(criterion: &mut Criterion) {
     );
 }
 
+/// Like Toolz's signature registry, each table contributes a union of lists of callbacks.
+/// The lambdas accept different keyword arguments, so most list specializations don't fit.
+fn benchmark_list_of_callbacks_union_context(criterion: &mut Criterion) {
+    let mut code = String::from("registry = {}\n");
+    for table in ["first", "second"] {
+        writeln!(code, "registry['{table}'] = dict(").unwrap();
+        for i in 0..16 {
+            writeln!(code, "    op_{i}=[lambda {table}_{i}: None],").unwrap();
+        }
+        writeln!(code, ")").unwrap();
+    }
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[list_of_callbacks_union_context]",
+        &code,
+    );
+}
+
 /// Measure the cost of validating many subclasses of a wide `TypedDict`.
 fn benchmark_typed_dict_shared_base(criterion: &mut Criterion) {
     const SUBCLASSES: usize = 200;
@@ -3918,6 +3936,7 @@ criterion_group!(
     benchmark_vararg_parameter_type_accumulation,
     benchmark_typed_dict_get_large_literal_union,
     benchmark_dict_literal_union_context,
+    benchmark_list_of_callbacks_union_context,
     benchmark_typed_dict_shared_base,
     benchmark_typed_dict_union_assignability,
     benchmark_very_large_tuple,
