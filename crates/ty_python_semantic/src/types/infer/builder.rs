@@ -47,7 +47,8 @@ use crate::place_load::{
     ResolvedPlaceLoadSource,
 };
 use crate::reachability::{
-    ReachabilityEvaluationCache, evaluate_reachability_with_cache, is_end_of_scope_reachable,
+    ReachabilityEvaluationCache, binding_reachability, evaluate_reachability_with_cache,
+    is_end_of_scope_reachable, is_unconstrained,
 };
 use crate::types::abstract_methods::{AbstractMethods, decorator_preserves_concreteness};
 use crate::types::add_inferred_python_version_hint_to_diagnostic;
@@ -14120,6 +14121,97 @@ struct AddBinding<'db, 'ast> {
 }
 
 impl<'db, 'ast> AddBinding<'db, 'ast> {
+    /// Widen a loop counter if its update extends the loop header's literal union.
+    ///
+    /// No finite nonempty set of integers is closed under adding a nonzero constant.
+    /// If the result feeds back into the update without narrowing, the union will
+    /// keep growing until we reach the recursive literal limit and infer `int`.
+    fn widened_integer_counter(
+        &self,
+        builder: &TypeInferenceBuilder<'db, 'ast>,
+        inferred: Type<'db>,
+    ) -> Option<Type<'db>> {
+        let values = inferred.as_union()?;
+        let db = builder.db();
+        if !values.recursively_defined(db).is_yes() {
+            return None;
+        }
+        let current = values.elements(db);
+        if !current.iter().all(Type::is_int_literal) {
+            return None;
+        }
+
+        // A declaration can restrict the values by overriding invalid assignments.
+        if !self.is_local
+            || self
+                .type_context
+                .expected_type()
+                .is_some_and(|ty| !ty.is_instance_of(db, KnownClass::Int))
+        {
+            return None;
+        }
+
+        let (input, op, step) = match self.binding.kind(db) {
+            DefinitionKind::AugmentedAssignment(stmt) => {
+                let stmt = stmt.node(builder.module());
+                (&*stmt.target, stmt.op, &*stmt.value)
+            }
+            DefinitionKind::Assignment(stmt) => {
+                let expr = stmt.value(builder.module()).as_bin_op_expr()?;
+                (&*expr.left, expr.op, &*expr.right)
+            }
+            _ => return None,
+        };
+        let input = input.as_name_expr()?;
+        let ast::Number::Int(step) = &step.as_number_literal_expr()?.value else {
+            return None;
+        };
+        if !matches!(op, ast::Operator::Add | ast::Operator::Sub) || step.as_i64()? == 0 {
+            return None;
+        }
+
+        // Only the initial binding and the loop header may reach the update.
+        let place = self.binding.place(db);
+        let use_def = builder.index.use_def_map(db, self.binding.file_scope(db));
+        let (initial, source) = use_def
+            .bindings_at_use(input.scoped_use_id(db, builder.program_file()))
+            .collect_tuple()?;
+        let header = source.binding.definition()?;
+        if !header.kind(db).is_loop_header() || header.place(db) != place {
+            return None;
+        }
+
+        // Starting from one integer, a growing loop-header union implies that
+        // the update has already fed back into itself.
+        if !binding_type(db, initial.binding.definition()?).is_int_literal() {
+            return None;
+        }
+        let previous = binding_type(db, header).as_union()?.elements(db);
+        if current.len() <= previous.len() || !current.starts_with(previous) {
+            return None;
+        }
+        let reachability = loop_header_reachability(db, header);
+        let update = reachability.reachable_bindings.iter().exactly_one().ok()?;
+        if update.definition != self.binding
+            || binding_reachability(db, use_def, &source).is_always_false()
+        {
+            return None;
+        }
+
+        let paths = [
+            source.narrowing_constraint.constraint(),
+            update.narrowing_constraint,
+        ];
+        if use_def.may_narrow(place)
+            && !paths
+                .into_iter()
+                .all(|path| is_unconstrained(db, header.scope(db), place, path, inferred))
+        {
+            return None;
+        }
+        Some(KnownClass::Int.to_instance(db, builder.program_environment()))
+    }
+
     fn insert(
         self,
         builder: &mut TypeInferenceBuilder<'db, 'ast>,
@@ -14129,7 +14221,9 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
         let declared_ty = self.type_context.expected_type();
         let db = builder.db();
 
-        let mut bound_ty = inferred_ty;
+        let mut bound_ty = self
+            .widened_integer_counter(builder, inferred_ty)
+            .unwrap_or(inferred_ty);
 
         if self.qualifiers.contains(TypeQualifiers::FINAL) {
             let file_scope_id = self.binding.file_scope(db);
