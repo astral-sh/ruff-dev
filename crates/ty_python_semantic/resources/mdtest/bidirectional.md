@@ -604,8 +604,8 @@ x3: list[A] | str = [reveal_type({"value": 1})]  # revealed: A
 reveal_type(x3)  # revealed: list[A]
 ```
 
-If the first callback rules out a list specialization, we still infer the later callbacks against
-the matching specialization.
+If an element rules out a specialization, later elements still get the context of the matching
+specialization. In a dictionary, a key can determine the context for its value.
 
 ```py
 callbacks: list[Callable[[str, str], object]] | list[Callable[[int], object]] = [
@@ -613,13 +613,39 @@ callbacks: list[Callable[[str, str], object]] | list[Callable[[int], object]] = 
     lambda y: reveal_type(y),  # revealed: int
 ]
 reveal_type(callbacks)  # revealed: list[(int, /) -> object]
+
+names: set[int] | set[str] = {"a", "b"}
+reveal_type(names)  # revealed: set[str]
+
+by_key: dict[str, Callable[[str], object]] | dict[int, Callable[[int], object]] = {
+    1: lambda value: reveal_type(value),  # revealed: int
+}
+reveal_type(by_key)  # revealed: dict[int, (int, /) -> object]
 ```
 
-If no list specialization fits, we infer every element to report the mismatch.
+If no specialization fits, we infer every element to report the mismatch.
 
 ```py
 # error: [invalid-assignment] "Object of type `list[int | str]` is not assignable to `list[int] | list[str] | None`"
 mixed: list[int] | list[str] | None = [1, "x", reveal_type(0)]  # revealed: Literal[0]
+
+# error: [invalid-assignment] "Object of type `dict[str, int | str]` is not assignable to `dict[str, int] | dict[str, str] | None`"
+by_value: dict[str, int] | dict[str, str] | None = {"a": 1, "b": "x", "c": reveal_type(0)}  # revealed: Literal[0]
+```
+
+Even if multiple dictionary specializations remain, an unpacked mapping receives the union with
+unrelated members removed.
+
+```py
+def default[T]() -> T:
+    raise NotImplementedError
+
+# error: [invalid-assignment]
+merged: dict[int, int] | dict[str, str] | None = {
+    1: 1,
+    "a": "b",
+    **reveal_type(default()),  # revealed: dict[int, int] | dict[str, str]
+}
 ```
 
 When a literal instead produces multiple valid specializations, diagnostics fall back to the types

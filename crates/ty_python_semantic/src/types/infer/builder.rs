@@ -8483,16 +8483,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             LazyCell::new(|| Type::instance(db, env, class.identity_specialization(db)));
         let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
 
+        // An unpacked mapping receives the whole filtered context. It also contributes
+        // constraints even if it fits the context, to preserve gradual types such as `Any`.
+        let has_dict_unpack = collection_class == KnownClass::Dict
+            && elts
+                .iter()
+                .any(|elts| matches!(elts.as_slice(), [None, Some(_)]));
+
         // Remove union elements that are unrelated to the collection type.
         //
         // For example, we only want the `list[int]` from `annotation: list[int] | None` if
         // `collection_ty` is `list`.
         let tcx = tcx.map(|annotation| {
-            // With a simple type parameter, a bare `list` means `list[Unknown]`, which
-            // overlaps every specialization of `list`. If two survive filtering, the
-            // result is still a union and can't supply an element context below.
-            if collection_class == KnownClass::List
-                && let Type::Union(union) = annotation
+            // For simple type parameters, the unspecialized collection has `Unknown`
+            // arguments and overlaps every specialization of its class. If two survive
+            // filtering, the result is still a union and can't supply an element context.
+            if let Type::Union(union) = annotation
+                && !has_dict_unpack
                 && !union.has_aliases(db)
                 && elt_tys.clone().all(|var| var.typevar(db).is_simple(db))
                 && union
@@ -8636,14 +8643,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             (elt_tcx_constraints, elt_tcx_variance)
         };
 
-        // Dictionary unpacking always contributes constraints on the inferred key and value types,
-        // even when the unpacked mapping is assignable to the context. Keep it on the general path
-        // so gradual types such as `Any` are preserved.
-        let has_dict_unpack = collection_class == KnownClass::Dict
-            && elts
-                .iter()
-                .any(|elts| matches!(elts.as_slice(), [None, Some(_)]));
-
         let mut pre_inferred_elt_tys = None;
 
         // Avoid projecting and solving a constraint set when contextual inference has already
@@ -8690,16 +8689,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     inferred_elt_tys[i] = Some(inferred_elt_ty);
 
                     if !inferred_elt_ty.is_assignable_to(db, env, elt_tcx) {
-                        // Both the initial solve and the retry would use the promoted element
-                        // as a lower bound. If it still doesn't fit the original, invariant
-                        // `T` in `list[T]`, neither solve can produce a match. Unpacking and
-                        // partially specialized hints need the full inference.
-                        if collection_class == KnownClass::List
+                        // Both solves use the promoted element as a lower bound. If it
+                        // still doesn't fit the candidate's invariant type argument, neither
+                        // solve can produce a match. This requires the original specialization,
+                        // since a partially specialized context can omit valid alternatives.
+                        if let Some(candidate) = candidate
                             && !elt.is_starred_expr()
-                            && let Some(candidate) = candidate
                             && candidate.generic_context(db) == generic_context
                             && candidate.materialization_kind(db).is_none()
-                            && candidate.types(db) == [elt_tcx]
+                            && candidate.types(db) == specialization
                             && elt_tys
                                 .clone()
                                 .all(|var| var.variance(db) == TypeVarVariance::Invariant)
