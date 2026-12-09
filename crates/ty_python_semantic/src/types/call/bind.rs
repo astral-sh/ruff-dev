@@ -6636,6 +6636,17 @@ struct GenericArguments<'db> {
     relations: Box<[(Type<'db>, Type<'db>)]>,
 }
 
+/// Specialization errors shared by calls with the same inference inputs.
+/// A relation index identifies an argument error in the filtered list of inputs.
+/// Errors for the combined constraints have no relation index.
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+struct GenericErrors<'db> {
+    #[returns(deref)]
+    errors: Box<[(Option<usize>, SpecializationError<'db>)]>,
+}
+
+impl get_size2::GetSize for GenericErrors<'_> {}
+
 /// What two calls with the same generic inference inputs can share.
 /// Argument validation and diagnostics still belong to each call site.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
@@ -6643,13 +6654,13 @@ enum GenericSolution<'db> {
     /// The expected return type was incompatible. Retry with just argument evidence.
     Retry,
     /// A single specialization determines the return type independently of the arguments.
-    Merged(TypeVarInference<'db>, Type<'db>),
+    Merged(TypeVarInference<'db>, Type<'db>, Option<GenericErrors<'db>>),
     /// The caller must check its own arguments to choose between correlated alternatives.
     Alternatives(TypeVarInference<'db>, Option<(Type<'db>, Type<'db>)>),
 }
 
-/// Solve the location-independent part of a generic call. A cycle or an error that
-/// needs an argument location falls back to inference with the original arguments.
+/// Solve the location-independent part of a generic call, including the partial
+/// specialization we recover when the arguments are inconsistent.
 #[salsa::tracked(
     returns(copy),
     cycle_result=|_, _, _| None,
@@ -6664,8 +6675,11 @@ fn infer_generic_arguments<'db>(
     let constraints = &ConstraintSetBuilder::new();
     let mut builder = SpecializationBuilder::new(db, env, constraints, context);
     let relations = arguments.relations(db);
-    for &(formal, actual) in relations {
-        builder.infer(formal, actual).ok()?;
+    let mut errors = Vec::new();
+    for (index, &(formal, actual)) in relations.iter().enumerate() {
+        if let Err(error) = builder.infer(formal, actual) {
+            errors.push((Some(index), error));
+        }
     }
     let return_ty = arguments.return_ty(db);
     let tcx = arguments.tcx(db);
@@ -6697,17 +6711,18 @@ fn infer_generic_arguments<'db>(
     let inference = match builder.build_inference_with(report, choose) {
         Ok(inference) => inference,
         Err(_) if return_context.is_some() => return Some(GenericSolution::Retry),
-        // Even if the constraints are unsatisfiable, the arguments can yield a
-        // partial specialization. With no solver errors there are no locations to recover.
-        Err(errors) if errors.is_empty() => {
+        Err(failures) => {
+            errors.extend(failures.into_iter().map(|error| (None, error)));
             builder.build_diagnostic_inference_with(relations.iter().copied(), choose)
         }
-        Err(_) => return None,
     };
     if matches!(
         inference.solutions(db),
         TypeVarInferenceSolutions::Alternatives(_)
     ) {
+        if !errors.is_empty() {
+            return None;
+        }
         return Some(GenericSolution::Alternatives(inference, return_context));
     }
 
@@ -6721,7 +6736,9 @@ fn infer_generic_arguments<'db>(
         false,
         return_context,
     ) {
-        Some(GenericSolution::Merged(inference, selected))
+        let errors =
+            (!errors.is_empty()).then(|| GenericErrors::new(db, errors.into_boxed_slice()));
+        Some(GenericSolution::Merged(inference, selected, errors))
     } else {
         Some(GenericSolution::Retry)
     }
@@ -7586,19 +7603,8 @@ impl<'db> CallInference<'_, 'db> {
                 .variadic()
                 .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
         {
-            // Equal types need no inference and assignability is reflexive in recovery.
-            // Concrete values passed to an untyped parameter cannot constrain a variable.
-            // Keep type variables, aliases and compound types, which can add evidence.
             let relations: SmallVec<[_; 4]> = self
-                .argument_relations()
-                .filter(|r| {
-                    r.declared_type != r.argument_type
-                        && !(matches!(r.declared_type, Type::Dynamic(_))
-                            && matches!(
-                                r.argument_type,
-                                Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)
-                            ))
-                })
+                .inference_inputs()
                 .map(|r| (r.declared_type, r.argument_type))
                 .collect();
             let context = self.call_expression_tcx;
@@ -7625,12 +7631,20 @@ impl<'db> CallInference<'_, 'db> {
                     tcx,
                     relations.as_slice(),
                 );
+                let mut errors = Vec::new();
                 let (inference, return_ty, arguments_validated) =
                     match infer_generic_arguments(db, arguments) {
-                        // Resolve cycles and errors requiring argument locations in the caller.
+                        // Cycles and errors with correlated alternatives require the original call.
                         None => break,
                         Some(GenericSolution::Retry) => continue,
-                        Some(GenericSolution::Merged(inference, selected)) => {
+                        Some(GenericSolution::Merged(inference, selected, failures)) => {
+                            if let Some(failures) = failures {
+                                self.restore_inference_errors(
+                                    failures,
+                                    &mut errors,
+                                    &mut constraint_set_errors,
+                                );
+                            }
                             (inference, selected, false)
                         }
                         Some(GenericSolution::Alternatives(inference, context)) => {
@@ -7646,7 +7660,7 @@ impl<'db> CallInference<'_, 'db> {
                     return_ty,
                     arguments_validated,
                     ignored_declared_constraints: attempt > 0,
-                    errors: Vec::new(),
+                    errors,
                     constraint_set_errors,
                 };
             }
@@ -8141,22 +8155,7 @@ impl<'db> CallInference<'_, 'db> {
         ) -> Option<PathBoundSolution<'db>>,
     ) -> TypeVarInference<'db> {
         for error in errors {
-            // Report at-most one failure per type variable to avoid redundant diagnostics.
-            if specialization_errors.iter().any(|existing| {
-                matches!(
-                    existing,
-                    BindingError::SpecializationError { error: existing, .. }
-                        if existing.bound_typevar() == error.bound_typevar()
-                )
-            }) {
-                continue;
-            }
-
-            specialization_errors.push(BindingError::SpecializationError {
-                error,
-                argument_index: None,
-                argument: None,
-            });
+            Self::report_solver_error(error, specialization_errors);
         }
 
         builder.build_diagnostic_inference_with(
@@ -8431,6 +8430,87 @@ impl<'db> CallInference<'_, 'db> {
         ))
     }
 
+    /// Iterates over the argument relations in the order used by [`GenericArguments`].
+    fn inference_inputs(&self) -> impl Iterator<Item = ArgumentRelation<'db>> + '_ {
+        // Equal types need no inference and assignability is reflexive in recovery.
+        // Concrete values passed to an untyped parameter cannot constrain a variable.
+        // Keep type variables, aliases and compound types, which can add evidence.
+        self.argument_relations().filter(|r| {
+            r.declared_type != r.argument_type
+                && !(matches!(r.declared_type, Type::Dynamic(_))
+                    && matches!(
+                        r.argument_type,
+                        Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)
+                    ))
+        })
+    }
+
+    /// Associate each cached failure with this call's receiver, arguments and parameters.
+    fn restore_inference_errors(
+        &self,
+        failures: GenericErrors<'db>,
+        errors: &mut Vec<BindingError<'db>>,
+        constraint_set_errors: &mut [bool],
+    ) {
+        let mut inputs = self.inference_inputs().enumerate();
+        for (index, error) in failures.errors(self.db) {
+            if let Some(index) = index {
+                // Argument errors follow the order of the input relations. One unpacked
+                // argument can supply several inputs, and a synthetic receiver has no
+                // source argument index.
+                let (_, relation) = inputs
+                    .find(|(i, _)| i == index)
+                    .expect("argument errors refer to input relations in order");
+                self.report_argument_error(relation, error.clone(), errors, constraint_set_errors);
+            } else {
+                Self::report_solver_error(error.clone(), errors);
+            }
+        }
+    }
+
+    fn report_argument_error(
+        &self,
+        relation: ArgumentRelation<'db>,
+        error: SpecializationError<'db>,
+        specialization_errors: &mut Vec<BindingError<'db>>,
+        constraint_set_errors: &mut [bool],
+    ) {
+        constraint_set_errors[relation.argument_index] = true;
+        specialization_errors.push(BindingError::SpecializationError {
+            error,
+            argument_index: relation.adjusted_argument_index,
+            argument: Some(SpecializationErrorContext {
+                parameter_definition: self.signature.parameters()[relation.matched_parameter.index]
+                    .definition(),
+                provenance: relation.matched_parameter.provenance,
+                expected_ty: relation.declared_type,
+                provided_ty: Some(relation.argument_type),
+            }),
+        });
+    }
+
+    fn report_solver_error(
+        error: SpecializationError<'db>,
+        specialization_errors: &mut Vec<BindingError<'db>>,
+    ) {
+        // Report at most one failure per type variable to avoid redundant diagnostics.
+        if specialization_errors.iter().any(|existing| {
+            matches!(
+                existing,
+                BindingError::SpecializationError { error: existing, .. }
+                    if existing.bound_typevar() == error.bound_typevar()
+            )
+        }) {
+            return;
+        }
+
+        specialization_errors.push(BindingError::SpecializationError {
+            error,
+            argument_index: None,
+            argument: None,
+        });
+    }
+
     fn infer_argument_constraints<'c>(
         &self,
         builder: &mut SpecializationBuilder<'db, 'c>,
@@ -8450,19 +8530,12 @@ impl<'db> CallInference<'_, 'db> {
             }
 
             if let Err(error) = builder.infer(relation.declared_type, relation.argument_type) {
-                constraint_set_errors[relation.argument_index] = true;
-                specialization_errors.push(BindingError::SpecializationError {
+                self.report_argument_error(
+                    relation,
                     error,
-                    argument_index: relation.adjusted_argument_index,
-                    argument: Some(SpecializationErrorContext {
-                        parameter_definition: self.signature.parameters()
-                            [relation.matched_parameter.index]
-                            .definition(),
-                        provenance: relation.matched_parameter.provenance,
-                        expected_ty: relation.declared_type,
-                        provided_ty: Some(relation.argument_type),
-                    }),
-                });
+                    specialization_errors,
+                    constraint_set_errors,
+                );
             }
         }
 

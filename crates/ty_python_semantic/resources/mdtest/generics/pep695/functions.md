@@ -5487,6 +5487,42 @@ def _(x: int):
     reveal_type(C().implicit_self(x))  # revealed: tuple[C, int]
 ```
 
+## Generic call errors follow the arguments at each call site
+
+An optional argument may contribute no evidence, and an unpacked argument may contribute evidence
+for multiple parameters. Even when two calls give the solver the same inputs, the bound violation
+should point to the argument that supplied the invalid type at each call.
+
+```py
+from typing import Any
+
+def choose[T: int, U](first: U, second: T, hint: Any = None) -> U:
+    return first
+
+def _(x: float, y: str):
+    # error: 19 [invalid-argument-type] "does not satisfy upper bound `int`"
+    a = choose(x, y)
+    # error: 33 [invalid-argument-type] "does not satisfy upper bound `int`"
+    b = choose(hint=1, first=x, second=y)
+    # error: 16 [invalid-argument-type] "does not satisfy upper bound `int`"
+    c = choose(*(x, y))
+    reveal_type((a, b, c))  # revealed: tuple[float, float, float]
+```
+
+A conflict between two individually valid arguments belongs to the whole call.
+
+```py
+def same[T: (str, bytes)](first: T, second: T) -> T:
+    return first
+
+def _(x: str, y: bytes):
+    # error: 9 [invalid-argument-type] "Inferred lower bound `str | bytes`"
+    a = same(x, y)
+    # error: 9 [invalid-argument-type] "Inferred lower bound `str | bytes`"
+    b = same(*(x, y))
+    reveal_type((a, b))  # revealed: tuple[str | bytes, str | bytes]
+```
+
 ## Generic method errors account for the implicit receiver
 
 An implicit `self` participates in generic inference but is absent from the call-site argument list.
