@@ -1397,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_dependency_preserves_inferred_dictionary_writes() -> anyhow::Result<()> {
+    fn opening_a_dependency_preserves_inferred_collection_writes() -> anyhow::Result<()> {
         use ty_python_semantic::{HasType, SemanticModel};
 
         let metadata = ProjectMetadata::new("test", SystemPathBuf::from("/project"));
@@ -1411,6 +1411,7 @@ def register(key: str, other: dict[str, Callable[[str], int]]):
     registry = {}
     registry[key] = {"read": lambda arg: arg[0]}
     registry["other"] = other
+    registry["names"] = ["read"]
 "#,
         )?;
         let file = system_path_to_file(&db, path)?;
@@ -1427,14 +1428,14 @@ def register(key: str, other: dict[str, Callable[[str], int]]):
                 .to_string()
         };
 
-        let values = "dict[str, (arg) -> Unknown] | dict[str, (str, /) -> int]";
-        let expected = format!("dict[str, {values}]");
+        let callback_types = "dict[str, (arg) -> Unknown] | dict[str, (str, /) -> int]";
+        let expected = format!("dict[str, {callback_types} | list[str]]");
         let project = db.project();
         assert_eq!(inferred(&db, registry), expected);
         project.open_file(&mut db, file);
         assert_eq!(inferred(&db, registry), expected);
         // Hovering the first write should include the context from the second write.
-        assert_eq!(inferred(&db, callbacks), values);
+        assert_eq!(inferred(&db, callbacks), callback_types);
         project.close_file(&mut db, file);
         assert_eq!(inferred(&db, registry), expected);
         Ok(())

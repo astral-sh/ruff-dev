@@ -3198,12 +3198,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             } else {
                 self.infer_target(target, value, &|builder, tcx| {
                     let db = builder.db();
-                    // The value already satisfies `__setitem__` if its type is one of the
-                    // dictionaries inferred from writes to this collection. In an unchecked
-                    // dependency we can skip inferring its entries against all the other
-                    // dictionaries. `validate_subscript_assignment` still infers constraints for
-                    // the initializer separately. Checked files need the contextual types for
-                    // diagnostics and editor queries.
+                    // If the value's type is already a member of the expected union, we can
+                    // validate the write without inferring the value against the other members.
+                    // `validate_subscript_assignment` infers constraints for the initializer
+                    // separately. Checked files still need contextual inference for diagnostics
+                    // and editor queries.
                     let inference = if let Some(inferred) = value_without_context
                         && let Some(Type::Union(union)) = tcx.expected_type()
                         && let ast::Expr::Subscript(subscript) = target
@@ -3215,10 +3214,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         && union
                             .elements(db)
                             .contains(&inferred.expression_type(value.as_ref()))
-                        && union
-                            .elements(db)
-                            .iter()
-                            .all(|ty| ty.is_instance_of(db, KnownClass::Dict))
                     {
                         inferred
                     } else {
