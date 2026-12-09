@@ -12,7 +12,7 @@ use ruff_db::files::File;
 use ruff_db::parsed::ParsedModuleRef;
 use ruff_db::source::source_text;
 use ruff_diagnostics::{Applicability, Edit, Fix};
-use ruff_python_ast::helpers::is_dotted_name;
+use ruff_python_ast::helpers::{any_over_expr, is_dotted_name};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{
     self as ast, AnyNodeRef, ArgOrKeyword, ArgumentsSourceOrder, ExprContext, HasNodeIndex,
@@ -6126,6 +6126,151 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         Some(if can_skip_fixpoint { 0 } else { occurrences })
     }
 
+    /// Infer and check the arguments of a call expression.
+    fn infer_call_arguments<'args, 'call>(
+        &mut self,
+        arguments: &ast::Arguments,
+        argument_types: &'args mut CallArguments<'call, 'db>,
+        infer_argument_ty: &mut dyn FnMut(&mut Self, ArgExpr<'db, '_>) -> Type<'db>,
+        bindings: Bindings<'db>,
+        tcx: TypeContext<'db>,
+    ) -> Result<CallArgumentInference<'args, 'call, 'db>, CallError<'db>> {
+        // Even one generic overload makes us try each member of an expected union.
+        // A simple argument might rule out that overload before we specialize it.
+        let db = self.db();
+        let generic_overloads = bindings.single_element().is_some_and(|binding| {
+            binding.overloads().len() > 1
+                && binding.matching_overloads().nth(1).is_some()
+                && binding
+                    .matching_overloads()
+                    .any(|(_, overload)| overload.signature.generic_context.is_some())
+                && binding
+                    .callable_type
+                    .as_function_literal()
+                    .is_none_or(|function| function.known(db).is_none())
+        });
+        // Unpacking can affect parameter matching. Completions can use the expected
+        // types from unsuccessful overloads too.
+        let try_direct = generic_overloads
+            && !arguments.is_empty()
+            && !arguments.iter_source_order().any(ArgOrKeyword::is_variadic)
+            && !collects_expected_types(db, self.file());
+
+        // Share nested argument inference with a possible retry.
+        let teardown = try_direct && self.setup_expression_cache();
+        let result = if try_direct
+            && let Some(direct) = self.try_infer_overloads_from_values(
+                arguments,
+                argument_types,
+                infer_argument_ty,
+                &bindings,
+                tcx,
+            ) {
+            Ok(CallArgumentInference::new(direct, argument_types))
+        } else {
+            self.infer_and_check_argument_types(
+                ArgumentsIter::from_ast(arguments),
+                argument_types,
+                infer_argument_ty,
+                bindings,
+                tcx,
+            )
+        };
+        if teardown {
+            self.teardown_expression_cache();
+        }
+        result
+    }
+
+    /// Try to resolve a generic call using arguments inferred as values. Even a later
+    /// keyword can rule out an overload before it provides context to an earlier argument.
+    ///
+    /// Commit a successful direct match. Expansion and error recovery need the original
+    /// candidates and the argument types inferred in their contexts.
+    #[inline(never)]
+    fn try_infer_overloads_from_values(
+        &mut self,
+        arguments: &ast::Arguments,
+        argument_types: &mut CallArguments<'_, 'db>,
+        infer_argument_ty: &mut dyn FnMut(&mut Self, ArgExpr<'db, '_>) -> Type<'db>,
+        bindings: &Bindings<'db>,
+        tcx: TypeContext<'db>,
+    ) -> Option<Bindings<'db>> {
+        // Attributes, subscripts and unary expressions don't pass the expected type
+        // to their operands. Binary expressions can pass it to collection displays.
+        // Avoid probing nested calls, which might do all of their inference twice.
+        fn is_simple_value(expr: &ast::Expr) -> bool {
+            match expr {
+                ast::Expr::Name(_) => true,
+                ast::Expr::Attribute(_) | ast::Expr::Subscript(_) | ast::Expr::UnaryOp(_) => {
+                    !any_over_expr(expr, ast::Expr::is_call_expr)
+                }
+                ast::Expr::BinOp(binary) => {
+                    is_simple_value(&binary.left) && is_simple_value(&binary.right)
+                }
+                _ => expr.is_literal_expr(),
+            }
+        }
+
+        let db = self.db();
+        let mut builder = self.speculate();
+        let values: SmallVec<[_; 4]> = arguments
+            .iter_source_order()
+            .enumerate()
+            .map(|(index, argument)| {
+                let expr = argument.value();
+                // An unannotated collection needs the context of each use.
+                if !is_simple_value(expr)
+                    || self
+                        .index
+                        .unannotated_collection_initializer(expr)
+                        .is_some()
+                {
+                    return None;
+                }
+                let ty = infer_argument_ty(&mut builder, (index, expr, TypeContext::default()));
+                // `list` can specialize to `list[int]` under `type[list[int]]`.
+                if let Type::ClassLiteral(class) = ty
+                    && class.generic_context(db).is_some()
+                {
+                    return None;
+                }
+                Some(ty)
+            })
+            .collect();
+        if values.iter().all(Option::is_none) || builder.context.has_failed_call() {
+            return None;
+        }
+
+        let (direct, use_values) =
+            bindings.precheck_overloads(db, self.program_environment(), &values)?;
+        let mut types = argument_types.clone();
+        let args = if use_values {
+            for (index, ty) in values.into_iter().enumerate() {
+                types.insert_type(index, TypeContext::default(), ty?);
+            }
+            ArgumentsIter::Inferred
+        } else {
+            // Discard the probe. Infer every argument using only the surviving contexts.
+            builder = self.speculate();
+            ArgumentsIter::from_ast(arguments)
+        };
+
+        let checked = builder
+            .infer_and_check_argument_types(args, &mut types, infer_argument_ty, direct, tcx)
+            .ok()?
+            .into_bindings();
+        if checked
+            .iter_flat()
+            .any(CallableBinding::used_argument_expansion)
+        {
+            return None;
+        }
+        self.extend(builder);
+        *argument_types = types;
+        Some(checked)
+    }
+
     fn infer_and_check_argument_types<'args, 'call>(
         &mut self,
         ast_arguments: ArgumentsIter<'_>,
@@ -6157,6 +6302,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             for overload_index in &candidate_overload_indices {
                 let overload = &binding.overloads()[*overload_index];
+                // Further context can't change the argument types, but the expected
+                // return type can still specialize a generic call.
+                if matches!(ast_arguments, ArgumentsIter::Inferred) {
+                    has_generic_context |= overload.signature.generic_context.is_some();
+                    continue;
+                }
                 if let Some(limit) = self.fixpoint_iteration_limit(
                     binding,
                     overload,
@@ -6283,6 +6434,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
              bindings: &mut Bindings<'db>,
              tcx,
              required_return_ty: Option<Type<'db>>| {
+                if matches!(ast_arguments, ArgumentsIter::Inferred) {
+                    return bindings.check_union_elements(
+                        db,
+                        env,
+                        &constraints,
+                        arguments,
+                        tcx,
+                        &builder.dataclass_field_specifiers,
+                        CheckTypesMode::Finalize,
+                        required_return_ty,
+                    );
+                }
                 if fixpoint_iteration_limit == 0 {
                     builder.infer_and_check_argument_types_simple(
                         ast_arguments.clone(),
@@ -10686,8 +10849,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             _ => None,
         };
 
-        let bindings_result = self.infer_and_check_argument_types(
-            ArgumentsIter::from_ast(arguments),
+        let bindings_result = self.infer_call_arguments(
+            arguments,
             &mut call_arguments,
             &mut |builder, (_, expr, tcx)| {
                 if let Some((value, value_tcx)) = value_context
@@ -13821,6 +13984,8 @@ fn prefer_collection_literal_peer_context<'db>(
 /// An iterator over arguments to a functional call.
 #[derive(Clone)]
 enum ArgumentsIter<'a> {
+    /// All argument types are already stored in the call arguments.
+    Inferred,
     FromAst(ArgumentsSourceOrder<'a>),
     Synthesized(std::slice::Iter<'a, ArgOrKeyword<'a>>),
 }
@@ -13840,6 +14005,7 @@ impl<'a> Iterator for ArgumentsIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            ArgumentsIter::Inferred => None,
             ArgumentsIter::FromAst(args) => args.next(),
             ArgumentsIter::Synthesized(args) => args.next().copied(),
         }

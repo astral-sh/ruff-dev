@@ -3137,3 +3137,205 @@ def takes_str_or_float(x: float | str): ...
 
 takes_str_or_float(round(1.0))
 ```
+
+## Selecting generic overloads by argument type
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+### An overload with a generic return type
+
+The integer argument selects the first overload. Both list types in the annotation can still
+specialize its return type.
+
+```py
+from typing import overload
+
+@overload
+def make[T](key: int) -> list[T]: ...
+@overload
+def make(key: str) -> str: ...
+def make(key): ...
+
+items: list[int] | list[str] | str = make(1)
+reveal_type(items)  # revealed: list[int] | list[str]
+name: list[int] | list[str] | str = make("one")
+reveal_type(name)  # revealed: str
+```
+
+### A keyword selects the type context of an earlier argument
+
+A string doesn't satisfy either arm of `Target`, and the class `str` doesn't meet the bound on `T`.
+In both cases the second overload supplies `list[str]` as the expected type for `empty()`. With
+`int` or a codec for floats, the first overload determines the return type.
+
+```py
+from typing import Protocol, overload
+
+class Codec[T](Protocol):
+    def load(self, data: bytes) -> T: ...
+
+type Target[T] = type[T] | Codec[T]
+
+class Reader:
+    @overload
+    def parse[T: float](self, data: list[bytes], *, target: Target[T]) -> T: ...
+    @overload
+    def parse(self, data: list[str], *, target: str | type[str]) -> str: ...
+    def parse(self, data, *, target): ...
+
+def empty[T]() -> list[T]:
+    return []
+
+def _(reader: Reader, codec: Codec[float], data: list[bytes]):
+    name: int | str = reader.parse(reveal_type(empty()), target="int")  # revealed: list[str]
+    reveal_type(name)  # revealed: str
+    reveal_type(reader.parse(empty(), target=str))  # revealed: str
+
+    number: int | str = reader.parse(reveal_type(empty()), target=int)  # revealed: list[bytes]
+    reveal_type(number)  # revealed: int
+    decoded: float | str = reader.parse(data, target=codec)
+    reveal_type(decoded)  # revealed: float
+
+    # error: [no-matching-overload]
+    reader.parse(reveal_type([1]), target="int")  # revealed: list[int]
+
+    bad: str | int = reader.parse(empty(42), target="int")  # error: [too-many-positional-arguments]
+    reveal_type(bad)  # revealed: str
+```
+
+### A string can be a type expression in a generic overload
+
+```py
+from typing import overload
+from typing_extensions import TypeForm
+
+type Target[T] = TypeForm[T] | int
+
+@overload
+def make[T](target: Target[T]) -> T: ...
+@overload
+def make(target: str) -> bytes: ...
+def make(target): ...
+
+reveal_type(make("int"))  # revealed: int
+```
+
+A sibling argument can also specialize a type variable in a union to a `TypeForm`.
+
+```py
+@overload
+def choose[T: int | TypeForm[int]](target: T | list[T], values: list[T]) -> T: ...
+@overload
+def choose(target: str, values: object) -> str: ...
+def choose(target, values): ...
+def _(values: list[TypeForm[int]]):
+    reveal_type(choose("int", values))  # revealed: TypeForm[int]
+```
+
+### An invariant parameter can match with a gradual specialization
+
+When ty can't infer a single element type from the two inner cells, it specializes `T` to `Unknown`.
+The first overload can still match both an instance and a class object.
+
+```py
+from typing import overload
+
+class Cell[T]:
+    item: T
+
+class Mixed(Cell[Cell[int] | Cell[str]]): ...
+
+@overload
+def read[T: int](cell: Cell[Cell[T]] | type[Cell[Cell[T]]]) -> list[T]: ...
+@overload
+def read(cell: object) -> bytes: ...
+def read(cell): ...
+def _(cell: Mixed):
+    reveal_type(read(cell))  # revealed: list[Unknown]
+    reveal_type(read(Mixed))  # revealed: list[Unknown]
+```
+
+An argument union can also lead to a gradual specialization of `T` or `type[T]`. Checking `None` or
+the class `str` against the bound in isolation would rule out the first overload.
+
+```py
+from typing import Any
+
+@overload
+def choose[T: int](*, key: T | Cell[T] = ..., factory: type[T] | Cell[T] = ...) -> list[T]: ...
+@overload
+def choose(*, key: object = ..., factory: object = ...) -> bytes: ...
+def choose(*, key=None, factory=None): ...
+
+type Dynamic = Any
+
+def _(key: Dynamic | None, flag: bool, other: Any):
+    reveal_type(choose(key=key))  # revealed: list[Unknown]
+    maybe_class = str if flag else other
+    reveal_type(choose(factory=maybe_class))  # revealed: Unknown
+    reveal_type(choose(key=None))  # revealed: bytes
+    reveal_type(choose(factory=str))  # revealed: bytes
+```
+
+### Expanding a union argument to a generic overload
+
+The first overload can't accept both types of `tag`. When ty expands the argument types, it must
+still consider that overload for an integer tag and a list.
+
+```py
+from collections.abc import Callable
+from typing import Any, overload
+
+@overload
+def select[T](tag: int, data: list[T]) -> tuple[T, int]: ...
+@overload
+def select(tag: int | str, data: bytes) -> bytes: ...
+@overload
+def select(tag: int | str, data: list[Any]) -> str: ...
+def select(tag, data): ...
+def _(tag: int | str, either: Callable[[], bytes | list[int]]):
+    reveal_type(select(tag, either()))  # revealed: bytes | tuple[int, int] | str
+    reveal_type(select(1, either()))  # revealed: bytes | tuple[int, int]
+    select(tag, 1.0)  # error: [no-matching-overload]
+```
+
+### Variadic type parameters
+
+The `Rows[int]` argument determines the length and element type of the returned tuple.
+
+```py
+from typing import Any, Generic, TypeVarTuple, overload
+
+Ts = TypeVarTuple("Ts")
+
+class Rows(Generic[*Ts]): ...
+
+@overload
+def execute(query: Rows[*Ts]) -> tuple[*Ts]: ...
+@overload
+def execute(query: object) -> tuple[Any, ...]: ...
+def execute(query): ...
+def _(query: Rows[int]):
+    reveal_type(execute(query))  # revealed: tuple[int]
+```
+
+The signature of `__call__` supplies the parameter list for the first overload.
+
+```py
+from collections.abc import Callable
+
+class Parser:
+    def __call__(self, item: int) -> str:
+        return str(item)
+
+@overload
+def wrap[**P](callback: Callable[P, str]) -> Callable[P, int]: ...
+@overload
+def wrap(callback: object) -> Callable[..., Any]: ...
+def wrap(callback): ...
+def _(parser: Parser):
+    reveal_type(wrap(parser))  # revealed: (item: int) -> int
+```
