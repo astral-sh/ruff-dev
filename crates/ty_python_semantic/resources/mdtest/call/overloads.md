@@ -3045,6 +3045,54 @@ def _():
     reveal_type(read(str, True))  # revealed: str
 ```
 
+## Overloads that unpack the same tuple at different positions
+
+In the first overload, the second `str` matches the `type` element of `Args`. In the second
+overload, the leading parameter shifts it to the `TypeForm[str]` element. The first overload still
+matches when the outer call supplies a type variable's upper bound as context.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from typing import overload
+from typing_extensions import TypeForm
+
+def identity[T: int](x: T) -> T:
+    return x
+
+type Args = tuple[TypeForm[str], *tuple[type, ...]]
+
+@overload
+def read(*args: *Args) -> int: ...
+@overload
+def read(label: int, /, *args: *Args) -> int: ...
+def read(*args): ...
+
+reveal_type(read(str, str))  # revealed: int
+reveal_type(identity(read(str, str)))  # revealed: int
+```
+
+Here the first overload requires a generic alias in the second position. The second overload's
+`type[list[int]]` context cannot make a bare `list` satisfy that requirement.
+
+```py
+from types import GenericAlias
+
+type AliasArgs = tuple[type[list[int]], *tuple[GenericAlias, ...]]
+
+@overload
+def check(*args: *AliasArgs) -> int: ...
+@overload
+def check(label: int, /, *args: *AliasArgs) -> int: ...
+def check(*args): ...
+
+check(list, list)  # error: [no-matching-overload]
+identity(check(list, list))  # error: [no-matching-overload]
+```
+
 ## Bidirectional Type Inference
 
 ```toml

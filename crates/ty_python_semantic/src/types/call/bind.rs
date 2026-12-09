@@ -9899,7 +9899,10 @@ impl<'db> Binding<'db> {
             ));
         }
 
-        if !needs_context(parameter_type) {
+        // Overloads can match different elements of the same unpacked tuple. Inference
+        // deduplicates by annotation and context kind, but stores types by annotation alone.
+        // Resetting the kind for one element can let another overload overwrite its result.
+        if matched_parameter.expected_type.is_none() && !needs_context(parameter_type) {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
                 TypeContext::default(),
