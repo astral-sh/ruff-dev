@@ -96,3 +96,82 @@ def check(value: int | str | None, flag: bool):
     isinstance(value, str) and (flag or reveal_type(value))  # revealed: str
     reveal_type(value)  # revealed: int | str
 ```
+
+## Fallthrough after independent compound tests
+
+After each failed pair of attribute checks, either attribute could be missing. Once at least 32
+intersections would split again, ty keeps those alternatives as they were before the test. A
+successful test still narrows the subject, and later guards can still replace its type.
+
+```py
+from typing_extensions import TypeGuard, assert_type
+from ty_extensions._internal import TypeOf
+
+class Base:
+    value: int
+
+class Wrapped(Base): ...
+
+def single_check(x: object):
+    if not isinstance(x, Wrapped) and isinstance(x, Base):
+        return
+    reveal_type(x)  # revealed: Wrapped | ~Base
+
+def is_int(x: object) -> TypeGuard[int]:
+    return isinstance(x, int)
+
+def dispatch(x: object):
+    if hasattr(x, "a0") and hasattr(x, "b0"):
+        return
+    if hasattr(x, "a1") and hasattr(x, "b1"):
+        return
+    if hasattr(x, "a2") and hasattr(x, "b2"):
+        return
+    if hasattr(x, "a3") and hasattr(x, "b3"):
+        return
+    if hasattr(x, "a4") and hasattr(x, "b4"):
+        return
+
+    before = x
+    if hasattr(x, "a5") and hasattr(x, "b5"):
+        reveal_type(x.a5)  # revealed: object
+        return
+    assert_type(x, TypeOf[before])
+
+    if not isinstance(x, Wrapped) and isinstance(x, Base):
+        reveal_type(x.value)  # revealed: int
+        return
+    assert_type(x, TypeOf[before])
+
+    if is_int(x):
+        reveal_type(x)  # revealed: int
+```
+
+The limit leaves unambiguous alternatives alone. Here `Known` always matches the last test and
+cannot reach the final return.
+
+```py
+from typing import final
+
+class Open: ...
+
+@final
+class Known:
+    left: int
+    right: int
+
+def remaining(x: Open | Known) -> Open | None:
+    if hasattr(x, "a0") and hasattr(x, "b0"):
+        return None
+    if hasattr(x, "a1") and hasattr(x, "b1"):
+        return None
+    if hasattr(x, "a2") and hasattr(x, "b2"):
+        return None
+    if hasattr(x, "a3") and hasattr(x, "b3"):
+        return None
+    if hasattr(x, "a4") and hasattr(x, "b4"):
+        return None
+    if hasattr(x, "left") and hasattr(x, "right"):
+        return None
+    return x
+```

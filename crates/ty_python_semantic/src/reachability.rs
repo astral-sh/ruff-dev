@@ -1802,6 +1802,53 @@ impl<'db> ProjectedNarrowingContext<'_, 'db> {
         self.narrow_uncached(id, accumulated)
     }
 
+    /// A failed test for two attributes can leave either one missing. Repeating
+    /// the test with different pairs can double the number of intersections
+    /// at every step. The same happens with `isinstance(x, A) and not isinstance(x, B)`.
+    fn narrow_branch(
+        &mut self,
+        id: ProjectedNarrowingNodeId,
+        constraint: Option<NarrowingConstraint<'db>>,
+        accumulated: Option<NarrowingConstraint<'db>>,
+    ) -> Type<'db> {
+        const SPLIT_LIMIT: usize = 32;
+
+        let db = self.db;
+        let env = self.env;
+        if !id.is_terminal()
+            && let Some(filter) = &constraint
+            && filter.is_compound_exclusion(db)
+            && let Type::Union(subject) = self.narrow_join(id)
+            && subject.elements(db).len() >= SPLIT_LIMIT
+            && subject
+                .elements(db)
+                .iter()
+                .filter(|ty| matches!(ty, Type::Intersection(_)))
+                .take(SPLIT_LIMIT)
+                .count()
+                == SPLIT_LIMIT
+        {
+            // Keep each alternative whose outcome is unambiguous. When enough
+            // intersections would split again, approximate only those by their
+            // type before this filter. Later conditions still apply as usual.
+            let mut splits = 0;
+            let widened = subject.map(db, env, |&ty| {
+                let narrowed = apply_accumulated_narrowing(db, env, ty, Some(filter.clone()));
+                if matches!(ty, Type::Intersection(_)) && matches!(narrowed, Type::Union(_)) {
+                    splits += 1;
+                    ty
+                } else {
+                    narrowed
+                }
+            });
+            if splits >= SPLIT_LIMIT {
+                return apply_accumulated_narrowing(db, env, widened, accumulated);
+            }
+        }
+
+        self.narrow(id, accumulate_constraint(accumulated, constraint))
+    }
+
     /// Recursively evaluates an unshared projected path while accumulating narrowing constraints.
     fn narrow_uncached(
         &mut self,
@@ -1828,13 +1875,11 @@ impl<'db> ProjectedNarrowingContext<'_, 'db> {
             if node.if_true == ProjectedNarrowingNodeId::ALWAYS_FALSE
                 && node.if_uncertain == ProjectedNarrowingNodeId::ALWAYS_FALSE
             {
-                let false_accumulated = accumulate_constraint(accumulated, neg_constraint);
-                self.narrow(node.if_false, false_accumulated)
+                self.narrow_branch(node.if_false, neg_constraint, accumulated)
             } else if node.if_false == ProjectedNarrowingNodeId::ALWAYS_FALSE
                 && node.if_uncertain == ProjectedNarrowingNodeId::ALWAYS_FALSE
             {
-                let true_accumulated = accumulate_constraint(accumulated, pos_constraint);
-                self.narrow(node.if_true, true_accumulated)
+                self.narrow_branch(node.if_true, pos_constraint, accumulated)
             } else {
                 let true_accumulated = accumulate_constraint(accumulated.clone(), pos_constraint);
                 let true_ty = self.narrow(node.if_true, true_accumulated);

@@ -1282,6 +1282,41 @@ impl<'db> NarrowingConstraint<'db> {
             .chain(combined.iter().map(Cow::Borrowed))
     }
 
+    /// Can a failed compound class or attribute test split each incoming alternative?
+    ///
+    /// Only consider filters, never replacements like `TypeGuard`. At least one
+    /// alternative must exclude a class or protocol, so positive choices such as
+    /// `isinstance(x, A) or isinstance(x, B)` retain their narrowing.
+    pub(crate) fn is_compound_exclusion(&self, db: &'db dyn Db) -> bool {
+        let NarrowingConstraintKind::Combined(combined) = &self.0 else {
+            return false;
+        };
+        if combined.intersection_disjuncts.len() < 2 || !combined.replacement_disjuncts.is_empty() {
+            return false;
+        }
+
+        let mut has_exclusion = false;
+        for disjunct in &combined.intersection_disjuncts {
+            let [operation] = disjunct.conjuncts.as_slice() else {
+                return false;
+            };
+            match operation.ty() {
+                Type::NominalInstance(_) => {}
+                Type::Intersection(ty)
+                    if ty.is_simple_negation(db)
+                        && matches!(
+                            ty.iter_negative(db).next(),
+                            Some(Type::NominalInstance(_) | Type::ProtocolInstance(_))
+                        ) =>
+                {
+                    has_exclusion = true;
+                }
+                _ => return false,
+            }
+        }
+        has_exclusion
+    }
+
     /// Merge two constraints, taking their intersection but respecting "replacement" semantics (with
     /// `other` winning)
     pub(crate) fn merge_constraint_and(&self, other: Self) -> Self {

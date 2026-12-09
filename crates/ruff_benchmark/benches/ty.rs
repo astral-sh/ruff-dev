@@ -2616,6 +2616,27 @@ fn benchmark_replacing_class_exclusions(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[replacing_class_exclusions]", &code);
 }
 
+/// After each failed check, the value is either already wrapped or does not
+/// belong to that class at all. Different wrapper classes can overlap.
+fn benchmark_independent_class_exclusions(criterion: &mut Criterion) {
+    const PAIRS: usize = 9;
+
+    let mut code = String::new();
+    for i in 0..PAIRS {
+        writeln!(code, "class Base{i}: ...\nclass Wrapped{i}(Base{i}): ...").unwrap();
+    }
+    code.push_str("def dispatch(x: object):\n");
+    for i in 0..PAIRS {
+        writeln!(
+            code,
+            "    if not isinstance(x, Wrapped{i}) and isinstance(x, Base{i}): return {i}"
+        )
+        .unwrap();
+    }
+    code.push_str("    return x\n");
+    benchmark_micro_case(criterion, "ty_micro[independent_class_exclusions]", &code);
+}
+
 const NUM_LITERAL_FALLTHROUGH_ARMS: usize = 40;
 const NUM_LITERAL_OR_PATTERN_ALTERNATIVES: usize = 23;
 
@@ -3914,6 +3935,7 @@ criterion_group!(
     benchmark_class_pattern_fallthrough,
     benchmark_generic_class_pattern_fallthrough,
     benchmark_replacing_class_exclusions,
+    benchmark_independent_class_exclusions,
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
     benchmark_returning_match_cases,
