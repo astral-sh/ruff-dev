@@ -1397,6 +1397,50 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_dependency_preserves_inferred_dictionary_writes() -> anyhow::Result<()> {
+        use ty_python_semantic::{HasType, SemanticModel};
+
+        let metadata = ProjectMetadata::new("test", SystemPathBuf::from("/project"));
+        let mut db = TestDb::new(metadata);
+        let path = "/deps/registry.py";
+        db.write_file(
+            path,
+            r#"from typing import Callable
+
+def register(key: str, other: dict[str, Callable[[str], int]]):
+    registry = {}
+    registry[key] = {"read": lambda arg: arg[0]}
+    registry["other"] = other
+"#,
+        )?;
+        let file = system_path_to_file(&db, path)?;
+        let module = parsed_module(&db, db.program_file(file).python_file(&db)).load(&db);
+        let body = &module.syntax().body[1].as_function_def_stmt().unwrap().body;
+        let registry = &body[0].as_assign_stmt().unwrap().value;
+        let callbacks = &body[1].as_assign_stmt().unwrap().value;
+
+        let inferred = |db: &TestDb, expr: &ruff_python_ast::Expr| {
+            let model = SemanticModel::new(db, db.program_file(file));
+            expr.inferred_type(&model)
+                .unwrap()
+                .display(db, &model.program_environment())
+                .to_string()
+        };
+
+        let values = "dict[str, (arg) -> Unknown] | dict[str, (str, /) -> int]";
+        let expected = format!("dict[str, {values}]");
+        let project = db.project();
+        assert_eq!(inferred(&db, registry), expected);
+        project.open_file(&mut db, file);
+        assert_eq!(inferred(&db, registry), expected);
+        // Hovering the first write should include the context from the second write.
+        assert_eq!(inferred(&db, callbacks), values);
+        project.close_file(&mut db, file);
+        assert_eq!(inferred(&db, registry), expected);
+        Ok(())
+    }
+
+    #[test]
     fn explicit_nested_included_file_is_a_literal_match() {
         let root = SystemPathBuf::from("/project");
         let explicit_file = root.join("build/keep.txt");

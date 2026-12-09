@@ -3176,14 +3176,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let shared_value = self.index.expression(value.as_ref());
 
-        if self.region.collects_bindings() {
+        let value_without_context = self.region.collects_bindings().then(|| {
             // The statement owns every binding created while evaluating its shared value,
             // including assignment expressions in lambda defaults.
             let inference = infer_expression_types(self.db(), shared_value, TypeContext::default());
             if let Some(extra) = &inference.extra {
                 self.bindings.extend(extra.bindings.iter().copied());
             }
-        }
+            inference
+        });
 
         for target in targets {
             if let Some(unpack) = self.index.try_unpack(target) {
@@ -3196,7 +3197,33 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 self.infer_unpacked_assignment_target(target, value, unpacked);
             } else {
                 self.infer_target(target, value, &|builder, tcx| {
-                    let inference = infer_expression_types(builder.db(), shared_value, tcx);
+                    let db = builder.db();
+                    // The value already satisfies `__setitem__` if its type is one of the
+                    // dictionaries inferred from writes to this collection. In an unchecked
+                    // dependency we can skip inferring its entries against all the other
+                    // dictionaries. `validate_subscript_assignment` still infers constraints for
+                    // the initializer separately. Checked files need the contextual types for
+                    // diagnostics and editor queries.
+                    let inference = if let Some(inferred) = value_without_context
+                        && let Some(Type::Union(union)) = tcx.expected_type()
+                        && let ast::Expr::Subscript(subscript) = target
+                        && builder
+                            .index
+                            .unannotated_collection_initializer(&subscript.value)
+                            .is_some()
+                        && !builder.context.should_check_file()
+                        && union
+                            .elements(db)
+                            .contains(&inferred.expression_type(value.as_ref()))
+                        && union
+                            .elements(db)
+                            .iter()
+                            .all(|ty| ty.is_instance_of(db, KnownClass::Dict))
+                    {
+                        inferred
+                    } else {
+                        infer_expression_types(db, shared_value, tcx)
+                    };
                     builder.extend_expression_without_bindings(inference);
                     inference.expression_type(value.as_ref())
                 });
