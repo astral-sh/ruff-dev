@@ -8385,7 +8385,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     /// Infer a collection against each specialization in the expected union.
     /// We pass a candidate to `infer` only on speculative attempts, where it can
-    /// return `None` as soon as it knows the collection won't fit that candidate.
+    /// return `None` without solving if the bounds rule out the candidate.
     fn infer_collection_with_union_context(
         &mut self,
         tcx: TypeContext<'db>,
@@ -8667,12 +8667,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 })
                 .collect::<Option<Vec<_>>>()
         {
+            // Keep large constraint sets on the solver's budget-recovery path.
+            const MAX_SIMPLE_BOUNDS: usize = 16;
+
             // The slow path below adds the contextual specialization as an invariant mapping,
             // then discards every element constraint that is already assignable to its context.
             // Infer the elements once here and retain their types so that a failed fast-path check
             // does not recursively re-infer nested collection literals on the slow path.
             let mut inferred_elts = Vec::with_capacity(elts.len());
-            let mut compatible = true;
+            let mut all_compatible = true;
+            let mut all_incompatible = true;
 
             for elts in elts {
                 let mut inferred_elt_tys = [None; N];
@@ -8688,38 +8692,79 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         infer_elt_expression(self, (i, elt, tcx.with_expected_type(Some(elt_tcx))));
                     inferred_elt_tys[i] = Some(inferred_elt_ty);
 
-                    if !inferred_elt_ty.is_assignable_to(db, env, elt_tcx) {
-                        // Both solves use the promoted element as a lower bound. If it
-                        // still doesn't fit the candidate's invariant type argument, neither
-                        // solve can produce a match. This requires the original specialization,
-                        // since a partially specialized context can omit valid alternatives.
-                        if let Some(candidate) = candidate
-                            && !elt.is_starred_expr()
-                            && candidate.generic_context(db) == generic_context
-                            && candidate.materialization_kind(db).is_none()
-                            && candidate.types(db) == specialization
-                            && elt_tys
-                                .clone()
-                                .all(|var| var.variance(db) == TypeVarVariance::Invariant)
-                        {
-                            let promoted = inferred_elt_ty.promote(db, env);
-                            if promoted == inferred_elt_ty
-                                || !promoted.is_assignable_to(db, env, elt_tcx)
-                            {
-                                return None;
-                            }
-                        }
-                        compatible = false;
+                    if inferred_elt_ty.is_assignable_to(db, env, elt_tcx) {
+                        all_incompatible = false;
+                    } else {
+                        all_compatible = false;
                     }
                 }
                 inferred_elts.push(inferred_elt_tys);
             }
 
-            if compatible {
+            if all_compatible {
                 let class_type = class.apply_specialization(db, |generic_context| {
                     generic_context.specialize_recursive(db, specialization.into_iter().map(Some))
                 });
                 return Type::from(class_type).to_instance_approximation(db, env);
+            }
+
+            // A later bound can subsume an incompatible one. For example, a list
+            // isn't hashable, but its union with `object` simplifies to `object`,
+            // which ty accepts as Hashable. Check every bound before skipping a solve.
+            //
+            // For one invariant parameter and simple callable or tuple bounds,
+            // union simplification can remove redundant members. If *all* the bounds
+            // fail, the retry still has an incompatible member. The contextual solve
+            // adds the expected type, which can't cover any of these bounds either.
+            if all_incompatible
+                && N == 1
+                && let [expected] = specialization.as_slice()
+                && inferred_elts.len() <= MAX_SIMPLE_BOUNDS
+                && let Some(candidate) = candidate
+                && candidate.generic_context(db) == generic_context
+                && candidate.materialization_kind(db).is_none()
+                && candidate.types(db) == specialization
+                && elt_tys.clone().all(|var| {
+                    var.variance(db) == TypeVarVariance::Invariant && var.typevar(db).is_simple(db)
+                })
+            {
+                let is_simple_bound = |ty: Type<'db>| {
+                    (matches!(ty, Type::Callable(_))
+                        || matches!(ty, Type::NominalInstance(instance) if instance.is_exact_tuple()))
+                        && !any_over_type(db, env, ty, false, |ty| {
+                            matches!(
+                                ty,
+                                Type::TypeVar(_)
+                                    | Type::TypeAlias(_)
+                                    | Type::Recursive(_)
+                                    | Type::Divergent(_)
+                                    | Type::Union(_)
+                                    | Type::Intersection(_)
+                            )
+                        })
+                };
+                let simple_context = match *expected {
+                    Type::Union(union) => {
+                        union.elements(db).len() <= MAX_SIMPLE_BOUNDS
+                            && union.elements(db).iter().copied().all(is_simple_bound)
+                    }
+                    ty => is_simple_bound(ty),
+                };
+                if simple_context
+                    && inferred_elts.iter().zip(elts).all(|(tys, exprs)| {
+                        let (Some(ty), Some(expr)) = (tys[0], exprs[0]) else {
+                            return false;
+                        };
+                        if expr.is_starred_expr() {
+                            return false;
+                        }
+                        let promoted = ty.promote(db, env);
+                        is_simple_bound(promoted)
+                            && (promoted == ty || !promoted.is_assignable_to(db, env, *expected))
+                    })
+                {
+                    return None;
+                }
             }
 
             pre_inferred_elt_tys = Some(inferred_elts);
