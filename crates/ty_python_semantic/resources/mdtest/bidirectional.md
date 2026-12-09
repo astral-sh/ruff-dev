@@ -667,9 +667,9 @@ reveal_type(x3)  # revealed: list[A] | list[dict[str, int]]
 
 ### Narrowing after combining element types
 
-A list is unhashable, but ty simplifies its union with `object` to `object`, which ty accepts
-as `Hashable`. Checking the first value alone would discard a specialization that ty accepts
-for the whole dictionary.
+A list is unhashable, but ty simplifies its union with `object` to `object`, which ty accepts as
+`Hashable`. Checking the first value alone would discard a specialization that ty accepts for the
+whole dictionary.
 
 ```py
 from collections.abc import Callable, Hashable
@@ -678,8 +678,8 @@ values: dict[int, Hashable] | dict[object, object] = {1: [], 2: object()}
 reveal_type(values)  # revealed: dict[int, Hashable] | dict[object, object]
 ```
 
-Even if the final element type simplifies to `object`, the matching specialization still
-supplies a parameter type to the nested lambda.
+Even if the final element type simplifies to `object`, the matching specialization still supplies a
+parameter type to the nested lambda.
 
 ```py
 items: list[Hashable | list[Callable[[int], str]]] | list[str] = [
