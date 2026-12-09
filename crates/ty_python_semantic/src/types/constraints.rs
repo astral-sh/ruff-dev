@@ -4756,9 +4756,10 @@ impl<'db> CandidateSolutions<'db> {
     /// mention any other typevars. That lets us use a fast path that doesn't require constructing
     /// a [`PathAssignments`] or its sequent map.
     ///
-    /// A declared upper bound must also be independent of other typevars. For a
-    /// constrained typevar, we can resolve the disjunction directly if a single
-    /// inferred lower bound determines which declared constraints are possible.
+    /// We do still have to consider the declared upper bound/constraints of the typevars in the
+    /// constraint set. To be eligible for this fast path, the solution cannot mention any
+    /// _constrained_ typevars, since those introduce a disjunction. And like the constraints in
+    /// the BDD itself, the declared upper bound of each type cannot mention any other typevars.
     #[expect(clippy::too_many_arguments)]
     fn compute_simple_bound_conjunction(
         db: &'db dyn Db,
@@ -4834,29 +4835,17 @@ impl<'db> CandidateSolutions<'db> {
         let mut mappings: FxIndexMap<BoundTypeVarInstance<'db>, CandidateTypeVarSolver<'db>> =
             FxIndexMap::default();
         constraints.sort_by_key(|(_, _, order)| *order);
-        for &(typevar, constraint, _) in &constraints {
+        for (typevar, constraint, _) in constraints {
             mappings
                 .entry(typevar)
                 .or_default()
                 .add_constraint(db, typevar, constraint);
         }
 
-        let one_bound_per_variable = constraints.len() == mappings.len();
-        let solve_declarations = |context: &mut SolutionContext<'_, 'db>, rejected| {
-            if !one_bound_per_variable {
-                return ControlFlow::Continue(None);
-            }
-            Self::solve_inferred_lowers(
-                db,
-                env,
-                constraints.iter().map(|&(_, atom, _)| atom),
-                inferable,
-                context,
-                report_diagnostics,
-                rejected,
-            )
-        };
-
+        // Add the declared upper bounds of each typevar in this fast-path solution. This fast path
+        // only engages for _simple conjunctions_. That means we should give up if we find any
+        // _constrained_ typevars, since those introduce a disjunction into the solution.
+        //
         // Unlike the more general `SolutionWalker`, here we only have to consider the typevars
         // that are actually mentioned in the solution we found, rather than incorporating the
         // validity constraints of _every_ typevar. For this fast path, we have already ensured
@@ -4866,9 +4855,10 @@ impl<'db> CandidateSolutions<'db> {
         for (bound_typevar, bounds) in &mut mappings {
             let bound = match bound_typevar.typevar(db).bound_or_constraints(db, env) {
                 Some(TypeVarBoundOrConstraints::UpperBound(bound)) => bound,
-                // A lower bound can sometimes resolve the disjunction without a path walk.
+                // A constrained typevar introduces a disjunction over its declared constraints,
+                // which means we can't engage this fast path.
                 Some(TypeVarBoundOrConstraints::Constraints(_)) => {
-                    return solve_declarations(context, None);
+                    return ControlFlow::Continue(None);
                 }
                 // An unconstrained typevar does not add any additional constraints on its
                 // solutions, other than the evidence we already have in the BDD.
@@ -4884,167 +4874,29 @@ impl<'db> CandidateSolutions<'db> {
             bounds.add_upper(ConstraintProvenance::VALIDITY, bound);
         }
 
+        context.limits.satisfied_path()?;
         let mut typevars = Vec::with_capacity(mappings.len());
         for (bound_typevar, bounds) in mappings {
             let Some(solution) =
                 continue_if_ok(bounds.finish(db, env, bound_typevar, inferable, context))?
             else {
-                return match report_diagnostics {
-                    ReportDiagnostics::No => ControlFlow::Continue(Some(Self::Unsatisfiable)),
-                    ReportDiagnostics::Yes => solve_declarations(context, Some(bound_typevar)),
-                };
+                return ControlFlow::Continue(match report_diagnostics {
+                    ReportDiagnostics::No => Some(Self::Unsatisfiable),
+                    // If any of the typevars doesn't have a solution (either because the constraint
+                    // set is overly restrictive, or because a candidate solution doesn't satisfy
+                    // the declared upper bounds), fall back on the slow path to construct useful
+                    // diagnostics.
+                    ReportDiagnostics::Yes => None,
+                });
             };
             typevars.push(solution);
         }
 
-        context.limits.satisfied_path()?;
         let candidate = CandidateSolution {
             typevars: typevars.into_boxed_slice(),
             validity: SolutionValidity::Valid,
         };
         ControlFlow::Continue(Some(CandidateSolutions::Constrained(Box::new([candidate]))))
-    }
-
-    /// Checks declarations when each variable has one independent inferred lower bound.
-    ///
-    /// With no conflicting evidence, a rejected lower bound identifies a declaration
-    /// violation directly. We only return valid solutions for a single variable because
-    /// selecting a declared constraint can imply additional bounds on other variables.
-    fn solve_inferred_lowers(
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        constraints: impl ExactSizeIterator<Item = AtomicConstraint<'db>>,
-        inferable: TypeVarSet<'db>,
-        context: &mut SolutionContext<'_, 'db>,
-        report_diagnostics: ReportDiagnostics,
-        rejected: Option<BoundTypeVarInstance<'db>>,
-    ) -> ControlFlow<ProjectionError, Option<Self>> {
-        let single = constraints.len() == 1;
-        let mut typevars = Vec::with_capacity(constraints.len());
-        let mut violations = Vec::new();
-        for atom in constraints {
-            let AtomicConstraint::ConcreteLower(lower) = atom else {
-                return ControlFlow::Continue(None);
-            };
-            let typevar = lower.typevar;
-            // `object <= T` implies an upper bound too, which changes the variance
-            // of the evidence the walker would record.
-            if lower.provenance != ConstraintProvenance::INFERRED
-                || typevar.domain(db) != TypeVarDomain::Type
-                || lower.bound == TypeVarDomain::Type.top(db)
-            {
-                return ControlFlow::Continue(None);
-            }
-
-            let mut bounds = CandidateTypeVarSolver::default();
-            bounds.add_lower(lower.provenance, lower.bound);
-            let mut selected = None;
-            let violation = match typevar.typevar(db).bound_or_constraints(db, env) {
-                // The conjunction already failed this bound. With a lone lower
-                // bound there is no other possible cause for the conflict.
-                Some(TypeVarBoundOrConstraints::UpperBound(_)) if rejected == Some(typevar) => {
-                    Some(SolutionViolationKind::UpperBound(Some(lower.bound)))
-                }
-                Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
-                    if any_over_type_expanding_aliases(db, env, bound, Type::is_type_var) {
-                        return ControlFlow::Continue(None);
-                    }
-                    let mut upper = UpperBound::default();
-                    upper.add_clause(ConstraintProvenance::VALIDITY, bound);
-                    let valid = lower.bound.is_never()
-                        || continue_if_ok(upper.permits_lower_bound(
-                            db,
-                            env,
-                            inferable,
-                            EvidenceSource::All,
-                            lower.bound,
-                            context,
-                        ))?;
-                    (!valid).then_some(SolutionViolationKind::UpperBound(Some(lower.bound)))
-                }
-                Some(TypeVarBoundOrConstraints::Constraints(choices)) => {
-                    // As in `SolutionWalker::declared_constraint_accepts_bounds`, compare
-                    // the evidence to the top materialization of each declared constraint.
-                    let mut matched = 0;
-                    for &choice in choices.elements(db) {
-                        if any_over_type_expanding_aliases(db, env, choice, Type::is_type_var) {
-                            return ControlFlow::Continue(None);
-                        }
-                        let when = lower.bound.when_assignable_to_owned(
-                            db,
-                            env,
-                            choice.top_materialization(db, env),
-                            inferable,
-                        );
-                        match when.node {
-                            ALWAYS_FALSE => {}
-                            ALWAYS_TRUE => {
-                                selected = Some(choice);
-                                matched += 1;
-                            }
-                            // The relation itself may impose additional constraints.
-                            _ => return ControlFlow::Continue(None),
-                        }
-                    }
-                    match matched {
-                        0 => Some(SolutionViolationKind::Constraints {
-                            constraints: choices,
-                            evidence: ConstraintFailureEvidence::Lower(lower.bound),
-                        }),
-                        1 => None,
-                        // Bare dynamic evidence stands for the whole family of choices.
-                        _ if lower.bound.is_dynamic() => {
-                            selected = None;
-                            None
-                        }
-                        // The walker must determine which matching constraint to prefer.
-                        _ => return ControlFlow::Continue(None),
-                    }
-                }
-                None => None,
-            };
-
-            if violation.is_some() && !report_diagnostics.is_yes() {
-                return ControlFlow::Continue(Some(Self::Unsatisfiable));
-            }
-            // An invalid path retains the original evidence for *all* variables.
-            // Only add validity bounds when this choice is the entire solution.
-            if !single {
-                selected = None;
-            }
-            if let Some(choice) = selected {
-                bounds.add_lower(ConstraintProvenance::VALIDITY, choice);
-                bounds.add_upper(ConstraintProvenance::VALIDITY, choice);
-            }
-            let Some(mut solution) =
-                continue_if_ok(bounds.finish(db, env, typevar, inferable, context))?
-            else {
-                return ControlFlow::Continue(None);
-            };
-            solution.selected_declared_constraint = selected;
-            if let Some(kind) = violation {
-                violations.push(SolutionViolation {
-                    bound_typevar: typevar,
-                    variance: solution.variance(),
-                    kind,
-                });
-            }
-            typevars.push(solution);
-        }
-
-        let validity = if !violations.is_empty() {
-            SolutionValidity::Invalid(violations.into_boxed_slice())
-        } else if single && rejected.is_none() {
-            SolutionValidity::Valid
-        } else {
-            return ControlFlow::Continue(None);
-        };
-        context.limits.satisfied_path()?;
-        let candidate = CandidateSolution {
-            typevars: typevars.into_boxed_slice(),
-            validity,
-        };
-        ControlFlow::Continue(Some(Self::Constrained(Box::new([candidate]))))
     }
 
     pub(crate) fn solve(
@@ -6729,70 +6581,6 @@ mod tests {
             assert_eq!(mentioned, vec![t, u]);
             assert!(support.is_complete());
         }
-    }
-
-    #[test]
-    fn inferred_lower_bounds_determine_declared_constraints() {
-        let db = setup_db();
-        let db = &db;
-        let env = db.program_environment();
-        let builder = ConstraintSetBuilder::new();
-        let build = builder.unlimited();
-        let int = known_instance(db, KnownClass::Int);
-        let str = known_instance(db, KnownClass::Str);
-        let t = create_typevar(db, "T").map_bound_or_constraints(db, |_| {
-            Some(TypeVarBoundOrConstraints::Constraints(
-                TypeVarConstraints::new(db, [int, str].as_slice()),
-            ))
-        });
-        let u = create_typevar(db, "U")
-            .map_bound_or_constraints(db, |_| Some(TypeVarBoundOrConstraints::UpperBound(int)));
-        let inferable = TypeVarSet::from_typevars(db, [t, u]);
-        let lower =
-            |var, ty| create_constraint_set_with_bounds(db, &env, build, var, Some(ty), None);
-
-        // One visit for the lower bound and one for the true terminal. A concrete
-        // subtype is promoted, but Any stands for both declared choices.
-        for (evidence, selected) in [
-            (known_instance(db, KnownClass::Bool), Some(int)),
-            (Type::any(), None),
-        ] {
-            let paths =
-                bounded_path_bounds(db, build.budget, lower(t, evidence), inferable, 1, 2).unwrap();
-            assert_matches!(paths, CandidateSolutions::Constrained(paths)
-                if paths.len() == 1 && matches!(paths[0].validity, SolutionValidity::Valid)
-                    && paths[0].typevars[0].selected_declared_constraint == selected);
-        }
-
-        // Invalid paths retain the original evidence and report both failures in source order.
-        let bytes = known_instance(db, KnownClass::Bytes);
-        let set = lower(u, str).and(db, build, || lower(t, bytes));
-        let CandidateSolutions::Constrained(paths) =
-            bounded_path_bounds(db, build.budget, set, inferable, 1, 3).unwrap()
-        else {
-            panic!("expected an invalid candidate");
-        };
-        let SolutionValidity::Invalid(failures) = &paths[0].validity else {
-            panic!("expected declaration failures");
-        };
-        assert_eq!(failures.len(), 2);
-        assert_eq!(failures[0].bound_typevar, u);
-        assert_eq!(failures[1].bound_typevar, t);
-        assert_eq!(paths[0].typevars[0].evidence_lower, Some(str));
-        assert_eq!(paths[0].typevars[1].evidence_lower, Some(bytes));
-
-        // The domain's top type implies an upper bound, so the evidence is invariant.
-        let paths = bounded_path_bounds(
-            db,
-            build.budget,
-            lower(t, t.domain(db).top(db)),
-            inferable,
-            usize::MAX,
-            usize::MAX,
-        )
-        .unwrap();
-        assert_matches!(paths, CandidateSolutions::Constrained(paths)
-            if paths[0].typevars[0].variance() == TypeVarVariance::Invariant);
     }
 
     #[test]
