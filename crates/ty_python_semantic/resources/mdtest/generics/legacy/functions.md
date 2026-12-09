@@ -1372,6 +1372,111 @@ def check(callback: Callable[[], tuple[bytes, tuple[str], int]]) -> None:
     consume(callback)
 ```
 
+## Diagnostic recovery when a list can match a bare type variable
+
+A violation of `X`'s bound leaves the same inferred list types for `U` as in the valid call.
+
+```py
+from collections.abc import Iterable
+from typing import TypeVar
+
+X = TypeVar("X", bound=int)
+U = TypeVar("U")
+
+def combine(x: X, a: U | list[U], b: U | Iterable[U]) -> U:
+    raise NotImplementedError
+
+def _(x: str, a: list[int] | list[str], b: list[int]):
+    reveal_type(combine(1, a, b))  # revealed: list[int] | list[str]
+    result = combine(x, a, b)  # error: [invalid-argument-type]
+    reveal_type(result)  # revealed: list[int] | list[str]
+    result.clear()  # ok
+```
+
+## Diagnostic recovery for bound violations across union arguments
+
+The call-wide error for `U` identifies `list[str]` as the type that violates its bound, even with an
+expected return type. The error for `T` follows the argument that supplies `c`.
+
+```py
+from typing import TypeVar
+
+T = TypeVar("T", bound=int)
+U = TypeVar("U", bound=str)
+
+def related(a: T | U, b: U | list[U], c: T | list[T]) -> None: ...
+def _(x: str, ys: list[str]):
+    # error: 5 [invalid-argument-type] "Argument type `list[str]` does not satisfy upper bound `str`"
+    # error: 20 [invalid-argument-type] "does not satisfy upper bound `int`"
+    related(x, ys, ys)
+    # error: 5 [invalid-argument-type] "Argument type `list[str]` does not satisfy upper bound `str`"
+    # error: 13 [invalid-argument-type] "does not satisfy upper bound `int`"
+    related(*(x, ys, ys))
+    # error: 20 [invalid-argument-type] "Argument type `list[str]` does not satisfy upper bound `str`"
+    # error: 35 [invalid-argument-type] "does not satisfy upper bound `int`"
+    result: None = related(x, ys, ys)
+```
+
+Here each argument violates `V`'s constraints. There is no additional call-wide error for `U`.
+
+```py
+V = TypeVar("V", str, bytes)
+
+def mixed(a: V | tuple[V, U], b: V | list[V | U]) -> None: ...
+def _(a: tuple[int, str], b: list[int | str]):
+    # error: 11 [invalid-argument-type] "Inferred lower bound `tuple[int, str]`"
+    # error: 14 [invalid-argument-type] "Inferred lower bound `list[int | str]`"
+    mixed(a, b)
+```
+
+## Diagnostic recovery with many unpacked union arguments
+
+Each literal can match either `T` or `U`. Constraint order can affect whether inference stays within
+budget. We still recover `int` for `Y` from the second argument.
+
+```py
+from typing import TypeVar
+
+X = TypeVar("X", bound=int)
+Y = TypeVar("Y")
+T = TypeVar("T")
+U = TypeVar("U")
+
+def many(x: X, y: Y, seed: tuple[T, ...] | U, *args: T | U, bad: list[Y] | set[Y], pair: T | tuple[T, U]) -> Y:
+    return y
+
+def _(s: str, v: int):
+    xs = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+    # error: [invalid-argument-type] "does not satisfy upper bound `int`"
+    # error: [invalid-argument-type] "Expected `list[int] | set[int]`"
+    result = many(s, v, xs, *xs, bad=s, pair=(0, 0))
+    reveal_type(result)  # revealed: int
+    result.upper()  # error: [missing-attribute]
+```
+
+## Conflicting constraints rule out an overload with many union arguments
+
+The tuples can match either arm of `T | tuple[T]`. Even if exploring these alternatives exhausts the
+solver's budget, the first two arguments cannot both satisfy `X`.
+
+```py
+from typing import TypeVar, overload
+
+X = TypeVar("X", int, str)
+T = TypeVar("T")
+
+@overload
+def pick(a: X, b: X, *xs: T | tuple[T], z: list[T]) -> str: ...
+@overload
+def pick(a: int, b: str, *xs: object, z: list[int]) -> int: ...
+def pick(*args, **kwargs):
+    raise NotImplementedError
+
+def _(a: int, b: str, z: list[int]):
+    xs = ((0,), (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,), (13,))
+    reveal_type(pick(a, b, *xs, z=z))  # revealed: int
+```
+
 ## Diagnostic recovery with outer typevars
 
 If a failed argument relation involves an outer bounded type variable, we report the incompatible

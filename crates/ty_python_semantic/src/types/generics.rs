@@ -2982,6 +2982,13 @@ impl TypeVarInferenceSolutions<'_> {
     pub(crate) fn is_complete(&self) -> bool {
         matches!(self, Self::Single | Self::Alternatives(_))
     }
+
+    pub(super) fn exceeded_budget(&self) -> bool {
+        matches!(
+            self,
+            Self::Incomplete(_) | Self::Unavailable(TypeVarInferenceFallback::BudgetExceeded)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, get_size2::GetSize, salsa::SalsaValue)]

@@ -1642,6 +1642,11 @@ impl<'db> ConstraintSetBuilder<'db> {
         Self::default()
     }
 
+    /// Whether the arenas that determine constraint and type variable order are still unused.
+    pub(super) fn is_fresh(&self) -> bool {
+        LazyCell::get(&self.storage).is_none()
+    }
+
     #[cfg(test)]
     pub(super) fn allocated_nodes(&self) -> usize {
         self.storage.borrow().nodes.local.len()

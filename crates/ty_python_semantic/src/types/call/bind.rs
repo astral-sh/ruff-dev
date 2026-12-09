@@ -6670,9 +6670,60 @@ fn infer_generic_arguments<'db>(
     db: &'db dyn Db,
     arguments: GenericArguments<'db>,
 ) -> Option<GenericSolution<'db>> {
+    solve_generic_arguments(db, arguments, &ConstraintSetBuilder::new())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+enum StructuredSolution<'db> {
+    /// The caller still has to check whether this specialization accepts its arguments.
+    Restricted(TypeVarInference<'db>, Type<'db>),
+    /// Both attempts failed. These errors index the original, unrestricted inputs.
+    Rejected(TypeVarInference<'db>, Type<'db>, GenericErrors<'db>),
+}
+
+/// A failed restriction can affect constraint order in the subsequent solve.
+/// Share both stages with other calls that make the same restriction.
+#[salsa::tracked(
+    returns(copy),
+    cycle_result=|_, _, _, _| None,
+    heap_size=ruff_memory_usage::heap_size
+)]
+fn infer_structured_arguments<'db>(
+    db: &'db dyn Db,
+    restricted: GenericArguments<'db>,
+    original: GenericArguments<'db>,
+) -> Option<StructuredSolution<'db>> {
+    let constraints = &ConstraintSetBuilder::new();
+    let GenericSolution::Merged(inference, selected, failures) =
+        solve_generic_arguments(db, restricted, constraints)?
+    else {
+        return None;
+    };
+    if failures.is_none() {
+        return Some(StructuredSolution::Restricted(inference, selected));
+    }
+
+    // Keep the order established by the failed probe. Only share a conclusive
+    // rejection here. Otherwise let the caller try the original parameters
+    // independently, including a fresh solve if this order exhausts the budget.
+    let GenericSolution::Merged(inference, selected, Some(failures)) =
+        solve_generic_arguments(db, original, constraints)?
+    else {
+        return None;
+    };
+    if inference.solutions(db).exceeded_budget() {
+        return None;
+    }
+    Some(StructuredSolution::Rejected(inference, selected, failures))
+}
+
+fn solve_generic_arguments<'db>(
+    db: &'db dyn Db,
+    arguments: GenericArguments<'db>,
+    constraints: &ConstraintSetBuilder<'db>,
+) -> Option<GenericSolution<'db>> {
     let context = arguments.context(db);
     let env = &ProgramEnvironment::from_program(context.program(db));
-    let constraints = &ConstraintSetBuilder::new();
     let mut builder = SpecializationBuilder::new(db, env, constraints, context);
     let relations = arguments.relations(db);
     let mut errors = Vec::new();
@@ -6828,6 +6879,8 @@ struct CallInference<'a, 'db> {
     /// Whether a partial may leave variadic arguments for a later call.
     is_partial_application: bool,
     is_constructor: bool,
+    /// Whether a failed attempt is followed by inference with the original union parameters.
+    is_structured_probe: bool,
     /// Type variables from the signature that this call is allowed to solve.
     inferable_typevars: TypeVarSet<'db>,
 }
@@ -6850,6 +6903,7 @@ impl<'a, 'db> CallInference<'a, 'db> {
             return_ty: binding.return_ty,
             is_partial_application: binding.is_partial_application,
             is_constructor: binding.constructor_context.is_some(),
+            is_structured_probe: false,
             inferable_typevars: binding
                 .signature
                 .generic_context
@@ -7483,7 +7537,7 @@ impl<'db> CallInference<'_, 'db> {
         &self,
         constraints: &ConstraintSetBuilder<'db>,
     ) -> Option<InferredCall<'db>> {
-        self.signature.generic_context?;
+        let generic = self.signature.generic_context?;
         let db = self.db;
         let env = self.env;
         let vars = self.inferable_typevars;
@@ -7530,9 +7584,37 @@ impl<'db> CallInference<'_, 'db> {
         }
         let call = CallInference {
             argument_matches: restricted.as_deref()?,
+            is_structured_probe: true,
             ..*self
         };
-        let result = call.infer(constraints);
+        // Contextual retries and prior constraints need the caller's builder.
+        let shared = if self.call_expression_tcx.expected_type().is_none()
+            && constraints.is_fresh()
+            && self.can_share_inference(generic)
+            && !uses_legacy_inference(db, generic)
+        {
+            let arguments = |call: &CallInference<'_, 'db>| {
+                GenericArguments::new(
+                    db,
+                    generic,
+                    call.return_ty,
+                    call.call_expression_tcx,
+                    call.inference_relations().as_slice(),
+                )
+            };
+            infer_structured_arguments(db, arguments(&call), arguments(self))
+        } else {
+            None
+        };
+        let result = match shared {
+            Some(StructuredSolution::Restricted(inference, selected)) => {
+                call.restore_solution(inference, selected, None)
+            }
+            Some(StructuredSolution::Rejected(inference, selected, failures)) => {
+                return Some(self.restore_solution(inference, selected, Some(failures)));
+            }
+            None => call.infer(constraints),
+        };
         let inference = result.inference?;
         // Prefer the restricted call only if inference completed without binding or
         // constraint errors or budget exhaustion, the merged specialization accepts
@@ -7575,9 +7657,46 @@ impl<'db> CallInference<'_, 'db> {
             == Some(false)
     }
 
+    /// A starred parameter annotation depends on the complete argument list.
+    fn can_share_inference(&self, context: GenericContext<'db>) -> bool {
+        context.program(self.db) == self.env.program(self.db)
+            && self
+                .signature
+                .parameters()
+                .variadic()
+                .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
+    }
+
+    fn inference_relations(&self) -> SmallVec<[(Type<'db>, Type<'db>); 4]> {
+        self.inference_inputs()
+            .map(|r| (r.declared_type, r.argument_type))
+            .collect()
+    }
+
+    fn restore_solution(
+        &self,
+        inference: TypeVarInference<'db>,
+        return_ty: Type<'db>,
+        failures: Option<GenericErrors<'db>>,
+    ) -> InferredCall<'db> {
+        let mut errors = Vec::new();
+        let mut constraint_set_errors = vec![false; self.arguments.len()];
+        if let Some(failures) = failures {
+            self.restore_inference_errors(failures, &mut errors, &mut constraint_set_errors);
+        }
+        InferredCall {
+            inferable_typevars: self.inferable_typevars,
+            inference: Some(inference),
+            return_ty,
+            arguments_validated: false,
+            ignored_declared_constraints: false,
+            errors,
+            constraint_set_errors,
+        }
+    }
+
     fn infer(&self, constraints: &ConstraintSetBuilder<'db>) -> InferredCall<'db> {
         let db = self.db;
-        let mut constraint_set_errors = vec![false; self.arguments.len()];
         let Some(generic_context) = self.signature.generic_context else {
             return InferredCall {
                 inferable_typevars: self.inferable_typevars,
@@ -7586,27 +7705,20 @@ impl<'db> CallInference<'_, 'db> {
                 arguments_validated: false,
                 ignored_declared_constraints: false,
                 errors: Vec::new(),
-                constraint_set_errors,
+                constraint_set_errors: vec![false; self.arguments.len()],
             };
         };
 
         if uses_legacy_inference(db, generic_context) {
-            return self.infer_legacy(constraints, generic_context, constraint_set_errors);
+            return self.infer_legacy(
+                constraints,
+                generic_context,
+                vec![false; self.arguments.len()],
+            );
         }
 
-        // A starred parameter annotation depends on the complete argument list. Other calls
-        // can share the solver result while validating each call's own arguments.
-        if generic_context.program(db) == self.env.program(db)
-            && self
-                .signature
-                .parameters()
-                .variadic()
-                .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
-        {
-            let relations: SmallVec<[_; 4]> = self
-                .inference_inputs()
-                .map(|r| (r.declared_type, r.argument_type))
-                .collect();
+        if self.can_share_inference(generic_context) {
+            let relations = self.inference_relations();
             let context = self.call_expression_tcx;
             // Inferred and preferred contexts produce the same constraints. A validity
             // constraint has its own provenance. On retry, discard the expected type
@@ -7631,41 +7743,59 @@ impl<'db> CallInference<'_, 'db> {
                     tcx,
                     relations.as_slice(),
                 );
-                let mut errors = Vec::new();
-                let (inference, return_ty, arguments_validated) =
+                let (inference, return_ty, arguments_validated, failures) =
                     match infer_generic_arguments(db, arguments) {
                         // Cycles and errors with correlated alternatives require the original call.
                         None => break,
                         Some(GenericSolution::Retry) => continue,
                         Some(GenericSolution::Merged(inference, selected, failures)) => {
-                            if let Some(failures) = failures {
-                                self.restore_inference_errors(
-                                    failures,
-                                    &mut errors,
-                                    &mut constraint_set_errors,
-                                );
-                            }
-                            (inference, selected, false)
+                            (inference, selected, false, failures)
                         }
                         Some(GenericSolution::Alternatives(inference, context)) => {
-                            let Ok(solution) = self.validate_return_type(inference, context) else {
+                            let Ok((inference, selected, validated)) =
+                                self.validate_return_type(inference, context)
+                            else {
                                 continue;
                             };
-                            solution
+                            (inference, selected, validated, None)
                         }
                     };
+
+                if failures.is_some() {
+                    // If we couldn't share both stages, a failed probe must still
+                    // establish the constraint order for the original parameters.
+                    if self.is_structured_probe {
+                        break;
+                    }
+                    if !constraints.is_fresh() {
+                        let local = self.infer_at_call_site(constraints, generic_context);
+                        // Budget exhaustion must not hide a conclusive rejection.
+                        let local_exhausted = local
+                            .inference
+                            .is_some_and(|i| i.solutions(db).exceeded_budget());
+                        if !local_exhausted || inference.solutions(db).exceeded_budget() {
+                            return local;
+                        }
+                    }
+                }
                 return InferredCall {
-                    inferable_typevars: self.inferable_typevars,
-                    inference: Some(inference),
-                    return_ty,
                     arguments_validated,
                     ignored_declared_constraints: attempt > 0,
-                    errors,
-                    constraint_set_errors,
+                    ..self.restore_solution(inference, return_ty, failures)
                 };
             }
         }
 
+        self.infer_at_call_site(constraints, generic_context)
+    }
+
+    fn infer_at_call_site(
+        &self,
+        constraints: &ConstraintSetBuilder<'db>,
+        generic_context: GenericContext<'db>,
+    ) -> InferredCall<'db> {
+        let db = self.db;
+        let mut constraint_set_errors = vec![false; self.arguments.len()];
         let mut specialization_errors = Vec::new();
         let mut builder = SpecializationBuilder::new(db, self.env, constraints, generic_context);
 
