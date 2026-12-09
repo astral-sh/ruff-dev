@@ -626,20 +626,28 @@ reveal_type(by_key)  # revealed: dict[int, (int, /) -> object]
 If no specialization fits, we infer every element to report the mismatch.
 
 ```py
-# error: [invalid-assignment] "Object of type `list[int | str]` is not assignable to `list[int] | list[str] | None`"
-mixed: list[int] | list[str] | None = [1, "x", reveal_type(0)]  # revealed: Literal[0]
-
 # error: [invalid-assignment] "Object of type `dict[str, int | str]` is not assignable to `dict[str, int] | dict[str, str] | None`"
 by_value: dict[str, int] | dict[str, str] | None = {"a": 1, "b": "x", "c": reveal_type(0)}  # revealed: Literal[0]
+```
+
+If no specialization fits, removing `None` can still leave a single list type to guide element
+inference. With two list types, neither supplies a preferred type for `default()`.
+
+```py
+def default[T]() -> T:
+    raise NotImplementedError
+
+# error: [invalid-assignment]
+single: list[int] | None = [1, "x", reveal_type(default())]  # revealed: int
+
+# error: [invalid-assignment]
+mixed: list[int] | list[str] | None = [1, "x", reveal_type(default())]  # revealed: Unknown
 ```
 
 Even if multiple dictionary specializations remain, an unpacked mapping receives the union with
 unrelated members removed.
 
 ```py
-def default[T]() -> T:
-    raise NotImplementedError
-
 # error: [invalid-assignment]
 merged: dict[int, int] | dict[str, str] | None = {
     1: 1,

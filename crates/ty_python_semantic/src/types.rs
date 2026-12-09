@@ -2971,12 +2971,12 @@ impl<'db> Type<'db> {
         self.is_dynamic() && !self.is_divergent()
     }
 
-    /// Returns `true` if this type is an awaitable that should be awaited before being discarded.
+    /// Returns `true` if this type is an coroutine that should be awaited before being discarded.
     ///
     /// Currently checks for instances of `types.CoroutineType` (returned by `async def` calls).
-    /// Unions are considered awaitable only if every element is awaitable.
-    /// Intersections are considered awaitable if any positive element is awaitable.
-    fn is_awaitable(self, db: &'db dyn Db) -> bool {
+    /// Unions are considered coroutines only if *every* element is a coroutine.
+    /// Intersections are considered awaitable if any positive element is a coroutine.
+    fn is_coroutine(self, db: &'db dyn Db) -> bool {
         match self {
             Type::NominalInstance(instance) => {
                 matches!(instance.known_class(db), Some(KnownClass::CoroutineType))
@@ -2985,12 +2985,12 @@ impl<'db> Type<'db> {
                 let elements = union.elements(db);
                 // Guard against empty unions (`Never`), since `all()` on an empty
                 // iterator returns `true`.
-                !elements.is_empty() && elements.iter().all(|ty| ty.is_awaitable(db))
+                !elements.is_empty() && elements.iter().all(|ty| ty.is_coroutine(db))
             }
             Type::Intersection(intersection) => intersection
                 .positive(db)
                 .iter()
-                .any(|ty| ty.is_awaitable(db)),
+                .any(|ty| ty.is_coroutine(db)),
             _ => false,
         }
     }
@@ -3861,6 +3861,7 @@ impl<'db> Type<'db> {
     /// Returns [`DiscardDisjointUnionElementsResult::AllDisjoint`] if every union element is removed.
     /// Non-union inputs, including `Never`, are returned unchanged as
     /// [`DiscardDisjointUnionElementsResult::Retained`].
+    #[expect(clippy::unnecessary_wraps, reason = "Salsa returns None during cycles")]
     fn discard_disjoint_union_elements(
         self,
         db: &'db dyn Db,
@@ -3868,14 +3869,42 @@ impl<'db> Type<'db> {
         target: Type<'db>,
         inferable: TypeVarSet<'db>,
     ) -> DiscardDisjointUnionElementsResult<'db> {
-        let builder = ConstraintSetBuilder::new();
-        let constraints = builder.unlimited();
-        let filtered = self.filter_union(db, env, |elem| {
-            !elem
-                .when_disjoint_from(db, env, target, constraints, inferable)
-                .is_always_satisfied(db, env, inferable)
-        });
-        if filtered.is_never() && !self.is_never() {
+        #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+        fn cached_filter<'db>(
+            db: &'db dyn Db,
+            program: Program<'db>,
+            union: UnionType<'db>,
+            target: Type<'db>,
+            inferable: TypeVarSet<'db>,
+        ) -> Option<Type<'db>> {
+            let env = ProgramEnvironment::from_program(program);
+            Some(filter(db, &env, union, target, inferable))
+        }
+
+        fn filter<'db>(
+            db: &'db dyn Db,
+            env: &ProgramEnvironment<'db>,
+            union: UnionType<'db>,
+            target: Type<'db>,
+            inferable: TypeVarSet<'db>,
+        ) -> Type<'db> {
+            let builder = ConstraintSetBuilder::new();
+            let constraints = builder.unlimited();
+            Type::Union(union).filter_union(db, env, |elem| {
+                !elem
+                    .when_disjoint_from(db, env, target, constraints, inferable)
+                    .is_always_satisfied(db, env, inferable)
+            })
+        }
+
+        let Type::Union(union) = self.resolve_type_alias(db) else {
+            return DiscardDisjointUnionElementsResult::Retained(self);
+        };
+
+        // Recompute against the current provisional types while resolving a cycle.
+        let filtered = cached_filter(db, env.program(db), union, target, inferable)
+            .unwrap_or_else(|| filter(db, env, union, target, inferable));
+        if filtered.is_never() {
             DiscardDisjointUnionElementsResult::AllDisjoint
         } else {
             DiscardDisjointUnionElementsResult::Retained(filtered)
