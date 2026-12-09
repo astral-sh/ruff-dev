@@ -604,8 +604,7 @@ x3: list[A] | str = [reveal_type({"value": 1})]  # revealed: A
 reveal_type(x3)  # revealed: list[A]
 ```
 
-If an element rules out a specialization, later elements still get the context of the matching
-specialization. In a dictionary, a key can determine the context for its value.
+Both callbacks take one argument, so only the second specialization gives them a parameter type.
 
 ```py
 callbacks: list[Callable[[str, str], object]] | list[Callable[[int], object]] = [
@@ -614,20 +613,21 @@ callbacks: list[Callable[[str, str], object]] | list[Callable[[int], object]] = 
 ]
 reveal_type(callbacks)  # revealed: list[(int, /) -> object]
 
-names: set[int] | set[str] = {"a", "b"}
-reveal_type(names)  # revealed: set[str]
-
-by_key: dict[str, Callable[[str], object]] | dict[int, Callable[[int], object]] = {
-    1: lambda value: reveal_type(value),  # revealed: int
+handlers: set[Callable[[str, str], object]] | set[Callable[[int], object]] = {
+    lambda x: x,
+    lambda y: reveal_type(y),  # revealed: int
 }
-reveal_type(by_key)  # revealed: dict[int, (int, /) -> object]
+reveal_type(handlers)  # revealed: set[(int, /) -> object]
 ```
 
-If no specialization fits, we infer every element to report the mismatch.
+If neither specialization fits, we still report diagnostics from the callback bodies.
 
 ```py
-# error: [invalid-assignment] "Object of type `dict[str, int | str]` is not assignable to `dict[str, int] | dict[str, str] | None`"
-by_value: dict[str, int] | dict[str, str] | None = {"a": 1, "b": "x", "c": reveal_type(0)}  # revealed: Literal[0]
+# error: [invalid-assignment]
+no_args: list[Callable[[int], int]] | list[Callable[[str], str]] = [
+    lambda: 0,
+    lambda: reveal_type(1),  # revealed: Literal[1]
+]
 ```
 
 If no specialization fits, removing `None` can still leave a single list type to guide element

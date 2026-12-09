@@ -1988,11 +1988,7 @@ fn benchmark_dict_literal_union_context(criterion: &mut Criterion) {
 /// Toolz stores lists of callbacks in a registry. Vary the collection type while
 /// keeping the distinct keyword parameters that rule out most specializations.
 fn benchmark_collections_of_callbacks(criterion: &mut Criterion) {
-    for (kind, prefix, suffix) in [
-        ("list", "[", "]"),
-        ("set", "{", "}"),
-        ("dict", "{'op': ", "}"),
-    ] {
+    for (kind, prefix, suffix) in [("list", "[", "]"), ("set", "{", "}")] {
         let mut code = String::from("registry = {}\n");
         for table in ["first", "second"] {
             writeln!(code, "registry['{table}'] = dict(").unwrap();

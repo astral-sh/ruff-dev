@@ -8549,37 +8549,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             LazyCell::new(|| Type::instance(db, env, class.identity_specialization(db)));
         let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
 
-        // An unpacked mapping receives the whole filtered context. It also contributes
-        // constraints even if it fits the context, to preserve gradual types such as `Any`.
-        let has_dict_unpack = collection_class == KnownClass::Dict
-            && elts
-                .iter()
-                .any(|elts| matches!(elts.as_slice(), [None, Some(_)]));
-
-        // Remove union elements that are unrelated to the collection type.
+        // Remove any union elements of that are unrelated to the collection type.
         //
         // For example, we only want the `list[int]` from `annotation: list[int] | None` if
         // `collection_ty` is `list`.
         let tcx = tcx.map(|annotation| {
-            // For simple type parameters, the unspecialized collection has `Unknown`
-            // arguments and overlaps every specialization of its class. If two survive
-            // filtering, the result is still a union and can't supply an element context.
-            if let Type::Union(union) = annotation
-                && !has_dict_unpack
-                && !union.has_aliases(db)
-                && elt_tys.clone().all(|var| var.typevar(db).is_simple(db))
-                && union
-                    .elements(db)
-                    .iter()
-                    .filter(|ty| {
-                        matches!(ty, Type::NominalInstance(_))
-                            && ty.specialization_of(db, env, class).is_some()
-                    })
-                    .nth(1)
-                    .is_some()
-            {
-                return annotation;
-            }
             let collection_ty = collection_class.to_instance(db, env);
             annotation
                 .discard_disjoint_union_elements(db, env, collection_ty, inferable)
@@ -8708,6 +8682,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             (elt_tcx_constraints, elt_tcx_variance)
         };
+
+        // Dictionary unpacking always contributes constraints on the inferred key and value types,
+        // even when the unpacked mapping is assignable to the context. Keep it on the general path
+        // so gradual types such as `Any` are preserved.
+        let has_dict_unpack = collection_class == KnownClass::Dict
+            && elts
+                .iter()
+                .any(|elts| matches!(elts.as_slice(), [None, Some(_)]));
 
         let mut pre_inferred_elt_tys = None;
 
