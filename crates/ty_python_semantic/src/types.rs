@@ -2540,9 +2540,9 @@ fn object_type_form(db: &dyn Db) -> Type<'_> {
 /// `U` as a nested type. If `U` branches the same way, each layer doubles the
 /// work unless we reuse the result.
 ///
-/// Share this state only through unions, tuples and generic arguments. Start
-/// fresh inside a function, where revisiting that function would trigger its
-/// recursion guard and could change the result for the same union.
+/// Share the union cache through unions, intersections, tuples and generic arguments.
+/// Start a fresh cache for the types inside a function, where revisiting that function
+/// would trigger its recursion guard and could change the result for the same union.
 struct RecursiveTypeNormalizer<'env, 'db> {
     env: &'env ProgramEnvironment<'db>,
     marker: Type<'db>,
@@ -2560,7 +2560,8 @@ impl<'env, 'db> RecursiveTypeNormalizer<'env, 'db> {
         }
     }
 
-    /// Reading the marker makes this pass potentially dependent on the cycle head.
+    /// Record that the result may depend on this head, even if the marker is
+    /// only passed to a fresh normalizer or compared with a different marker.
     fn marker(&mut self) -> Type<'db> {
         self.used_marker = true;
         self.marker
@@ -4198,11 +4199,11 @@ impl<'db> Type<'db> {
             }
             Type::Union(union) => union.normalize_recursive(db, normalizer, false),
             Type::Intersection(intersection) => intersection
-                .recursive_type_normalized_impl(db, env, normalizer.marker(), nested)
+                .normalize_recursive(db, normalizer, nested)
                 .map(Type::Intersection),
             Type::EnumComplement(complement) => complement
                 .to_intersection(db, env)
-                .recursive_type_normalized_impl(db, env, normalizer.marker(), nested),
+                .normalize_recursive(db, normalizer, nested),
             Type::Callable(callable) => callable
                 .recursive_type_normalized_impl(db, env, normalizer.marker(), nested)
                 .map(Type::Callable),
@@ -4213,7 +4214,7 @@ impl<'db> Type<'db> {
                 .normalize_recursive(db, normalizer, nested)
                 .map(Type::NominalInstance),
             Type::FunctionLiteral(function) => function
-                .recursive_type_normalized_impl(db, env, normalizer.marker(), nested)
+                .normalize_recursive(db, normalizer, nested)
                 .map(Type::FunctionLiteral),
             Type::PropertyInstance(property) => property
                 .recursive_type_normalized_impl(db, env, normalizer.marker(), nested)
