@@ -1501,6 +1501,52 @@ def run(value: Error | None, enabled: bool):
         value = Error()
 ```
 
+### Reassigning a callback after a terminal call
+
+If the loop runs, the first call to `stop` prevents the reassignment. Only the original callback can
+reach the final call, so that call must also be terminal.
+
+```py
+from typing import Callable, Never
+
+def run(stop: Callable[[], Never], flag: bool) -> Never:
+    while flag:
+        stop()
+        stop = stop()
+    reveal_type(stop)  # revealed: () -> Never
+    stop()
+```
+
+A generator expression can capture the callback from the enclosing loop.
+
+```py
+from typing import Callable, Never
+
+def run_generator(stop: Callable[[], Never], flag: bool) -> Never:
+    while flag:
+        next(stop for _ in range(2))()
+        stop = stop()
+    reveal_type(stop)  # revealed: () -> Never
+    stop()
+```
+
+The same applies when the loop reassigns the receiver of an awaited method call.
+
+```py
+from typing import Never
+
+class Handler:
+    async def stop(self) -> Never:
+        raise RuntimeError
+
+async def run_async(handler: Handler, flag: bool) -> Never:
+    while flag:
+        await handler.stop()
+        handler = await handler.stop()
+    reveal_type(handler)  # revealed: Handler
+    await handler.stop()
+```
+
 ### Awaiting async `NoReturn` functions
 
 Awaiting an async function annotated as returning `NoReturn` should be treated as terminal, just

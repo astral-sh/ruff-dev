@@ -2954,6 +2954,31 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.add_standalone_expression_impl(expression_node, ExpressionKind::Normal, None)
     }
 
+    fn get_or_add_standalone_expression(&mut self, node: &ast::Expr) -> Expression<'db> {
+        self.expressions_by_node
+            .get(&ExpressionNodeKey::from(node))
+            .copied()
+            .unwrap_or_else(|| self.add_standalone_expression(node))
+    }
+
+    /// Whether an expression can read a binding from an earlier iteration of an enclosing loop.
+    fn reads_loop_binding(&self, expr: &ast::Expr) -> bool {
+        self.in_loop_context()
+            && any_over_expr(expr, |expr| match expr {
+                // A nested scope can capture a loop binding. Its uses belong to a different
+                // use-def map, so conservatively allow for a cycle here.
+                ast::Expr::Lambda(_)
+                | ast::Expr::Generator(_)
+                | ast::Expr::ListComp(_)
+                | ast::Expr::SetComp(_)
+                | ast::Expr::DictComp(_) => true,
+                _ => self
+                    .ast_ids
+                    .try_scoped_use(self.current_scope(), expr)
+                    .is_some_and(|id| self.current_use_def_map().has_loop_header_at_use(id)),
+            })
+    }
+
     /// Record a predicate in the context in which Python tests it.
     fn add_predicate_expression(
         &mut self,
@@ -3020,7 +3045,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 Some(Statement::Definition(self.expect_single_definition(class)))
             }
             ast::Stmt::Expr(ast::StmtExpr { value, .. }) => {
-                Some(Statement::Expression(self.add_standalone_expression(value)))
+                // A call containing a lambda or collection use can already have a
+                // standalone expression for reachability. Share it with statement inference.
+                Some(Statement::Expression(
+                    self.get_or_add_standalone_expression(value),
+                ))
             }
             ast::Stmt::Assign(assign) => {
                 if let [ast::Expr::Name(name)] = &assign.targets[..] {
@@ -4796,12 +4825,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                             self.exception_context_stack_manager
                                 .record_deferred_terminal_context_manager_exit();
                         }
-                        let context_expr = &item.context_expr;
-                        let expression = self
-                            .expressions_by_node
-                            .get(&ExpressionNodeKey::from(context_expr))
-                            .copied()
-                            .unwrap_or_else(|| self.add_standalone_expression(context_expr));
+                        let expression = self.get_or_add_standalone_expression(&item.context_expr);
                         let predicate = PredicateOrLiteral::Predicate(Predicate {
                             node: PredicateNode::ContextManagerSuppresses {
                                 expression,
@@ -5528,6 +5552,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                             })
                             .is_none()
                     {
+                        // The call can guard an assignment that changes its callee on the next
+                        // iteration. Give the callee its own inference query so reachability and
+                        // call checking share a cycle-normalized type before binding the call.
+                        if self.reads_loop_binding(func) {
+                            self.add_standalone_expression_impl(func, ExpressionKind::Callee, None);
+                        }
                         let call_expr = self.add_standalone_expression(value);
 
                         let predicate = Predicate {

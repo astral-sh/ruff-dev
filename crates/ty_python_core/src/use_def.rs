@@ -3095,6 +3095,13 @@ impl<'db> UseDefMapBuilder<'db> {
         self.bindings_by_use[use_id].iter()
     }
 
+    /// Whether this use can see a binding carried from a previous loop iteration.
+    pub(super) fn has_loop_header_at_use(&self, use_id: ScopedUseId) -> bool {
+        self.bindings_at_use(use_id).any(|binding| {
+            self.all_definitions[binding.binding()].binding_kind() == BindingKind::LoopHeader
+        })
+    }
+
     pub(super) fn add_predicate(
         &mut self,
         predicate: PredicateOrLiteral<'db>,
