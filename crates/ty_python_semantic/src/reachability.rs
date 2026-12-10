@@ -1204,25 +1204,6 @@ fn evaluate_projected_narrowing_checkpoint<'db>(
     }
 }
 
-/// Whether a path imposes no narrowing on `place`. A constraint that happens to
-/// preserve `base_ty` can still exclude values on a later loop iteration.
-pub(crate) fn is_unconstrained<'db>(
-    db: &'db dyn Db,
-    scope: ScopeId<'db>,
-    place: ScopedPlaceId,
-    constraint: ScopedNarrowingConstraint,
-    base_ty: Type<'db>,
-) -> bool {
-    match constraint {
-        ScopedNarrowingConstraint::ALWAYS_TRUE => true,
-        ScopedNarrowingConstraint::ALWAYS_FALSE => false,
-        _ => matches!(
-            evaluate_projected_narrowing_checkpoint(db, scope, place, constraint, base_ty),
-            ProjectedNarrowingCheckpoint::Unconstrained
-        ),
-    }
-}
-
 type ProjectionCache = FxHashMap<ScopedNarrowingConstraint, ProjectedNarrowingNodeId>;
 
 /// Returns the earlier constraint in `guard && prefix` or `!guard && prefix`.

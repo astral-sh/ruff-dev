@@ -152,19 +152,22 @@ while random():
 reveal_type(i)  # revealed: int
 ```
 
-### Counters with finitely many values
+### Loop updates with a finite set of results
 
 ```py
 from typing import Literal
 
-def bounded_counters(repeat: bool):
+def bounded_updates(repeat: bool):
+    halved = 8
     bounded = 0
     annotated: Literal[0, 1, 2, 3] = 0
     while repeat:
+        halved //= 2
         annotated += 1  # error: [invalid-assignment] "Literal[1, 2, 3, 4]"
         bounded = bounded + 1
         if bounded == 4:
             break
+    reveal_type(halved)  # revealed: Literal[8, 4, 2, 1, 0]
     reveal_type(bounded)  # revealed: Literal[0, 1, 2, 3, 4]
     reveal_type(annotated)  # revealed: Literal[0, 1, 2, 3]
 
