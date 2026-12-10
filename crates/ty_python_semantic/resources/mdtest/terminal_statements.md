@@ -1682,6 +1682,115 @@ def run() -> Never:
     stop = iter([copy(handler.callback)]).__next__
 ```
 
+### Selecting an overload for a lambda that captures a callback
+
+The lambda calls `sys.exit`, so `invoke` selects the overload that returns `Never`. The later
+assignment to `stop` cannot change the lambda's return type.
+
+```py
+from typing import Callable, Never, overload
+
+@overload
+def invoke(f: Callable[[], Never]) -> Never: ...
+@overload
+def invoke(f: Callable[[], None]) -> None: ...
+def invoke(f: Callable[[], None]) -> None:
+    f()
+
+def run() -> Never:
+    from sys import exit as stop
+
+    invoke(lambda: stop())
+    stop = lambda: 1
+```
+
+### Copying a captured callback in a loop
+
+The replacement depends on the type of `stop` and would change the lambda's return type on the next
+iteration. The first call to `invoke` exits before the copy, so only `sys.exit` reaches the final
+call.
+
+```py
+from copy import copy
+from typing import Callable, Never, overload
+
+@overload
+def invoke(f: Callable[[], Never]) -> Never: ...
+@overload
+def invoke(f: Callable[[], None]) -> None: ...
+def invoke(f: Callable[[], None]) -> None:
+    f()
+
+def run(flag: bool) -> Never:
+    from sys import exit as stop
+
+    while flag:
+        invoke(lambda: stop())
+        stop = iter([copy(stop)]).__next__
+    stop()
+```
+
+### Passing a captured boolean to an overloaded function
+
+The lambda returns `True`, so `stop_if` prevents the assignment of `False`. On every path that
+reaches the return statement, `x` is still true and `result` is unbound.
+
+```py
+from typing import Callable, Literal, Never, TypeVar, overload
+
+@overload
+def stop_if(x: Literal[True]) -> Never: ...
+@overload
+def stop_if(x: Literal[False]) -> None: ...
+def stop_if(x: bool) -> None:
+    if x:
+        raise ValueError
+
+T = TypeVar("T")
+
+def inner(fn: Callable[[], T]) -> T:
+    return fn()
+
+def run(flag: bool) -> int:
+    x = True
+    if flag:
+        stop_if(inner(lambda: x))
+        x = False
+    if not x:
+        result = 1
+    return result  # error: [unresolved-reference]
+```
+
+### Overload selection when `list` is shadowed
+
+Here `list()` constructs a `Wrapper`. The generator yields `True` on the first iteration, so
+`handler.test` exits before the assignment and the final call to `stop_if` is also terminal.
+
+```py
+from typing import Literal, Never, overload
+
+@overload
+def stop_if(x: Literal[True]) -> Never: ...
+@overload
+def stop_if(x: Literal[False]) -> None: ...
+def stop_if(x: bool) -> None:
+    if x:
+        raise ValueError
+
+class Wrapper:
+    test = staticmethod(stop_if)
+
+list = Wrapper
+
+def run(flag: bool) -> Never:
+    x = True
+    handler = list()
+    while flag:
+        handler.test(next(x for _ in [1]))
+        x = False
+    stop_if(x)
+```
+
 ### Awaiting async `NoReturn` functions
 
 Awaiting an async function annotated as returning `NoReturn` should be treated as terminal, just

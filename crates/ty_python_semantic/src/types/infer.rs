@@ -774,9 +774,18 @@ pub(super) fn infer_statement_types<'db>(
     statement: Statement<'db>,
 ) -> StatementInference<'db> {
     match statement {
-        Statement::Expression(expression) => StatementInference::Expression(
-            infer_expression_types(db, expression, TypeContext::default()),
-        ),
+        Statement::Expression(expression) => {
+            // A lambda or inferred collection can need its enclosing statement's types
+            // while reachability is still selecting an overload. If the call guards a
+            // binding used by the argument, these two queries must recover independently.
+            // They can still share the callee, which doesn't depend on argument binding.
+            let input = if expression.kind(db) == ExpressionKind::StatementCall {
+                InferExpression::Statement(StatementExpression::new(db, expression))
+            } else {
+                InferExpression::Bare(expression)
+            };
+            StatementInference::Expression(infer_expression_types_impl(db, input))
+        }
         Statement::Definition(definition) => {
             StatementInference::Definition(definition, infer_definition_types(db, definition))
         }
@@ -832,6 +841,14 @@ fn infer_statement_types_impl<'db>(
 pub(super) enum InferExpression<'db> {
     Bare(Expression<'db>),
     WithContext(ExpressionWithContext<'db>),
+    Statement(StatementExpression<'db>),
+}
+
+/// A call whose enclosing statement is independently inferred for a lambda or collection use.
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+pub(super) struct StatementExpression<'db> {
+    #[returns(copy)]
+    expression: Expression<'db>,
 }
 
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
@@ -858,6 +875,9 @@ impl<'db> InferExpression<'db> {
     fn into_inner(self, db: &'db dyn Db) -> (Expression<'db>, TypeContext<'db>) {
         match self {
             InferExpression::Bare(expression) => (expression, TypeContext::default()),
+            InferExpression::Statement(statement) => {
+                (statement.expression(db), TypeContext::default())
+            }
             InferExpression::WithContext(expression_with_context) => (
                 expression_with_context.expression(db),
                 expression_with_context.tcx(db),

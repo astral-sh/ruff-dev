@@ -13328,11 +13328,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             typevar_binding_context,
             ref expression_cache,
             ref reachability_cache,
-            ref return_types_and_ranges,
             ref dataclass_field_specifiers,
 
             // These fields are type inference results, but do not affect the inference of a given
             // expression.
+            return_types_and_ranges: _,
             legacy_aliases: _,
             context: _,
             collection_use_constraints: _,
@@ -13369,9 +13369,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
         builder.expression_cache.clone_from(expression_cache);
         builder.reachability_cache.clone_from(reachability_cache);
-        builder
-            .return_types_and_ranges
-            .clone_from(return_types_and_ranges);
         builder
             .dataclass_field_specifiers
             .clone_from(dataclass_field_specifiers);
@@ -14357,5 +14354,41 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
                         .zip(safe_mutable_class.generic_origin(db, env))
                         .is_some_and(|(l, r)| l == r)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_db::files::system_path_to_file;
+    use ruff_db::parsed::parsed_module;
+    use ruff_db::system::DbWithWritableSystem as _;
+    use ruff_text_size::TextRange;
+    use ty_python_core::{ProgramFile, global_scope, semantic_index};
+
+    use super::{InferenceRegion, Type, TypeContext, TypeInferenceBuilder};
+    use crate::db::tests::setup_db;
+
+    #[test]
+    fn speculative_expression_inference_does_not_copy_prior_returns() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        db.write_file("/src/main.py", "")?;
+        let file = system_path_to_file(&db, "/src/main.py")?;
+        let env = db.program_environment();
+        let file = ProgramFile::new(&db, file, env.program(&db));
+        let module = parsed_module(&db, file.python_file(&db)).load(&db);
+        let mut builder = TypeInferenceBuilder::new(
+            &db,
+            &env,
+            InferenceRegion::Scope(global_scope(&db, file), TypeContext::default()),
+            semantic_index(&db, file),
+            &module,
+        );
+
+        // Nested overloads can keep several speculative builders alive at once.
+        builder.record_return_type(Type::Never, TextRange::default());
+        let speculative = builder.speculate();
+        let _ = builder.context.finish();
+        assert!(speculative.return_types_and_ranges.is_empty());
+        Ok(())
     }
 }
