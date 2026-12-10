@@ -156,17 +156,22 @@ pub fn use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<UseDefMap<'
 #[derive(Debug, Clone, Default, PartialEq, Eq, get_size2::GetSize)]
 pub struct LoopHeader {
     bindings: FxHashMap<ScopedPlaceId, SmallVec<[LiveBinding; 1]>>,
+    reachability_node_count: usize,
 }
 
 impl LoopHeader {
     fn new() -> Self {
-        Self {
-            bindings: FxHashMap::default(),
-        }
+        Self::default()
     }
 
     fn add_binding(&mut self, place: ScopedPlaceId, binding: LiveBinding) {
         self.bindings.entry(place).or_default().push(binding);
+    }
+
+    /// Returns the number of retained reachability nodes in the outermost loop, `try`, or
+    /// `with` statement containing this header, including its control-flow merges.
+    pub fn reachability_node_count(&self) -> usize {
+        self.reachability_node_count
     }
 
     pub fn bindings_for_place(

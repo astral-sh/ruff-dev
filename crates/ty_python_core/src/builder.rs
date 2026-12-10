@@ -5612,9 +5612,18 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
     }
 
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+        // Inference can cycle through nested loops and the normal and exceptional exits of
+        // enclosing statements. Give the headers in that region a shared analysis budget.
+        let starts_region = matches!(
+            stmt,
+            ast::Stmt::While(_) | ast::Stmt::For(_) | ast::Stmt::Try(_) | ast::Stmt::With(_)
+        ) && self.current_use_def_map_mut().start_loop_region();
         self.push_statement(CurrentStatement::new(stmt));
         self.visit_stmt_impl(stmt);
         let current_statement = self.pop_statement();
+        if starts_region {
+            self.current_use_def_map_mut().finish_loop_region();
+        }
 
         if current_statement.lambda_expressions.is_empty()
             && current_statement.collection_uses.is_empty()

@@ -180,6 +180,15 @@ impl ReachabilityConstraints {
     pub fn used_interiors(&self) -> &[InteriorNode] {
         &self.used_interiors
     }
+
+    /// Counts retained nodes among the first `len` interior nodes allocated by the builder.
+    pub(crate) fn retained_prefix_len(&self, len: usize) -> usize {
+        match &self.used_indices {
+            None => len,
+            Some(indices) if len == indices.len() => self.used_interiors.len(),
+            Some(indices) => indices.rank(len) as usize,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -191,6 +200,10 @@ pub struct ReachabilityConstraintsBuilder {
 }
 
 impl ReachabilityConstraintsBuilder {
+    pub(crate) fn interior_count(&self) -> usize {
+        self.interiors.len()
+    }
+
     /// Returns whether new constraint combinations may lose precision at the arena limit.
     pub(crate) fn is_saturated(&self) -> bool {
         self.interiors.len() >= MAX_INTERIOR_NODES

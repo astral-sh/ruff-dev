@@ -1698,10 +1698,9 @@ fn loop_header_reachability_impl<'db>(
     let mut deleted_reachability = Truthiness::AlwaysFalse;
     let mut deleted_narrowing_constraints = FxIndexSet::default();
     let mut reachable_bindings = FxIndexSet::default();
-    let live_bindings: Vec<_> = loop_header.bindings_for_place(place).collect();
-    let use_exact_reachability = use_def.reachability_constraints().used_interiors().len()
-        <= MAX_EXACT_LOOP_HEADER_REACHABILITY_NODES;
-    for live_binding in live_bindings {
+    let use_exact_reachability =
+        loop_header.reachability_node_count() <= MAX_EXACT_LOOP_HEADER_REACHABILITY_NODES;
+    for live_binding in loop_header.bindings_for_place(place) {
         let reachability = if cycle_initial_cache.is_some() {
             Truthiness::Ambiguous
         } else if use_exact_reachability {

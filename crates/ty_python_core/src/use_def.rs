@@ -250,7 +250,7 @@ use bitvec::slice::BitSlice;
 use hashbrown::hash_table::Entry;
 use std::borrow::{Borrow, Cow};
 use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
-use std::ops::Index;
+use std::ops::{Index, Range};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
@@ -2897,6 +2897,10 @@ pub(super) struct UseDefMapBuilder<'db> {
     /// Loop headers reserved before walking a loop and populated afterward.
     loop_headers: IndexVec<LoopHeaderId, LoopHeader>,
 
+    /// Ranges of loop headers and reachability nodes from the same enclosing statement.
+    loop_regions: ThinVec<(Range<LoopHeaderId>, Range<usize>)>,
+    loop_region_start: Option<(LoopHeaderId, usize)>,
+
     /// Whether this scope has a predicate distinguishing normal and terminal paths through `finally`.
     has_finally_terminal_predicate: bool,
 
@@ -2933,6 +2937,8 @@ impl<'db> UseDefMapBuilder<'db> {
             reachable_symbol_definitions: IndexVec::new(),
             enclosing_snapshots: EnclosingSnapshots::default(),
             loop_headers: IndexVec::new(),
+            loop_regions: ThinVec::new(),
+            loop_region_start: None,
             has_finally_terminal_predicate: false,
             is_class_scope: scope_kind.is_class(),
             reachability_narrowing_enabled: matches!(
@@ -2948,6 +2954,31 @@ impl<'db> UseDefMapBuilder<'db> {
 
     pub(super) fn set_loop_header(&mut self, id: LoopHeaderId, header: LoopHeader) {
         self.loop_headers[id] = header;
+    }
+
+    /// Starts tracking loop headers and reachability nodes. Returns `false` if an enclosing
+    /// statement already covers this one. Only the caller that starts a region finishes it.
+    pub(super) fn start_loop_region(&mut self) -> bool {
+        if self.loop_region_start.is_some() {
+            return false;
+        }
+        self.loop_region_start = Some((
+            self.loop_headers.next_index(),
+            self.reachability_constraints.interior_count(),
+        ));
+        true
+    }
+
+    pub(super) fn finish_loop_region(&mut self) {
+        let next_header = self.loop_headers.next_index();
+        if let Some((first_header, start)) = self.loop_region_start.take()
+            && first_header != next_header
+        {
+            self.loop_regions.push((
+                first_header..next_header,
+                start..self.reachability_constraints.interior_count(),
+            ));
+        }
     }
 
     fn push_definition(&mut self, entry: DefinitionEntry<'db>) -> ScopedDefinitionId {
@@ -4189,7 +4220,17 @@ impl<'db> UseDefMapBuilder<'db> {
             }
         }
         let multi_bindings_by_use = MultiBindingsByUse::from_map(self.multi_bindings_by_use);
-        let loop_headers = self.loop_headers;
+        let reachability_constraints = self.reachability_constraints.build();
+        let mut loop_headers = self.loop_headers;
+        // Graph compaction removes temporary nodes. The retained counts are available in
+        // constant time from the rank index, and each header belongs to exactly one region.
+        for (headers, nodes) in self.loop_regions {
+            let count = reachability_constraints.retained_prefix_len(nodes.end)
+                - reachability_constraints.retained_prefix_len(nodes.start);
+            for header in &mut loop_headers[headers] {
+                header.reachability_node_count = count;
+            }
+        }
         let mut boolean_test_roots = self.boolean_test_roots;
         // In `body if test else other`, we visit `test` before `body`, but node indices follow
         // source order. Sort the recorded IDs so root membership can use binary search.
@@ -4213,7 +4254,6 @@ impl<'db> UseDefMapBuilder<'db> {
         let predicates = self.predicates.build();
         let predicate_narrowing_targets =
             PredicateNarrowingTargets::from_entries(self.predicate_narrowing_targets);
-        let reachability_constraints = self.reachability_constraints.build();
         let narrowing_constraints = self.narrowing_constraints.build();
         let constraint_tables = (!reachability_constraints.used_interiors().is_empty()
             || !narrowing_constraints.is_empty())
