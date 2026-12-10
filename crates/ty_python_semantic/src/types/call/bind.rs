@@ -309,79 +309,6 @@ fn uses_legacy_inference<'db>(db: &'db dyn Db, generic_context: GenericContext<'
         .any(|typevar| typevar.is_paramspec(db) || typevar.is_typevartuple(db))
 }
 
-/// Return the upper bound used as context for an argument to a bare type variable.
-fn argument_context_bound<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    parameter: Type<'db>,
-) -> Option<Type<'db>> {
-    parameter
-        .as_typevar()
-        .filter(|var| !var.is_paramspec(db))?
-        .typevar(db)
-        .upper_bound(db, env)
-}
-
-/// Return whether a concrete argument rules out this overload before argument type expansion.
-///
-/// Return context and sibling arguments can still constrain the type variables. Reject
-/// only unconditional mismatches, including a mismatch for any member of a union argument.
-fn argument_rules_out_overload<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    argument: Type<'db>,
-    parameter: Type<'db>,
-    alternatives: &[Type<'db>],
-    generic_context: Option<GenericContext<'db>>,
-) -> bool {
-    let inferable =
-        generic_context.map_or(TypeVarSet::None, |context| context.inferable_typevars(db));
-    let unknown = OnceCell::new();
-    let rules_out = |value: Type<'db>| {
-        if !matches!(
-            value,
-            Type::NominalInstance(_)
-                | Type::LiteralValue(_)
-                | Type::ClassLiteral(_)
-                | Type::GenericAlias(_)
-        ) {
-            return false;
-        }
-        let incompatible = |target, variables| {
-            value
-                .when_assignable_to_owned(db, env, target, variables)
-                .query(|_, when| when.is_trivially_never_satisfied())
-        };
-        if !incompatible(parameter, inferable) {
-            return false;
-        }
-        let Some(context) = generic_context else {
-            return true;
-        };
-
-        // Nested invariant type arguments can make the solver fall back to Unknown.
-        // For example, `Cell[Cell[int] | Cell[str]]` can match `Cell[Cell[T]]` this way.
-        // A single concrete argument must still respect the bound in a `T` or
-        // `type[T]` alternative. For a union such as `Any | None`, another member
-        // can make even those alternatives gradual.
-        alternatives.iter().copied().all(|arm| {
-            if !matches!(argument, Type::Union(_))
-                && (matches!(arm, Type::TypeVar(_))
-                    || matches!(arm, Type::SubclassOf(sub) if sub.into_type_var().is_some()))
-            {
-                return true;
-            }
-            let unknown = *unknown.get_or_init(|| context.unknown_specialization(db, None));
-            let gradual = arm.apply_specialization(db, unknown);
-            gradual == arm || incompatible(gradual, TypeVarSet::None)
-        })
-    };
-    match argument {
-        Type::Union(union) => union.elements(db).iter().copied().any(rules_out),
-        value => rules_out(value),
-    }
-}
-
 /// A single callable item within the union/intersection structure.
 /// Either a regular callable, or a constructor callable.
 #[derive(Debug, Clone, get_size2::GetSize, salsa::SalsaValue)]
@@ -1874,110 +1801,106 @@ impl<'db> Bindings<'db> {
         }
     }
 
-    /// Rule out overloads using arguments inferred without an expected type.
+    /// Check whether the call has competing overloads, at least one of them generic.
+    /// Skip known functions and constructor chains that supply their own argument contexts.
+    pub(crate) fn can_precheck_overloads(&self, db: &'db dyn Db) -> bool {
+        let Some(item) = self.single_item() else {
+            return false;
+        };
+        let binding = item.callable();
+        binding.overloads.len() > 1
+            && binding.matching_overloads().nth(1).is_some()
+            && binding
+                .matching_overloads()
+                .any(|(_, o)| o.signature.generic_context.is_some())
+            && binding
+                .callable_type
+                .as_function_literal()
+                .is_none_or(|f| f.known(db).is_none())
+            && item
+                .as_constructor()
+                .is_none_or(|c| c.downstream_constructor.is_none())
+    }
+
+    /// Rule out direct matches using argument types inferred without context.
     ///
-    /// The remaining overloads are candidates for an unexpanded call. The flag is
-    /// true if *all* arguments can use the supplied types for every candidate.
+    /// Check all parameter contexts, even in overloads ruled out by another argument.
+    /// Return `None` if any could reinterpret a value. For example, a sibling argument
+    /// or the expected return type can specialize a bare type variable to a `TypeForm`.
     pub(crate) fn precheck_overloads(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        values: &[Option<Type<'db>>],
-    ) -> Option<(Self, bool)> {
-        let item = self.single_item()?;
-        let binding = item.callable();
+        arguments: &CallArguments<'_, 'db>,
+    ) -> Option<Self> {
+        let binding = self.single_element()?;
         let mut rejected = SmallVec::<[usize; 4]>::new();
-        // A downstream constructor supplies its own argument contexts.
-        let mut use_values = values.iter().all(Option::is_some)
-            && item
-                .as_constructor()
-                .is_none_or(|constructor| constructor.downstream_constructor.is_none());
-
-        'candidate: for (index, overload) in binding.matching_overloads() {
-            let parameters = overload.signature.parameters();
-            // Assignability can reject a valid argument before the legacy solver
-            // has inferred a ParamSpec or a TypeVarTuple.
-            let generic_context = overload.signature.generic_context;
-            if parameters.as_paramspec_with_prefix().is_some()
-                || generic_context.is_some_and(|context| uses_legacy_inference(db, context))
+        for (index, overload) in binding.matching_overloads() {
+            let generic = overload.signature.generic_context;
+            if !overload.can_defer_literal_mismatches()
+                || generic.is_some_and(|g| uses_legacy_inference(db, g))
             {
                 return None;
             }
-            let mut needs_context = false;
-            for (argument_index, value) in values.iter().enumerate() {
-                let argument =
-                    overload.matched_argument_for_call_argument(binding, argument_index)?;
-                let [matched] = argument.parameters.as_slice() else {
+            let mut mismatch = false;
+            for (i, argument) in arguments.iter().enumerate() {
+                let matched = overload.matched_argument_for_call_argument(binding, i)?;
+                let [matched] = matched.parameters.as_slice() else {
                     return None;
                 };
-                let parameter = &parameters[matched.index];
-                if matched.expected_type.is_some() || parameter.has_starred_annotation() {
-                    needs_context = true;
-                    continue;
+                let param = &overload.signature.parameters()[matched.index];
+                if param.is_variadic()
+                    || param.is_keyword_variadic()
+                    || matched.expected_type.is_some()
+                {
+                    return None;
                 }
 
-                let formal = parameter.annotated_type();
-                let expanded = argument_context_bound(db, env, formal)
-                    .unwrap_or(formal)
-                    .expand_top_level_aliases(db, env);
-                let arms = expanded
+                let value = argument.source_type();
+                let formal = param.annotated_type();
+                let context = formal.expand_top_level_aliases(db, env);
+                let arms = context
                     .as_union()
-                    .map_or(std::slice::from_ref(&expanded), |union| union.elements(db));
-                // Keep all contexts if an argument like "int" could be a type expression.
-                // Specialization can introduce a TypeForm into T | list[T], unless
-                // T has a nominal upper bound other than object.
+                    .map_or(std::slice::from_ref(&context), |u| u.elements(db));
                 if arms.iter().any(|arm| match arm {
-                    Type::TypeForm(_) => true,
-                    Type::TypeVar(var) => {
-                        var.typevar(db).upper_bound(db, env).is_none_or(|bound| {
-                            let bound = bound.resolve_type_alias(db);
-                            !bound.is_nominal_instance() || bound.is_object()
-                        })
+                    Type::TypeForm(_) | Type::TypeVar(_) | Type::Intersection(_) => true,
+                    Type::LiteralValue(_) => {
+                        value.is_some_and(|ty| ty.as_literal_value().is_some())
                     }
                     _ => false,
                 }) {
                     return None;
                 }
-                let Some(actual) = *value else { continue };
-                // A matching literal annotation, including one inferred for a type
-                // variable, prevents promotion.
-                if arms.iter().any(|arm| {
-                    matches!(arm, Type::Intersection(_))
-                        || (matches!(arm, Type::LiteralValue(_) | Type::TypeVar(_))
-                            && actual.as_literal_value().is_some())
-                }) {
-                    needs_context = true;
+                let Some(value) = value else { continue };
+                if mismatch || value == formal || formal.is_dynamic() {
                     continue;
                 }
 
-                if actual == formal
-                    || formal.is_dynamic()
-                    || parameter.is_variadic()
-                    || parameter.is_keyword_variadic()
-                {
-                    continue;
-                }
-
-                if argument_rules_out_overload(db, env, actual, formal, arms, generic_context) {
-                    rejected.push(index);
-                    continue 'candidate;
-                }
+                // Reject only if the mismatch persists even with Unknown for every inferable
+                // variable. In particular, list[Unknown] accepts list[int] despite invariance.
+                let relaxed = generic.map_or(formal, |context| {
+                    formal.apply_specialization(db, context.unknown_specialization(db, None))
+                });
+                mismatch = value
+                    .when_assignable_to_owned(db, env, relaxed, TypeVarSet::None)
+                    .query(|_, when| when.is_trivially_never_satisfied());
             }
-            use_values &= !needs_context;
+            if mismatch {
+                rejected.push(index);
+            }
         }
-        if (rejected.is_empty() && !use_values)
-            || rejected.len() == binding.matching_overloads().count()
+
+        if rejected.len() == binding.matching_overloads().count()
+            || (rejected.is_empty() && arguments.iter().any(|arg| arg.source_type().is_none()))
         {
             return None;
         }
-
-        // Preserve the overload indices used when refining the return types of builtins.
         let mut direct = self.clone();
-        let callable = direct.iter_flat_mut().next()?;
+        let binding = direct.iter_flat_mut().next()?;
         for index in rejected {
-            callable.overloads[index].mark_as_unmatched_overload();
+            binding.overloads[index].mark_as_unmatched_overload();
         }
-        Some((direct, use_values))
+        Some(direct)
     }
 
     fn single_item(&self) -> Option<&CallableItem<'db>> {
@@ -5016,14 +4939,11 @@ impl<'db> CallableBinding<'db> {
         }
     }
 
-    /// Returns whether overload resolution needed to expand the argument types.
-    pub(crate) fn used_argument_expansion(&self) -> bool {
+    /// Return whether a successful call was resolved using the unexpanded arguments.
+    pub(crate) fn resolved_without_expansion(&self) -> bool {
         matches!(
             self.overload_call_result,
-            Some(
-                OverloadCallResult::ArgumentTypeExpansion(_)
-                    | OverloadCallResult::ArgumentTypeExpansionLimitReached(_)
-            )
+            None | Some(OverloadCallResult::Ambiguous(_))
         )
     }
 
@@ -10275,7 +10195,11 @@ impl<'db> Binding<'db> {
         // e.g., `typing.Self`, use the upper bound as type context. ParamSpec components
         // need to reach generic call specialization below, where earlier arguments can
         // specialize the full `ParamSpec`.
-        if let Some(bound) = argument_context_bound(db, env, parameter_type) {
+        if let Type::TypeVar(typevar) = parameter_type
+            && !typevar.is_paramspec(db)
+            && let Some(TypeVarBoundOrConstraints::UpperBound(bound)) =
+                typevar.typevar(db).bound_or_constraints(db, env)
+        {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
                 TypeContext::new(Some(bound), TypeContextKind::Validity),

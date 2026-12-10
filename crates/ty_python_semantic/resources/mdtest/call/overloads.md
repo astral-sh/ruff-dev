@@ -3206,6 +3206,28 @@ def _(reader: Reader, codec: Codec[float], data: list[bytes]):
     reveal_type(bad)  # revealed: str
 ```
 
+### A list literal can change type after specialization
+
+`depth=0` rules out the last overload. We still need to infer `[1]` with the first overload's
+specialized parameter type. A variable annotated as `list[int]` already has a fixed element type.
+
+```py
+from typing import overload
+
+type Tree[T] = T | list[Tree[T]]
+
+@overload
+def read[T](nodes: list[Tree[T]], *, depth: int) -> T: ...
+@overload
+def read(nodes: object, *, depth: int) -> bytes: ...
+@overload
+def read(nodes: object, *, depth: None) -> str: ...
+def read(nodes, *, depth): ...
+def _(nodes: list[int]):
+    reveal_type(read([1], depth=0))  # revealed: int | list[Tree[int]]
+    reveal_type(read(nodes, depth=0))  # revealed: bytes
+```
+
 ### A string can be a type expression in a generic overload
 
 ```py
