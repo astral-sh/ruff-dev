@@ -932,7 +932,7 @@ pub struct ProjectManagerOptions {
     /// - With `"uv"`, ty uses [uv](https://docs.astral.sh/uv/) to discover the workspace root,
     ///   Python environment, and dependency metadata. The environment must already be synchronized;
     ///   ty does not install project dependencies. uv may update the lockfile. This requires
-    ///   uv 0.12.3 or newer.
+    ///   uv 0.13.2 or newer.
     ///
     /// An explicit `TY_UV` takes precedence over this setting. If your editor marks the workspace
     /// as untrusted, ty discovers the project without running uv.
@@ -952,7 +952,7 @@ pub struct ProjectManagerOptions {
     ///   Install any third-party packages the script needs in that environment.
     /// - With `"uv"`, each script gets its own Python environment. ty uses
     ///   [uv](https://docs.astral.sh/uv/) to install the script's declared dependencies there
-    ///   and resolves imports from that environment. This requires uv 0.12.3 or newer.
+    ///   and resolves imports from that environment. This requires uv 0.13.2 or newer.
     ///
     /// If a script has an inline `[tool.ty]` table, its `project-manager.script` setting
     /// takes precedence. Otherwise, the script inherits the project's value.
@@ -1786,8 +1786,8 @@ pub struct AnalysisOptions {
     /// Lambda functions are not affected by this setting and their return type will always
     /// be inferred.
     ///
-    /// Return types for generator functions and asynchronous functions are currently not
-    /// inferred, but we plan to change this soon.
+    /// Return types for generator functions are currently not inferred, but we plan to
+    /// change this soon.
     ///
     /// Functions in stubs and `if TYPE_CHECKING` blocks are never considered for return type
     /// inference.
