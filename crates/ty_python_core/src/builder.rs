@@ -2961,34 +2961,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             .unwrap_or_else(|| self.add_standalone_expression(node))
     }
 
-    /// Whether a later assignment guarded by this call can affect the type of its callee.
-    fn callee_needs_cycle_recovery(&self, callee: &ast::Expr, has_nested_scope: bool) -> bool {
-        let in_loop = self.in_loop_context();
-        let declarations = &self
-            .current_scope_info()
-            .this_scope_global_or_nonlocal_declarations;
-        if !in_loop && declarations.is_empty() && !has_nested_scope {
-            return false;
-        }
-
-        any_over_expr(callee, |expr| match expr {
-            // A write to an enclosing scope can reach this call on a later invocation.
-            ast::Expr::Name(name) if declarations.contains_key(&name.id) => true,
-            // A nested scope can capture a loop binding or read a name before its
-            // `global` or `nonlocal` declaration in the enclosing scope.
-            ast::Expr::Lambda(_)
-            | ast::Expr::Generator(_)
-            | ast::Expr::ListComp(_)
-            | ast::Expr::SetComp(_)
-            | ast::Expr::DictComp(_) => true,
-            _ if in_loop => self
-                .ast_ids
-                .try_scoped_use(self.current_scope(), expr)
-                .is_some_and(|id| self.current_use_def_map().has_loop_header_at_use(id)),
-            _ => false,
-        })
-    }
-
     /// Record a predicate in the context in which Python tests it.
     fn add_predicate_expression(
         &mut self,
@@ -5528,7 +5500,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     }
                 }
 
-                let scopes_before = self.scopes.len();
                 self.visit_expr(value);
 
                 // If the statement is a call (or an `await` wrapping a call), it could
@@ -5563,13 +5534,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                             })
                             .is_none()
                     {
-                        // Give the callee its own inference query so reachability and call
-                        // checking share a cycle-normalized type before binding the call.
-                        let has_nested_scope = self.scopes.len() != scopes_before;
-                        if self.callee_needs_cycle_recovery(func, has_nested_scope) {
-                            self.add_standalone_expression_impl(func, ExpressionKind::Callee, None);
-                        }
-                        let call_expr = self.add_standalone_expression(value);
+                        let call_expr = self.add_standalone_expression_impl(
+                            value,
+                            ExpressionKind::StatementCall,
+                            None,
+                        );
 
                         let predicate = Predicate {
                             node: PredicateNode::IsNonTerminalCall(call_expr),

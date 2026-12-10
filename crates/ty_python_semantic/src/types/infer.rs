@@ -688,29 +688,47 @@ pub(crate) fn infer_same_file_expression_type<'db>(
     inference.expression_type(expression.node_ref(db))
 }
 
-/// Infer the callee of a statement-level call and indicate whether its result is awaited.
-///
-/// Reachability only needs the callee type until overload selection or specialization requires
-/// the arguments. Checking the statement infers the callee together with its arguments and
-/// retains all their expression types and diagnostics in the enclosing region.
-pub(crate) fn infer_statement_callee<'db>(
+/// Infer only the callee of a direct or awaited call statement. Reachability can
+/// depend on the very bindings it guards, even indirectly via attributes or imports.
+/// Share the cycle-normalized callee with statement checking before binding arguments.
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|db: &'db dyn Db, id, _, expression: Expression<'db>| {
+        ExpressionInference::cycle_initial(expression.scope(db), Type::divergent(id))
+    },
+    cycle_fn=|db: &'db dyn Db, cycle, previous: &ExpressionInference<'db>, inference: ExpressionInference<'db>, expression: Expression<'db>| {
+        let env = ProgramEnvironment::from_scope(expression.scope(db));
+        inference.cycle_normalized(db, &env, previous, cycle)
+    },
+    heap_size=ruff_memory_usage::heap_size
+)]
+fn infer_statement_callee_types<'db>(
     db: &'db dyn Db,
     expression: Expression<'db>,
-) -> Option<(Type<'db>, bool)> {
+) -> ExpressionInference<'db> {
     let index = semantic_index(db, expression.program_file(db));
     let module = parsed_module(db, index.python_file).load(db);
-    let StatementCall { call, is_await } =
-        StatementCall::from_expression(expression.node_ref(db).node(&module))?;
     let env = ProgramEnvironment::from_program(index.program);
-    let ty = TypeInferenceBuilder::new(
+    TypeInferenceBuilder::new(
         db,
         &env,
         InferenceRegion::Expression(expression, TypeContext::default()),
         index,
         &module,
     )
-    .finish_callee_type(&call.func);
-    Some((ty, is_await))
+    .finish_statement_callee(expression.node_ref(db).node(&module))
+}
+
+pub(crate) fn infer_statement_callee<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> (Type<'db>, bool) {
+    let module = parsed_module(db, expression.python_file(db)).load(db);
+    let StatementCall { call, is_await } =
+        StatementCall::from_expression(expression.node_ref(db).node(&module))
+            .expect("expected a call statement");
+    let inference = infer_statement_callee_types(db, expression);
+    (inference.expression_type(&call.func), is_await)
 }
 
 /// Infers the type of an expression where the expression might come from another file.

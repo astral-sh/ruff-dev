@@ -2036,11 +2036,7 @@ fn analyze_single_pattern_predicate_kind<'db>(
 )]
 fn analyze_non_terminal_call<'db>(db: &'db dyn Db, expression: Expression<'db>) -> Truthiness {
     let env = ProgramEnvironment::from_scope(expression.scope(db));
-    // Inferring the callee in this query lets cycles converge on whether the call returns.
-    // Most signatures answer that question without requiring argument inference.
-    let Some((ty, is_await)) = infer_statement_callee(db, expression) else {
-        return Truthiness::AlwaysTrue;
-    };
+    let (ty, is_await) = infer_statement_callee(db, expression);
     is_non_terminal_call(db, &env, ty, is_await, || {
         infer_same_file_expression_type(db, expression, TypeContext::default())
     })
@@ -2055,17 +2051,29 @@ pub(crate) fn is_non_terminal_call<'db>(
     is_await: bool,
     call_type: impl FnOnce() -> Type<'db>,
 ) -> Truthiness {
+    non_terminal_from_callee(db, env, ty, is_await)
+        .unwrap_or_else(|| Truthiness::from(!call_type().is_equivalent_to(db, env, Type::Never)))
+}
+
+/// Determines whether a call can return from the callee alone. Returns `None` when
+/// overload selection, specialization or awaiting requires the result of the call.
+pub(crate) fn non_terminal_from_callee<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    is_await: bool,
+) -> Option<Truthiness> {
     // Short-circuit for well-known types that are known not to return `Never` when called. Without
     // the short-circuit, we've seen that threads keep blocking each other because they all try to
     // acquire Salsa's `CallableType` lock that ensures each type is only interned once. The lock is
     // so heavily congested because there are only very few dynamic types, in which case Salsa's
     // sharding the locks by value doesn't help much. See <https://github.com/astral-sh/ty/issues/968>.
     if matches!(ty, Type::Dynamic(_)) {
-        return Truthiness::AlwaysTrue;
+        return Some(Truthiness::AlwaysTrue);
     }
 
     let Some(callables) = ty.try_upcast_to_callable(db, env) else {
-        return Truthiness::AlwaysTrue;
+        return Some(Truthiness::AlwaysTrue);
     };
 
     let mut no_overloads_return_never = true;
@@ -2080,11 +2088,11 @@ pub(crate) fn is_non_terminal_call<'db>(
     }
 
     if no_overloads_return_never && !any_overload_is_generic && !is_await {
-        Truthiness::AlwaysTrue
-    } else if all_overloads_return_never || call_type().is_equivalent_to(db, env, Type::Never) {
-        Truthiness::AlwaysFalse
+        Some(Truthiness::AlwaysTrue)
+    } else if all_overloads_return_never {
+        Some(Truthiness::AlwaysFalse)
     } else {
-        Truthiness::AlwaysTrue
+        None
     }
 }
 

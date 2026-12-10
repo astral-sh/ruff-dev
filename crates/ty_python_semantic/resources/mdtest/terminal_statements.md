@@ -1595,6 +1595,93 @@ def run() -> Never:
     stop = [stop].pop
 ```
 
+### Calling a global callback through its module
+
+`callbacks.stop` reads the same binding that `run` would replace if the call returned.
+
+`callbacks.py`:
+
+```py
+from sys import exit as stop
+from typing import Never
+
+def run() -> Never:
+    global stop
+    import callbacks
+
+    callbacks.stop()
+    stop = [callbacks.stop].pop
+```
+
+### Calling a callback through a circular re-export
+
+`plugin.action` re-exports `app.stop` under a different name. Calling it prevents the reassignment,
+so `run` always calls the original `sys.exit`.
+
+`app.py`:
+
+```py
+from sys import exit as stop
+from typing import Never
+import plugin
+
+if input():
+    plugin.action()
+    stop = [plugin.action].pop
+
+def run() -> Never:
+    stop()
+```
+
+`plugin.py`:
+
+```py
+from app import stop as action
+```
+
+### Storing a terminal callback on an instance
+
+The constructor captures `stop`. If the branch runs, calling the stored callback exits before the
+assignment. Otherwise the final call still invokes `sys.exit`.
+
+```py
+from typing import Never
+
+def run(flag: bool) -> Never:
+    from sys import exit as stop
+
+    class Handler:
+        def __init__(self):
+            self.callback = stop
+
+    handler = Handler()
+    if flag:
+        handler.callback()
+        stop = [handler.callback].pop
+    stop()
+```
+
+### Copying a callback after a terminal call
+
+The replacement would return a copy of the very callback the constructor reads from `stop`.
+Inference converges even though checking this unreachable assignment depends on the type of `stop`.
+
+```py
+from copy import copy
+from typing import Never
+
+def run() -> Never:
+    from sys import exit as stop
+
+    class Handler:
+        def __init__(self):
+            self.callback = stop
+
+    handler = Handler()
+    handler.callback()
+    stop = iter([copy(handler.callback)]).__next__
+```
+
 ### Awaiting async `NoReturn` functions
 
 Awaiting an async function annotated as returning `NoReturn` should be treated as terminal, just

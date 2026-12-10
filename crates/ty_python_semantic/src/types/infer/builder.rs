@@ -26,6 +26,7 @@ use smallvec::SmallVec;
 use strum::IntoEnumIterator;
 use ty_module_resolver::{ModuleName, resolve_module};
 use ty_python_core::ast_ids::HasScopedUseId;
+use ty_python_core::predicate::StatementCall;
 use ty_python_core::statement::StatementInner;
 
 use super::{
@@ -33,7 +34,8 @@ use super::{
     DefinitionInferenceExtra, DefinitionTypes, ExpressionInference, ExpressionInferenceExtra,
     FrozenMap, FrozenSet, FrozenValueMap, FunctionDecoratorInference, InferenceRegion,
     OtherDefinitionInferenceExtra, ScopeInference, ScopeInferenceExtra, infer_deferred_types,
-    infer_definition_types, infer_expression_types, infer_unpack_types,
+    infer_definition_types, infer_expression_types, infer_statement_callee_types,
+    infer_unpack_types,
 };
 use crate::diagnostic::format_enumeration;
 use crate::place::{
@@ -1712,9 +1714,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.setup_dataclass_field_specifiers();
 
         match expression.kind(self.db()) {
-            ExpressionKind::Callee => {
-                self.context.inference_flags |= InferenceFlags::CHECK_UNBOUND_TYPEVARS;
-                self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
+            ExpressionKind::StatementCall => {
+                self.infer_statement_call(
+                    expression.node_ref(self.db()).node(self.module()),
+                    infer_statement_callee_types(self.db(), expression),
+                );
             }
             ExpressionKind::Normal | ExpressionKind::Predicate { .. } => {
                 self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
@@ -2413,9 +2417,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 node_index: _,
                 value,
             }) => {
-                // If this is a call expression, we would have added an `IsNonTerminalCall`
-                // constraint, meaning this will be a standalone expression.
-                self.infer_maybe_standalone_expression(value, TypeContext::default());
+                self.infer_expression_statement(value);
             }
             ast::Stmt::If(if_statement) => self.infer_if_statement(if_statement),
             ast::Stmt::Try(try_statement) => self.infer_try_statement(try_statement),
@@ -2485,6 +2487,43 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             definition,
             &DeclaredAndInferredType::are_the_same_type(type_alias_ty),
         );
+    }
+
+    fn infer_expression_statement(&mut self, value: &ast::Expr) {
+        let tcx = TypeContext::default();
+        let Some(expression) = self.index.try_expression(value) else {
+            self.infer_expression(value, tcx);
+            return;
+        };
+
+        // If the signature decides reachability, only the callee needs a shared inference
+        // result. Keep argument types and diagnostics in the scope in that case.
+        // Class bodies need the expression region's dataclass field specifiers.
+        let db = self.db();
+        if let ast::Expr::Call(call) = value
+            && expression.kind(db) == ExpressionKind::StatementCall
+            && !self
+                .index
+                .scope(self.scope().file_scope_id(db))
+                .kind()
+                .is_class()
+        {
+            let callee = infer_statement_callee_types(db, expression);
+            let callable_type = callee.expression_type(&call.func);
+            if crate::reachability::non_terminal_from_callee(
+                db,
+                self.program_environment(),
+                callable_type,
+                false,
+            )
+            .is_some()
+            {
+                self.infer_statement_call(value, callee);
+                return;
+            }
+        }
+
+        self.infer_standalone_expression_impl(value, expression, tcx);
     }
 
     fn infer_if_statement(&mut self, if_statement: &ast::StmtIf) {
@@ -10065,13 +10104,26 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         callable_type
     }
 
-    /// Infer a statement's callee without retaining its subexpression types or diagnostics.
-    pub(super) fn finish_callee_type(mut self, callee: &ast::Expr) -> Type<'db> {
-        self.context.suppress_diagnostics();
+    pub(super) fn finish_statement_callee(mut self, value: &ast::Expr) -> ExpressionInference<'db> {
         self.setup_dataclass_field_specifiers();
-        let ty = self.infer_callee(callee);
-        self.context.defuse();
-        ty
+        let StatementCall { call, .. } =
+            StatementCall::from_expression(value).expect("expected a call statement");
+        self.infer_callee(&call.func);
+        self.into_expression_inference()
+    }
+
+    fn infer_statement_call(&mut self, value: &ast::Expr, callee: &ExpressionInference<'db>) {
+        let StatementCall { call, .. } =
+            StatementCall::from_expression(value).expect("expected a call statement");
+        self.extend_expression(callee);
+        let callable_type = callee.expression_type(&call.func);
+        let tcx = TypeContext::default();
+        let mut ty = self.infer_call_expression_impl(call, callable_type, tcx);
+        if let ast::Expr::Await(await_expr) = value {
+            self.finish_expression_type(&await_expr.value, ty, tcx);
+            ty = self.await_result_type(&await_expr.value, ty);
+        }
+        self.finish_expression_type(value, ty, tcx);
     }
 
     fn infer_empty_list_or_set_constructor(
