@@ -1474,6 +1474,33 @@ def _() -> NoReturn:
     C().die()
 ```
 
+### Calling a handler selected in a loop
+
+After `TypeIs` narrows the receiver, the handler it returns is known to terminate. Only the other
+branch can reach the next assignment.
+
+```py
+from typing import Callable
+from typing_extensions import Never, TypeIs
+
+class Error:
+    def handler(self) -> Callable[[], Never]:
+        return self.stop
+
+    def stop(self) -> Never:
+        raise RuntimeError
+
+def failed(value: Error | None) -> TypeIs[Error]:
+    return value is not None
+
+def run(value: Error | None, enabled: bool):
+    while enabled:
+        if failed(value):
+            value.handler()()
+        reveal_type(value)  # revealed: None
+        value = Error()
+```
+
 ### Awaiting async `NoReturn` functions
 
 Awaiting an async function annotated as returning `NoReturn` should be treated as terminal, just

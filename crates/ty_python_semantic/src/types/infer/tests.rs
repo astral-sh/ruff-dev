@@ -2448,14 +2448,6 @@ fn statement_call_index_survives_unrelated_revisions() -> anyhow::Result<()> {
     semantic_index(&db, program_file(&db, file));
     let events = db.take_salsa_events();
     assert_function_query_was_not_run(&db, semantic_index, program_file(&db, file), &events);
-    assert!(
-        !events.iter().any(|event| matches!(
-            event.kind,
-            salsa::EventKind::DidValidateInternedValue { key, .. }
-                if db.ingredient_debug_name(key.ingredient_index()) == "CallableAndCallExpr"
-        )),
-        "validating the semantic index depended on an interned call key"
-    );
 
     db.write_file("/src/project/target.py", format!("{source}changed = 1\n"))?;
     semantic_index(&db, program_file(&db, file));

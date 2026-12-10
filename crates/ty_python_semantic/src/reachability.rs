@@ -206,8 +206,8 @@ use crate::{
         class_pattern_coverage_target, definite_match_pattern_type,
         definite_match_pattern_type_for_subject, equality_truthiness, expand_type,
         infer_narrowing_constraints, infer_predicate_truthiness, infer_same_file_expression_type,
-        mapping_pattern_type, pattern_binding_fallthrough_type, same_enum_or_pattern_type,
-        sequence_pattern_type_builder, singleton_pattern_type,
+        infer_statement_callee, mapping_pattern_type, pattern_binding_fallthrough_type,
+        same_enum_or_pattern_type, sequence_pattern_type_builder, singleton_pattern_type,
     },
 };
 use ruff_index::{Idx, IndexSlice};
@@ -227,8 +227,7 @@ use ty_python_core::{
     place::ScopedPlaceId,
     place_table,
     predicate::{
-        CallableAndCallExpr, PatternPredicate, PatternPredicateKind, Predicate, PredicateNode,
-        ScopedPredicateId,
+        PatternPredicate, PatternPredicateKind, Predicate, PredicateNode, ScopedPredicateId,
     },
     reachability_constraints::{
         InteriorNode, ReachabilityConstraints, ScopedReachabilityConstraintId,
@@ -602,8 +601,8 @@ const NARROWING_EVALUATION_CHECKPOINT_INTERVAL: usize = 8;
 fn predicate_scope<'db>(db: &'db dyn Db, predicate: &Predicate<'db>) -> ScopeId<'db> {
     match predicate.node {
         PredicateNode::Expression(expression)
+        | PredicateNode::IsNonTerminalCall(expression)
         | PredicateNode::ContextManagerSuppresses { expression, .. } => expression.scope(db),
-        PredicateNode::IsNonTerminalCall(call) => call.callable(db).scope(db),
         PredicateNode::Pattern(pattern) => pattern.scope(db),
         PredicateNode::FinallyNormalPathImpossible { scope, .. } => scope,
         PredicateNode::OrPatternAlternative(scope) => scope,
@@ -2025,8 +2024,7 @@ fn analyze_single_pattern_predicate_kind<'db>(
     cycle_initial = |_, _, _, _| Truthiness::AlwaysTrue,
     cycle_fn = |_, cycle: &salsa::Cycle, previous: &Truthiness, result: Truthiness, _| {
         // A call can determine whether its own target is reachable, as with `sys.exit()` before
-        // `import sys` in a loop. Expression inference can lose its previous result when it stops
-        // being a cycle head, so widen the predicate itself to ensure convergence. Delay widening
+        // `import sys` in a loop. Widen the predicate itself to ensure convergence. Delay widening
         // to allow the optimistic initial value to resolve to a terminal call.
         if cycle.iteration() > crate::TAINTED_CYCLES {
             previous.or(result)
@@ -2036,19 +2034,15 @@ fn analyze_single_pattern_predicate_kind<'db>(
     },
     heap_size = get_size2::GetSize::get_heap_size
 )]
-fn analyze_non_terminal_call<'db>(db: &'db dyn Db, call: CallableAndCallExpr<'db>) -> Truthiness {
-    let callable = call.callable(db);
-    let env = ProgramEnvironment::from_scope(callable.scope(db));
-    // We first infer just the type of the callable. In the most likely case that the function is
-    // not marked with `NoReturn`, or that it always returns `NoReturn`, doing so allows us to avoid
-    // the more expensive work of inferring the entire call expression (which could involve
-    // inferring argument types to possibly run the overload selection algorithm). Avoiding this on
-    // the happy path is important because these constraints can be very large in number, since we
-    // add them on all statement-level function calls.
-    let ty = infer_same_file_expression_type(db, callable, TypeContext::default());
-
-    is_non_terminal_call(db, &env, ty, call.is_await(db), || {
-        infer_same_file_expression_type(db, call.call_expr(db), TypeContext::default())
+fn analyze_non_terminal_call<'db>(db: &'db dyn Db, expression: Expression<'db>) -> Truthiness {
+    let env = ProgramEnvironment::from_scope(expression.scope(db));
+    // Inferring the callee in this query lets cycles converge on whether the call returns.
+    // Most signatures answer that question without requiring argument inference.
+    let Some((ty, is_await)) = infer_statement_callee(db, expression) else {
+        return Truthiness::AlwaysTrue;
+    };
+    is_non_terminal_call(db, &env, ty, is_await, || {
+        infer_same_file_expression_type(db, expression, TypeContext::default())
     })
 }
 

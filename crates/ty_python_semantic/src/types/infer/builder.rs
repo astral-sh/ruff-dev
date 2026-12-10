@@ -1712,10 +1712,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.setup_dataclass_field_specifiers();
 
         match expression.kind(self.db()) {
-            ExpressionKind::Callee => {
-                self.context.inference_flags |= InferenceFlags::CHECK_UNBOUND_TYPEVARS;
-                self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
-            }
             ExpressionKind::Normal | ExpressionKind::Predicate { .. } => {
                 self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
             }
@@ -10063,6 +10059,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         );
         self.typevar_binding_context = previous_binding_context;
         callable_type
+    }
+
+    /// Infer a statement's callee without retaining its subexpression types or diagnostics.
+    pub(super) fn finish_callee_type(mut self, callee: &ast::Expr) -> Type<'db> {
+        self.context.suppress_diagnostics();
+        self.setup_dataclass_field_specifiers();
+        let ty = self.infer_callee(callee);
+        self.context.defuse();
+        ty
     }
 
     fn infer_empty_list_or_set_constructor(

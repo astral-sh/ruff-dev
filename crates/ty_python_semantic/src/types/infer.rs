@@ -67,6 +67,7 @@ use builder::TypeInferenceBuilder;
 pub(super) use comparisons::{RichCompareOperator, UnsupportedComparisonError};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::{Expression, ExpressionKind};
+use ty_python_core::predicate::StatementCall;
 use ty_python_core::scope::ScopeId;
 use ty_python_core::statement::StatementInner;
 use ty_python_core::unpack::Unpack;
@@ -685,6 +686,31 @@ pub(crate) fn infer_same_file_expression_type<'db>(
 ) -> Type<'db> {
     let inference = infer_expression_types(db, expression, tcx);
     inference.expression_type(expression.node_ref(db))
+}
+
+/// Infer the callee of a statement-level call and indicate whether its result is awaited.
+///
+/// Reachability only needs the callee type until overload selection or specialization requires
+/// the arguments. Checking the statement infers the callee together with its arguments and
+/// retains all their expression types and diagnostics in the enclosing region.
+pub(crate) fn infer_statement_callee<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> Option<(Type<'db>, bool)> {
+    let index = semantic_index(db, expression.program_file(db));
+    let module = parsed_module(db, index.python_file).load(db);
+    let StatementCall { call, is_await } =
+        StatementCall::from_expression(expression.node_ref(db).node(&module))?;
+    let env = ProgramEnvironment::from_program(index.program);
+    let ty = TypeInferenceBuilder::new(
+        db,
+        &env,
+        InferenceRegion::Expression(expression, TypeContext::default()),
+        index,
+        &module,
+    )
+    .finish_callee_type(&call.func);
+    Some((ty, is_await))
 }
 
 /// Infers the type of an expression where the expression might come from another file.
