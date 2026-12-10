@@ -9090,8 +9090,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
         let env = self.program_environment();
 
-        // The contextual solve must constrain a single invariant parameter to exactly
-        // the type we checked against. Filtering or materialization can change that type.
+        // Check that we're solving for the same specialization the caller tested.
+        // Filtering or materialization can change the expected element type.
         let [expected] = specialization else {
             return false;
         };
@@ -9103,6 +9103,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         {
             return false;
         }
+
+        // Require one simple invariant parameter, so the expected element type
+        // supplies both its upper and lower bounds in the contextual solve.
         let Ok(parameter) = generic_context.variables(db).exactly_one() else {
             return false;
         };
@@ -9112,6 +9115,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return false;
         }
 
+        // Require a simple callable or tuple as the expected element type,
+        // or a small union of such types.
         let alternatives = match expected {
             Type::Union(union) => union.elements(db),
             _ => specialization,
@@ -9124,12 +9129,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return false;
         }
 
-        // The retry unions the promoted bounds. With simple bounds, removing redundant
-        // members still leaves an incompatible member if every promoted bound fails.
+        // Check that every element is still incompatible after promotion. When
+        // the retry unions these simple bounds, dropping redundant members still
+        // leaves an incompatible bound.
         elts.iter().zip(inferred_elts).all(|(exprs, types)| {
             let (Some(expr), Some(ty)) = (exprs[0], types[0]) else {
                 return false;
             };
+            // A starred expression contributes the types of the unpacked elements.
             if expr.is_starred_expr() {
                 return false;
             }
