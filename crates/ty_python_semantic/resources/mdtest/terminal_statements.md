@@ -1547,6 +1547,54 @@ async def run_async(handler: Handler, flag: bool) -> Never:
     await handler.stop()
 ```
 
+### Reassigning a global callback after a terminal call
+
+The first call to `stop` exits, so no later call to `run` can see the replacement callback.
+
+```py
+from sys import exit as stop
+from typing import Never
+
+def run() -> Never:
+    global stop
+    stop()
+    stop = [stop].pop
+```
+
+### Reassigning a nonlocal callback after a terminal call
+
+The same holds when the callback is captured from an enclosing function.
+
+```py
+import sys
+from typing import Never
+
+def outer():
+    stop = sys.exit
+
+    def run() -> Never:
+        nonlocal stop
+        stop()
+        stop = [stop].pop
+
+    run()
+```
+
+### Capturing a callback before a global declaration
+
+The generator reads `stop` in its own scope, so the enclosing function can declare `stop` as global
+after the call. The call still prevents the reassignment.
+
+```py
+from sys import exit as stop
+from typing import Never
+
+def run() -> Never:
+    next(stop for _ in range(2))()
+    global stop
+    stop = [stop].pop
+```
+
 ### Awaiting async `NoReturn` functions
 
 Awaiting an async function annotated as returning `NoReturn` should be treated as terminal, just
