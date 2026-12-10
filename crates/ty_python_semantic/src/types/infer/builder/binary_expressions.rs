@@ -251,30 +251,6 @@ impl<'db> BinaryInferenceState<'db> {
 }
 
 impl<'db> TypeInferenceBuilder<'db, '_> {
-    pub(super) fn binary_operand_needs_context(expr: &ast::Expr) -> bool {
-        // As a special case, pass `tcx` to binary operands that are collection literals/displays.
-        // Note that it's not correct to pass it to all binary operands, for example:
-        // ```
-        // x: list[str] = ["x"] * 3
-        // ```
-        // It doesn't make sense to pass the list type context to the `3` expression. It wouldn't
-        // have any effect in this case, but it could in more complicated cases.
-        // TODO: When we support passing `tcx` through generic method calls, we can remove this
-        // special case and handle the relevant dunder method instead.
-
-        matches!(
-            expr,
-            ast::Expr::List(_)
-                | ast::Expr::Tuple(_)
-                | ast::Expr::Set(_)
-                | ast::Expr::Dict(_)
-                | ast::Expr::ListComp(_)
-                | ast::Expr::SetComp(_)
-                | ast::Expr::DictComp(_)
-                | ast::Expr::BinOp(_)
-        )
-    }
-
     pub(super) fn infer_binary_expression(
         &mut self,
         binary: &ast::ExprBinOp,
@@ -353,6 +329,30 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             self.scope(),
             self.typevar_binding_context,
             self.inference_flags(),
+        )
+    }
+
+    pub(super) fn binary_operand_needs_context(expr: &ast::Expr) -> bool {
+        // As a special case, pass `tcx` to binary operands that are collection literals/displays.
+        // Note that it's not correct to pass it to all binary operands, for example:
+        // ```
+        // x: list[str] = ["x"] * 3
+        // ```
+        // It doesn't make sense to pass the list type context to the `3` expression. It wouldn't
+        // have any effect in this case, but it could in more complicated cases.
+        // TODO: When we support passing `tcx` through generic method calls, we can remove this
+        // special case and handle the relevant dunder method instead.
+
+        matches!(
+            expr,
+            ast::Expr::List(_)
+                | ast::Expr::Tuple(_)
+                | ast::Expr::Set(_)
+                | ast::Expr::Dict(_)
+                | ast::Expr::ListComp(_)
+                | ast::Expr::SetComp(_)
+                | ast::Expr::DictComp(_)
+                | ast::Expr::BinOp(_)
         )
     }
 

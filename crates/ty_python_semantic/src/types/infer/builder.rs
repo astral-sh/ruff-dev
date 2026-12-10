@@ -6177,9 +6177,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     argument_types,
                     &self.dataclass_field_specifiers,
                 );
-                return checked
-                    .into_result(db)
-                    .map(|checked| CallArgumentInference::new(checked, argument_types));
+                if let Ok(checked) = checked.into_result(db) {
+                    return Ok(CallArgumentInference::new(checked, argument_types));
+                }
             }
         }
 
@@ -6198,11 +6198,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let candidate_overload_indices =
                 binding.candidate_overload_indices(db, env, argument_types);
 
-            if let ArgumentsIter::Fixed(_) = ast_arguments {
+            if let ArgumentsIter::Fixed(direct) = ast_arguments {
                 // Parameter specialization can't change these arguments. All arity
                 // matches still participate in return type narrowing.
                 overload_candidates.push(candidate_overload_indices);
-                has_generic_context = true;
+                has_generic_context = direct.has_generic()
+                    || binding
+                        .matching_overloads()
+                        .any(|(_, o)| o.signature.generic_context.is_some());
                 return;
             }
 
@@ -7463,19 +7466,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         expression: &ast::Expr,
         tcx: TypeContext<'db>,
     ) -> Type<'db> {
-        if let ast::Expr::StringLiteral(literal) = expression {
-            if let Some(expected) = tcx.expected_type() {
-                self.store_maybe_expected_type(ast::ExprRef::from(literal), expected);
-            }
-
-            if tcx.is_typealias() {
-                let aliased_type = self.infer_string_type_expression(literal);
-                let ty = Type::KnownInstance(KnownInstanceType::LiteralStringAlias(
-                    InternedType::new(self.db(), aliased_type),
-                ));
-                return self.finish_expression_type(expression, ty, tcx);
-            }
-        }
         let Ok(mut ty) = self.infer_expression_value(expression, Ok::<_, Infallible>(tcx));
         if matches!(expression, ast::Expr::Name(_) | ast::Expr::Attribute(_))
             && let Some(target) = tcx.expected_type()
@@ -7509,8 +7499,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         Some(SynthesizedArgument(value))
     }
 
-    /// Infer the value before applying the expected type to the root expression.
-    /// Passing `Err` stops inference at any branch that needs to pass context to a child.
+    /// Ordinary inference supplies `Ok(tcx)`. Synthesis uses `Err` so each branch
+    /// that needs to pass context to a child stops at `tcx?`.
     fn infer_expression_value<E>(
         &mut self,
         expression: &ast::Expr,
@@ -7524,7 +7514,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }) => Type::none(db, self.program_environment()),
             ast::Expr::NumberLiteral(literal) => self.infer_number_literal_expression(literal),
             ast::Expr::BooleanLiteral(literal) => self.infer_boolean_literal_expression(literal),
-            ast::Expr::StringLiteral(literal) => Self::string_literal_type(db, literal),
+            ast::Expr::StringLiteral(literal) => {
+                // Synthesis checks the root for a possible type-alias context separately.
+                self.infer_string_literal_expression(literal, tcx.unwrap_or_default())
+            }
             ast::Expr::BytesLiteral(bytes_literal) => {
                 self.infer_bytes_literal_expression(bytes_literal)
             }
@@ -7547,15 +7540,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             ast::Expr::Attribute(attribute) => self.infer_attribute_expression(attribute),
             ast::Expr::UnaryOp(unary_op) => self.infer_unary_expression(unary_op),
             ast::Expr::BinOp(binary) => {
-                let tcx = match tcx {
-                    Ok(tcx) => tcx,
-                    Err(error)
-                        if Self::binary_operand_needs_context(&binary.left)
-                            || Self::binary_operand_needs_context(&binary.right) =>
-                    {
-                        return Err(error);
-                    }
-                    Err(_) => TypeContext::default(),
+                let tcx = if Self::binary_operand_needs_context(&binary.left)
+                    || Self::binary_operand_needs_context(&binary.right)
+                {
+                    tcx?
+                } else {
+                    tcx.unwrap_or_default()
                 };
                 self.infer_binary_expression(binary, tcx)
             }
@@ -7919,6 +7909,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         } = literal;
 
         Type::bool_literal(*value)
+    }
+
+    fn infer_string_literal_expression(
+        &mut self,
+        literal: &ast::ExprStringLiteral,
+        tcx: TypeContext<'db>,
+    ) -> Type<'db> {
+        if let Some(expected) = tcx.expected_type() {
+            self.store_maybe_expected_type(ast::ExprRef::from(literal), expected);
+        }
+
+        if tcx.is_typealias() {
+            let aliased_type = self.infer_string_type_expression(literal);
+            return Type::KnownInstance(KnownInstanceType::LiteralStringAlias(InternedType::new(
+                self.db(),
+                aliased_type,
+            )));
+        }
+        Self::string_literal_type(self.db(), literal)
     }
 
     fn string_literal_type(db: &'db dyn Db, literal: &ast::ExprStringLiteral) -> Type<'db> {

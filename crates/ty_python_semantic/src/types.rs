@@ -10200,7 +10200,9 @@ impl<'db> Type<'db> {
         specialization: Specialization<'db>,
         specialize_self_domain: bool,
     ) -> Type<'db> {
-        if self.is_specialization_leaf(db) {
+        if let Type::NominalInstance(instance) = self
+            && !instance.is_definition_generic(db)
+        {
             return self;
         }
 
@@ -10214,19 +10216,7 @@ impl<'db> Type<'db> {
             }
         }
 
-        self.apply_specialization_inner(db, specialization, specialize_self_domain)
-    }
-
-    /// Return whether [`Self::apply_specialization`] returns this type without
-    /// substituting into it or normalizing it.
-    fn is_specialization_leaf(self, db: &'db dyn Db) -> bool {
-        if let Type::NominalInstance(instance) = self
-            && !instance.is_definition_generic(db)
-        {
-            return true;
-        }
-
-        matches!(
+        if matches!(
             self,
             Type::Dynamic(_)
                 | Type::Divergent(_)
@@ -10275,7 +10265,11 @@ impl<'db> Type<'db> {
                         | KnownBoundMethodType::ConstraintSetIsTriviallyNeverSatisfied(_)
                         | KnownBoundMethodType::ConstraintSetWithDetailedDisplay(_)
                 )
-        )
+        ) {
+            return self;
+        }
+
+        self.apply_specialization_inner(db, specialization, specialize_self_domain)
     }
 
     #[salsa::tracked(

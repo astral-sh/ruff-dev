@@ -3207,6 +3207,28 @@ def _(reader: Reader, codec: Codec[float], data: list[bytes], names: list[str]):
     reveal_type(bad)  # revealed: str
 ```
 
+### A built-in literal only needs to match one alternative
+
+Strings and bytes have an `upper` method. A boolean is an instance of `int`. The first overload
+accepts all three values, even though none is a class.
+
+```py
+from typing import Protocol, overload
+
+class Upper[T](Protocol):
+    def upper(self) -> T: ...
+
+@overload
+def adapt[T](value: type[T] | Upper[T] | int) -> list[T]: ...
+@overload
+def adapt(value: object) -> object: ...
+def adapt(value): ...
+
+reveal_type(adapt("str"))  # revealed: list[str]
+reveal_type(adapt(b"raw"))  # revealed: list[bytes]
+reveal_type(adapt(True))  # revealed: list[Unknown]
+```
+
 ### A list literal can change type after specialization
 
 `depth=0` rules out the last overload. We still need to infer `[1]` with the first overload's
@@ -3339,9 +3361,11 @@ class Box[T]:
     def __init__(self, values, other, mode): ...
 
 def default() -> None: ...
-def _(strings: list[str]):
+def _(strings: list[str], numbers: list[int]):
     expected = Box([1], strings, default())
     assert_type(Box([1], strings, None), TypeOf[expected])
+    reveal_type(Box(numbers, numbers, 0))  # revealed: Box[int]
+    reveal_type(Box(numbers, strings, None))  # revealed: Box[int]
 ```
 
 ### A string can be a type expression in a generic overload

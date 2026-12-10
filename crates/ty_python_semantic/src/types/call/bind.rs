@@ -745,7 +745,7 @@ pub(crate) struct Bindings<'db> {
 ///
 /// [`Bindings::precheck_overloads`] establishes two properties.
 /// * Every arity-compatible parameter context preserves its argument's synthesized type.
-/// * Each deferred overload has a mismatch under every specialization.
+/// * A built-in literal rules out each deferred overload under every specialization.
 ///
 /// These indices apply only to the unexpanded call. Return type narrowing and
 /// argument expansion still use the original signatures.
@@ -827,53 +827,30 @@ impl<'db> FixedArgument<'db> {
             })
     }
 
-    /// Test for a mismatch that holds for every specialization of the overload.
+    /// A built-in literal can't change its class or gain a missing protocol member
+    /// under specialization. Require such a mismatch on every arm of the declared
+    /// parameter. For example, a string isn't a `type[T]` and has no `load` method
+    /// for any `T` in `type[T] | Loader[T]`.
     ///
-    /// Substituting `Unknown` is insufficient. For example, `list[type[Unknown]]`
-    /// rejects `list[Never]`, but `list[type[T]]` accepts it when `T = Never`.
+    /// Testing against one substitution for `T` would be insufficient. For example,
+    /// `list[type[Unknown]]` rejects `list[Never]`, yet `list[type[T]]` accepts it
+    /// when `T = Never`.
     fn rules_out_overload(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         generic: Option<GenericContext<'db>>,
     ) -> bool {
-        // A bound supplies context but isn't the specialized parameter.
-        if self.parameter.is_type_var()
-            || self.value == self.parameter
-            || self.value.is_dynamic()
-            || self.parameter.is_dynamic()
-        {
-            return false;
-        }
-        // The binder specializes both sides before checking assignability.
-        let unchanged = generic.is_none()
-            || (self.value.is_specialization_leaf(db) && self.parameter.is_specialization_leaf(db));
-        if !unchanged && !self.literal_misses_every_alternative(db, env) {
-            return false;
-        }
-        // Require the ordinary relation to reject the argument, too.
-        let inferable = generic.map_or(TypeVarSet::None, |g| g.inferable_typevars(db));
-        self.value
-            .when_assignable_to_owned(db, env, self.parameter, inferable)
-            .query(|_, when| when.is_trivially_never_satisfied())
-    }
-
-    /// Check requirements of a parameter that hold for every choice of its type arguments.
-    /// For instance, a string cannot become a class or gain a `load` method for any `T`
-    /// in `type[T] | Loader[T]`.
-    fn literal_misses_every_alternative(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-    ) -> bool {
-        let Some(class) = self
+        let Some(
+            class @ (KnownClass::Int | KnownClass::Bool | KnownClass::Str | KnownClass::Bytes),
+        ) = self
             .value
             .as_literal_value()
             .and_then(|ty| ty.kind().known_class())
         else {
             return false;
         };
-        Self::alternatives(db, &self.expanded)
+        let misses_all = Self::alternatives(db, &self.expanded)
             .iter()
             .all(|arm| match *arm {
                 // A built-in integer, boolean, string, or bytes value isn't a class object.
@@ -886,7 +863,17 @@ impl<'db> FixedArgument<'db> {
                     !has_all_protocol_members_defined(db, env, self.value, self.value, protocol)
                 }
                 _ => false,
-            })
+            });
+
+        if !misses_all {
+            return false;
+        }
+
+        // The ordinary relation must also reject the declared parameter.
+        let inferable = generic.map_or(TypeVarSet::None, |g| g.inferable_typevars(db));
+        self.value
+            .when_assignable_to_owned(db, env, self.parameter, inferable)
+            .query(|_, when| when.is_trivially_never_satisfied())
     }
 }
 
@@ -1899,7 +1886,10 @@ impl<'db> Bindings<'db> {
         call_expression_tcx: TypeContext<'db>,
         direct_candidates: &OverloadSet,
     ) -> Option<PendingOverloadChecks<'a, 'db>> {
-        debug_assert!(self.iter_constructor_items().next().is_none());
+        debug_assert!(
+            self.iter_constructor_items()
+                .all(|c| c.downstream_constructor().is_none())
+        );
         debug_assert_eq!(self.iter_flat().count(), direct_candidates.len());
         let check = OverloadCheckContext {
             db,
@@ -1976,18 +1966,22 @@ impl<'db> Bindings<'db> {
         }
     }
 
-    /// Check whether a single callable has competing overloads, including a generic one.
-    /// Constructors and known functions can supply their own argument contexts.
+    /// Whether a single callable has competing overloads and ordinary argument contexts.
     pub(in crate::types) fn can_precheck_overloads(&self, db: &'db dyn Db) -> bool {
-        let Some(CallableItem::Regular(binding)) = self.single_item() else {
+        let Some(item) = self.single_item() else {
             return false;
         };
+        // A chained constructor also needs context from __new__ or __init__.
+        if item
+            .as_constructor()
+            .is_some_and(|c| c.downstream_constructor().is_some())
+        {
+            return false;
+        }
+        let binding = item.callable();
         binding.overloads.len() > 1
-            && !matches!(self.callable_type, Type::KnownBoundMethod(_))
             && binding.matching_overloads().nth(1).is_some()
-            && binding
-                .matching_overloads()
-                .any(|(_, o)| o.signature.generic_context.is_some())
+            && !matches!(self.callable_type, Type::KnownBoundMethod(_))
             && binding
                 .callable_type
                 .as_function_literal()
