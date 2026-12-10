@@ -3189,7 +3189,8 @@ class Reader:
 def empty[T]() -> list[T]:
     return []
 
-def _(reader: Reader, codec: Codec[float], data: list[bytes]):
+def _(reader: Reader, codec: Codec[float], data: list[bytes], names: list[str]):
+    reveal_type(reader.parse(names, target="int"))  # revealed: str
     name: int | str = reader.parse(reveal_type(empty()), target="int")  # revealed: list[str]
     reveal_type(name)  # revealed: str
     reveal_type(reader.parse(empty(), target=str))  # revealed: str
@@ -3226,6 +3227,121 @@ def read(nodes, *, depth): ...
 def _(nodes: list[int]):
     reveal_type(read([1], depth=0))  # revealed: int | list[Tree[int]]
     reveal_type(read(nodes, depth=0))  # revealed: bytes
+    reveal_type(read([1] + [1], depth=0))  # revealed: int | list[Tree[int]]
+    reveal_type(read(nodes + nodes, depth=0))  # revealed: bytes
+```
+
+### An inapplicable overload contributes to the iteration limit
+
+The tuple annotation has three occurrences of `T`. It gives inference of the nested empty list an
+extra iteration, even though `depth=0` rules out the tuple overload.
+
+```py
+from typing import assert_type, overload
+from ty_extensions._internal import TypeOf
+
+@overload
+def read[T](rows: list[T | list[T]], depth: int) -> list[T]: ...
+@overload
+def read[T](rows: tuple[T, T, T], depth: None) -> list[T]: ...
+@overload
+def read(rows: bytes, depth: int) -> bytes: ...
+def read(rows, depth): ...
+def zero() -> int:
+    return 0
+
+expected = read([[]], zero())
+assert_type(read([[]], 0), TypeOf[expected])
+```
+
+### Inferring an argument after overload selection
+
+Even with one candidate left, infer the nested call again using the selected specialization.
+
+```py
+from typing import overload
+
+def empty[T]() -> list[T]:
+    return []
+
+@overload
+def read[T](rows: list[T | list[T]], depth: int) -> str: ...
+@overload
+def read(rows: bytes, depth: None) -> bytes: ...
+def read(rows, depth): ...
+
+read(reveal_type(empty()), 0)  # revealed: list[Unknown | list[Unknown]]
+```
+
+### Multiple matching return types affect the context of a nested call
+
+The second overload satisfies both alternatives of the annotated return type. As with other calls
+that match several return type contexts, ty records the default inference for `empty()`.
+
+```py
+from typing import Any, overload
+
+def empty[T]() -> list[T]:
+    return []
+
+@overload
+def read[T](rows: tuple[T], depth: None) -> T: ...
+@overload
+def read(rows: list[str], depth: int) -> Any: ...
+@overload
+def read(rows: bytes, depth: int) -> float: ...
+def read(rows, depth): ...
+
+result: str | int = read(reveal_type(empty()), 0)  # revealed: list[Unknown]
+```
+
+### A rejected overload can affect which return types we try
+
+The second overload cannot match `depth=0`. Its return type still makes `int` a candidate when
+narrowing the annotated union. In that context the other two overloads are ambiguous. Trying only
+`list[str]` would also change the type recorded for `empty()`.
+
+```py
+from typing import Any, overload
+
+def empty[T]() -> list[T]:
+    return []
+
+@overload
+def read[T](rows: list[T | list[T]], depth: int) -> list[T]: ...
+@overload
+def read(rows: list[str], depth: None) -> Any: ...
+@overload
+def read(rows: list[int], depth: object) -> str: ...
+def read(rows, depth): ...
+
+items: int | list[str] = read(reveal_type(empty()), 0)  # revealed: list[Unknown]
+reveal_type(items)  # revealed: int | list[str]
+```
+
+### Constructor overloads share a generic parameter annotation
+
+The first two overloads supply a context for `[1]` using the same `list[T]` annotation. For the
+second overload, the inferred specialization should agree whether the caller spells `None` directly
+or passes an expression of type `None`.
+
+```py
+from typing import assert_type, overload
+from ty_extensions._internal import TypeOf
+
+class Box[T]:
+    @overload
+    def __init__(self, values: list[T], other: list[T], mode: int) -> None: ...
+    @overload
+    def __init__(self, values: list[T], other: list[str], mode: None) -> None: ...
+    @overload
+    def __init__(self, values: bytes, other: list[str], mode: None) -> None: ...
+    def __init__(self, values, other, mode): ...
+
+def default() -> None: ...
+def _(strings: list[str]):
+    expected = Box([1], strings, default())
+    assert_type(Box([1], strings, None), TypeOf[expected])
 ```
 
 ### A string can be a type expression in a generic overload
@@ -3243,6 +3359,18 @@ def make(target: str) -> bytes: ...
 def make(target): ...
 
 reveal_type(make("int"))  # revealed: int
+```
+
+The upper bound of a bare type variable can supply the same type context.
+
+```py
+@overload
+def bounded[T: TypeForm[int]](target: T) -> T: ...
+@overload
+def bounded(target: str) -> bytes: ...
+def bounded(target): ...
+
+reveal_type(bounded("int"))  # revealed: TypeForm[int]
 ```
 
 A sibling argument can also specialize a type variable in a union to a `TypeForm`.
@@ -3302,13 +3430,38 @@ def _(key: Dynamic | None, flag: bool, other: Any):
     reveal_type(choose(factory=str))  # revealed: bytes
 ```
 
+### A specialization can simplify a nested type
+
+With `T = Never`, `type[T]` simplifies to `Never`. The first overload accepts `list[Never]` even
+though `list[type[Unknown]]` would reject it. The same simplification applies to the return type of
+a protocol method.
+
+```py
+from typing import Never, Protocol, overload
+
+class Catalog[T](Protocol):
+    def classes(self) -> list[type[T]]: ...
+
+class EmptyCatalog:
+    def classes(self) -> list[Never]:
+        return []
+
+@overload
+def construct[T](classes: list[type[T]] | Catalog[T]) -> list[T]: ...
+@overload
+def construct(classes: object) -> bytes: ...
+def construct(classes): ...
+def _(classes: list[Never], catalog: EmptyCatalog):
+    reveal_type(construct(classes))  # revealed: list[Never]
+    reveal_type(construct(catalog))  # revealed: list[Never]
+```
+
 ### Expanding a union argument to a generic overload
 
 The first overload can't accept both types of `tag`. When ty expands the argument types, it must
 still consider that overload for an integer tag and a list.
 
 ```py
-from collections.abc import Callable
 from typing import Any, overload
 
 @overload
@@ -3318,10 +3471,29 @@ def select(tag: int | str, data: bytes) -> bytes: ...
 @overload
 def select(tag: int | str, data: list[Any]) -> str: ...
 def select(tag, data): ...
-def _(tag: int | str, either: Callable[[], bytes | list[int]]):
-    reveal_type(select(tag, either()))  # revealed: bytes | tuple[int, int] | str
-    reveal_type(select(1, either()))  # revealed: bytes | tuple[int, int]
+def _(tag: int | str, data: bytes | list[int]):
+    reveal_type(select(tag, data))  # revealed: bytes | tuple[int, int] | str
+    reveal_type(select(1, data))  # revealed: bytes | tuple[int, int]
     select(tag, 1.0)  # error: [no-matching-overload]
+```
+
+### A single remaining overload can still require argument expansion
+
+Only the first overload accepts `mode=0`. When checking against `tuple[object]`, ty needs to expand
+`rows` and apply that overload separately to each list type. Treating `read` as a non-overloaded
+function would skip expansion.
+
+```py
+from typing import Any, overload
+
+@overload
+def read[T](rows: list[T], mode: int) -> tuple[T]: ...
+@overload
+def read(rows: list[int], mode: None) -> int: ...
+def read(rows, mode): ...
+def _(rows: list[str] | list[int]):
+    result: tuple[object] | Any = read(rows, 0)
+    reveal_type(result)  # revealed: tuple[str] | tuple[int]
 ```
 
 ### Variadic type parameters
