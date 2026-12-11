@@ -751,16 +751,11 @@ pub(crate) struct Bindings<'db> {
 /// argument expansion still use the original signatures.
 pub(in crate::types) struct DirectOverloads {
     candidates: OverloadSet,
-    has_generic: bool,
 }
 
 impl DirectOverloads {
     pub(in crate::types) fn candidates(&self) -> &OverloadSet {
         &self.candidates
-    }
-
-    pub(in crate::types) fn has_generic(&self) -> bool {
-        self.has_generic
     }
 }
 
@@ -1999,7 +1994,6 @@ impl<'db> Bindings<'db> {
         debug_assert!(self.can_precheck_overloads(db));
         let binding = self.single_element()?;
         let mut remaining = SmallVec::new();
-        let mut has_generic = false;
         for (index, overload) in binding.matching_overloads() {
             let generic = overload.signature.generic_context;
             if !overload.can_defer_literal_mismatches()
@@ -2030,13 +2024,11 @@ impl<'db> Bindings<'db> {
             }
             if !mismatch {
                 remaining.push(index);
-                has_generic |= generic.is_some();
             }
         }
 
         (!remaining.is_empty()).then_some(DirectOverloads {
             candidates: smallvec_inline![remaining],
-            has_generic,
         })
     }
 

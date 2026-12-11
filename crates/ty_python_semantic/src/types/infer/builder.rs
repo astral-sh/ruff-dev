@@ -6064,10 +6064,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         overload: &Binding<'db>,
         arguments: &CallArguments<'_, 'db>,
         generic_arguments: &mut [bool],
+        ast_arguments: &ArgumentsIter<'_>,
     ) -> Option<usize> {
+        let generic_context = overload.signature.generic_context?;
+        if matches!(ast_arguments, ArgumentsIter::Fixed(_)) {
+            // Some(0) keeps this signature eligible for return type narrowing,
+            // even when a literal rules out a direct match. Only argument inference is fixed.
+            return Some(0);
+        }
         let db = self.db();
         let env = self.program_environment();
-        let generic_context = overload.signature.generic_context?;
         let inferable = generic_context.inferable_typevars(db);
         let receiver_offset = usize::from(binding.bound_type.is_some());
         let mut occurrences = 0;
@@ -6153,36 +6159,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let constraints = ConstraintSetBuilder::new();
         let env = self.program_environment();
 
-        // A successful unexpanded call with fixed arguments and no generic match
-        // gives the same result for every target. If expansion is needed, a generic
-        // overload may match again, so keep the full return type narrowing below.
-        if let ArgumentsIter::Fixed(direct) = ast_arguments
-            && !direct.has_generic()
-        {
-            let mut checked = bindings.clone();
-            if checked
-                .check_direct_overloads(
-                    db,
-                    env,
-                    &constraints,
-                    argument_types,
-                    call_expression_tcx,
-                    direct.candidates(),
-                )
-                .is_none()
-            {
-                checked.finalize_argument_inference(
-                    db,
-                    env,
-                    argument_types,
-                    &self.dataclass_field_specifiers,
-                );
-                if let Ok(checked) = checked.into_result(db) {
-                    return Ok(CallArgumentInference::new(checked, argument_types));
-                }
-            }
-        }
-
         // Keep track of which arguments match generic parameters.
         let mut generic_arguments = SmallVec::<[bool; 8]>::with_capacity(argument_types.len());
         generic_arguments.resize(argument_types.len(), false);
@@ -6198,17 +6174,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let candidate_overload_indices =
                 binding.candidate_overload_indices(db, env, argument_types);
 
-            if let ArgumentsIter::Fixed(direct) = ast_arguments {
-                // Parameter specialization can't change these arguments. All arity
-                // matches still participate in return type narrowing.
-                overload_candidates.push(candidate_overload_indices);
-                has_generic_context = direct.has_generic()
-                    || binding
-                        .matching_overloads()
-                        .any(|(_, o)| o.signature.generic_context.is_some());
-                return;
-            }
-
             for overload_index in &candidate_overload_indices {
                 let overload = &binding.overloads()[*overload_index];
                 if let Some(limit) = self.fixpoint_iteration_limit(
@@ -6216,6 +6181,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     overload,
                     argument_types,
                     &mut generic_arguments,
+                    &ast_arguments,
                 ) {
                     has_generic_context = true;
                     fixpoint_iteration_limit = fixpoint_iteration_limit.max(limit);
