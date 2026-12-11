@@ -5284,11 +5284,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // equally applicable type contexts for each union member.
                 let value_ty = infer_value_ty.infer_loud(self, TypeContext::default());
 
+                // If every member would fall back to the binary operator, distribute
+                // over the whole union there instead of repeating the in-place lookup.
+                if LiteralResultBound::new(db, op, union, value_ty).is_some_and(|bound| {
+                    !has_in_place_operator(db, env.program(db), bound.class, op)
+                }) {
+                    return binary_return_ty(self, value_ty, state);
+                }
+
                 let mut operation_failed = false;
-                let bound = LiteralResultBound::new(db, op, union, value_ty)
-                    .filter(|bound| !has_in_place_operator(db, env.program(db), bound.class, op));
                 let Ok(result_ty) =
-                    state.try_map_union(db, env, union, bound, |elem_type, state| {
+                    state.try_map_union(db, env, union, None, |elem_type, state| {
                         let result_ty = match self.infer_augmented_op(
                             assignment,
                             elem_type,
