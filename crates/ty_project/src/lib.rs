@@ -30,6 +30,7 @@ use std::iter::FusedIterator;
 use std::panic::{AssertUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
+use ty_module_resolver::KnownModule;
 use ty_python_core::ProgramFile;
 use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, PythonEnvironmentError};
 pub use ty_python_semantic::Db as SemanticDb;
@@ -549,8 +550,15 @@ impl Project {
 
         files
             .parallel_checks(db, initial_full_check)
-            .for_each_with_project_db(db, |db, file| {
+            .for_each_with_project_db(db, |db, task| {
                 db.unwind_if_revision_cancelled();
+                let file = match task {
+                    CheckTask::File(file) => file,
+                    CheckTask::IndexStub(module) => {
+                        prefetch::index_shared_stub(db, module);
+                        return;
+                    }
+                };
 
                 if db.uv_environments().is_initialization_pending(db, file) {
                     tracing::debug!(
@@ -1130,6 +1138,12 @@ pub(crate) fn check_file_impl(
     }
 }
 
+#[derive(Clone, Copy)]
+enum CheckTask {
+    File(File),
+    IndexStub(KnownModule),
+}
+
 #[derive(Debug)]
 enum ProjectFiles<'a> {
     OpenFiles(&'a FxHashSet<File>),
@@ -1144,19 +1158,22 @@ impl<'a> ProjectFiles<'a> {
         }
     }
 
-    /// Start larger files first when checking the whole project for the first time.
+    /// Schedule shared stubs and larger project files first on the initial full check.
     fn parallel_checks(
         &self,
         db: &dyn Db,
         initial_full_check: bool,
-    ) -> impl ParallelIterator<Item = File> + use<> {
+    ) -> impl ParallelIterator<Item = CheckTask> + use<> {
+        const MIN_PREFETCH_BYTES: usize = 64 * 1024;
+
         let mut files: Vec<_> = self.into_iter().collect();
         if !initial_full_check || rayon::current_num_threads() == 1 {
-            return rayon::iter::Either::Left(files.into_par_iter());
+            return rayon::iter::Either::Left(files.into_par_iter().map(CheckTask::File));
         }
 
         // A large file started late can leave most workers idle. Discovery scans ordinary
         // sources for script tags, so their text is usually cached. Don't load notebooks just to sort.
+        let mut project_bytes = 0;
         files.sort_by_cached_key(|&file| {
             db.unwind_if_revision_cancelled();
             let bytes = if ruff_db::source::is_notebook(db, file) {
@@ -1164,10 +1181,30 @@ impl<'a> ProjectFiles<'a> {
             } else {
                 ruff_db::source::source_text(db, file).as_str().len()
             };
+            // Scripts have a separate program and may use different stubs.
+            if project_bytes < MIN_PREFETCH_BYTES
+                && let Self::Indexed(indexed) = self
+                && !indexed.scripts().contains(&file)
+            {
+                project_bytes += bytes.min(MIN_PREFETCH_BYTES / 2);
+            }
             std::cmp::Reverse(bytes)
         });
 
-        rayon::iter::Either::Right(parallel::schedule_in_order(files))
+        // Tiny checks may never need some of these stubs. Require enough source
+        // across at least two files before scheduling any speculative work.
+        let stubs = if project_bytes >= MIN_PREFETCH_BYTES {
+            prefetch::SHARED_STUBS
+        } else {
+            &[]
+        };
+        let tasks = stubs
+            .iter()
+            .copied()
+            .map(CheckTask::IndexStub)
+            .chain(files.into_iter().map(CheckTask::File))
+            .collect();
+        rayon::iter::Either::Right(parallel::schedule_in_order(tasks))
     }
 
     fn diagnostics(&self) -> &[Diagnostic] {
