@@ -388,3 +388,34 @@ from types import x
 
 from types import FunctionType
 ```
+
+## Method bodies that affect an imported class
+
+```toml
+[environment]
+extra-paths = ["/dependencies"]
+```
+
+`/dependencies/service.py`:
+
+```py
+from typing import Protocol
+
+class Service(Protocol):
+    def run(self) -> int:
+        """Implemented by subclasses."""
+        raise NotImplementedError
+
+    def twice(self) -> int:
+        return 2 * self.run()
+```
+
+`main.py`:
+
+```py
+from service import Service
+
+class Worker(Service): ...
+
+Worker()  # error: [abstract-class-instantiation]
+```
