@@ -5,11 +5,44 @@ use rayon::iter::ParallelIterator;
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::File;
 use ruff_db::source::source_text;
+use ty_module_resolver::{KnownModule, resolve_module_confident};
 use ty_python_core::{FileScopeId, ProgramFile, SemanticIndex, semantic_index};
 use ty_python_semantic::types::infer_complete_scope_types;
 
 use crate::parallel::{self, ParallelIteratorExt};
 use crate::{Db, catch, should_check_semantics};
+
+/// Workers checking different files often block on the same cold index. Schedule
+/// `builtins` and its common dependencies first so their indexes can build in
+/// parallel. The largest stubs go first.
+pub(super) const SHARED_STUBS: &[KnownModule] = &[
+    KnownModule::Builtins,
+    KnownModule::Os,
+    KnownModule::Typing,
+    KnownModule::Types,
+    KnownModule::Sys,
+    KnownModule::TypingExtensions,
+    KnownModule::Typeshed,
+];
+
+pub(super) fn index_shared_stub(db: &dyn Db, module: KnownModule) {
+    let program = db.project().program(db);
+    if let Some(resolved) =
+        resolve_module_confident(db, program.resolver_environment(db), &module.name())
+        && let Some(file) = resolved.file(db)
+        && file.path(db).is_vendored_path()
+    {
+        // An unused stub shouldn't produce a diagnostic. If a check needs it, that
+        // check will report any failure. `catch` still propagates cancellation.
+        let _ = catch(
+            db,
+            file,
+            AssertUnwindSafe(|| {
+                semantic_index(db, program.program_file(db, file));
+            }),
+        );
+    }
+}
 
 /// The minimum number of independent scopes within the top-level module needed
 /// for a file to be eligible for prefetching.
