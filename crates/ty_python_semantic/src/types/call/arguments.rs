@@ -516,6 +516,10 @@ impl<'db> CallArgumentTypes<'db> {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fallback_type.is_none() && matches!(self.types, ContextualTypes::Empty)
+    }
+
     /// Returns the most appropriate type of this argument when there is no specific declared type.
     pub(crate) fn get_default(&self) -> Option<Type<'db>> {
         // If this type was inferred against exactly one declared type, or was inferred against

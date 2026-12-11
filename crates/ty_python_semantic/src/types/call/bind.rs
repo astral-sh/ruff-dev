@@ -9898,6 +9898,39 @@ impl<'db> Binding<'db> {
             .get(argument_index + usize::from(binding.bound_type.is_some()))
     }
 
+    /// The starting expected type of an ordinary argument.
+    /// For forwarded or unpacked parameters, use full contextual inference.
+    pub(crate) fn ordinary_argument_context(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        binding: &CallableBinding<'db>,
+        index: usize,
+    ) -> Option<Type<'db>> {
+        let matched = self.matched_argument_for_call_argument(binding, index)?;
+        let [matched] = matched.parameters.as_slice() else {
+            return None;
+        };
+        let parameter = &self.signature.parameters()[matched.index];
+        if matched.expected_type.is_some() || parameter.has_starred_annotation() {
+            return None;
+        }
+        let ty = parameter.argument_context_type()?;
+        Some(Self::argument_context_bound(db, env, ty).unwrap_or(ty))
+    }
+
+    fn argument_context_bound(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+    ) -> Option<Type<'db>> {
+        let var = ty.as_typevar()?;
+        if var.is_paramspec(db) {
+            return None;
+        }
+        var.typevar(db).upper_bound(db, env)
+    }
+
     /// Returns the specialized wrapped-call parameter type for a forwarded argument.
     ///
     /// The forwarded outer arguments are first projected into a sub-call against the callable stored
@@ -10111,11 +10144,7 @@ impl<'db> Binding<'db> {
         // e.g., `typing.Self`, use the upper bound as type context. ParamSpec components
         // need to reach generic call specialization below, where earlier arguments can
         // specialize the full `ParamSpec`.
-        if let Type::TypeVar(typevar) = parameter_type
-            && !typevar.is_paramspec(db)
-            && let Some(TypeVarBoundOrConstraints::UpperBound(bound)) =
-                typevar.typevar(db).bound_or_constraints(db, env)
-        {
+        if let Some(bound) = Self::argument_context_bound(db, env, parameter_type) {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
                 TypeContext::new(Some(bound), TypeContextKind::Validity),

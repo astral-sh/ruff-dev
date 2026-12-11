@@ -6056,6 +6056,46 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
+    /// Determine which arguments can share a single inference across signatures and
+    /// iterations. If even one candidate needs context, keep all its peers' contexts.
+    #[inline(never)]
+    fn argument_inputs(
+        &self,
+        arguments: &ArgumentsIter<'_>,
+        binding: &CallableBinding<'db>,
+        candidates: &[usize],
+    ) -> SmallVec<[ArgumentInput; 8]> {
+        let db = self.db();
+        let env = self.program_environment();
+        arguments
+            .clone()
+            .enumerate()
+            .map(|(index, arg)| {
+                let expr = arg.value();
+                if arg.is_variadic()
+                    || self
+                        .index
+                        .unannotated_collection_initializer(expr)
+                        .is_some()
+                {
+                    return ArgumentInput::PerSignature;
+                }
+                let Some(usage) = ExpectedTypeUse::of(expr) else {
+                    return ArgumentInput::PerSignature;
+                };
+                if candidates.iter().all(|&i| {
+                    binding.overloads()[i]
+                        .ordinary_argument_context(db, env, binding, index)
+                        .is_some_and(|ty| !usage.needs_context(db, env, ty))
+                }) {
+                    ArgumentInput::Value
+                } else {
+                    ArgumentInput::PerSignature
+                }
+            })
+            .collect()
+    }
+
     /// Returns the maximum number of fixpoint iterations to perform when inferring this generic call.
     fn fixpoint_iteration_limit(
         &self,
@@ -6159,6 +6199,34 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .filter_map(|(index, is_generic)| is_generic.then_some(index))
             .collect();
 
+        // Analyze competing signatures of one callable. Keep the normal contexts
+        // for editor completions and when refining an already inferred argument.
+        let inputs = if let [indices] = overload_candidates.as_slice()
+            && indices.len() > 1
+            && let Some(binding) = bindings.single_element()
+            && matches!(ast_arguments, ArgumentsIter::FromAst(_))
+            && argument_types
+                .iter()
+                .all(|arg| arg.source_types().is_empty())
+            && !collects_expected_types(db, self.file())
+        {
+            self.argument_inputs(&ast_arguments, binding, indices)
+        } else {
+            SmallVec::new()
+        };
+        let all_independent = ArgumentInput::all_values(&inputs);
+
+        // If every generic argument already has a fixed inference input, the
+        // fixpoint has no feedback. Otherwise retain the entire iteration bound,
+        // including occurrences in siblings with fixed inputs.
+        if fixpoint_iteration_limit > 0
+            && generic_arguments
+                .iter()
+                .all(|&i| matches!(inputs.get(i), Some(ArgumentInput::Value)))
+        {
+            fixpoint_iteration_limit = 0;
+        }
+
         // This method is faced with the difficult task of determining which subset of the type
         // context to provide to the given generic call when the type context forms a union type.
         // Naively, you might assume that the entire union would provide the most information to
@@ -6251,7 +6319,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // Enable the expression cache if we are going to perform multi-inference.
         let teardown_expression_cache = if fixpoint_iteration_limit > 0
-            || requires_overload_evaluation(&overload_candidates)
+            || (!all_independent && requires_overload_evaluation(&overload_candidates))
             || narrow_targets.len() > 1
         {
             self.setup_expression_cache()
@@ -6274,6 +6342,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         &constraints,
                         tcx,
                         &overload_candidates,
+                        &inputs,
                         required_return_ty,
                     )
                 } else {
@@ -6287,6 +6356,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         &generic_arguments,
                         fixpoint_iteration_limit,
                         &overload_candidates,
+                        &inputs,
                         required_return_ty.is_some(),
                     );
                     ControlFlow::Continue(())
@@ -6592,6 +6662,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
         candidates: &OverloadSet,
+        inputs: &[ArgumentInput],
         required_return_ty: Option<Type<'db>>,
     ) -> ControlFlow<()> {
         let db = self.db();
@@ -6601,6 +6672,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             argument_types,
             bindings,
             requires_overload_evaluation.then_some(candidates),
+            inputs,
             constraints,
             call_expression_tcx,
         );
@@ -6632,7 +6704,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Otherwise, we first infer the argument types speculatively.
         let mut speculative_builder = self.speculate();
         let mut checked_argument_types = argument_types.clone();
-        let mut direct = bindings.direct_candidates(candidates, argument_types);
+        let all_values = ArgumentInput::all_values(inputs);
+        let mut direct = if all_values {
+            None
+        } else {
+            bindings.direct_candidates(candidates, argument_types)
+        };
         speculative_builder.infer_all_argument_types(
             ast_arguments.clone(),
             &mut checked_argument_types,
@@ -6683,6 +6760,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             );
         }
 
+        // On success the checked values also suffice for commit. On failure a
+        // signature excluded by arity can still provide context for diagnostics.
+        if all_values && bindings.as_result(db).is_ok() {
+            *argument_types = checked_argument_types;
+            self.extend(speculative_builder);
+            return ControlFlow::Continue(());
+        }
+
         // The best failing overload used for diagnostics might have been ruled out by
         // an earlier argument. Don't let it reintroduce its completion candidates.
         let previous = recovering.then(|| std::mem::take(&mut self.expected_types));
@@ -6693,6 +6778,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             bindings,
             constraints,
             call_expression_tcx,
+            inputs,
             &checked_argument_types,
         );
         if let Some(previous) = previous {
@@ -6716,6 +6802,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         generic_arguments: &SmallVec<[usize; 4]>,
         fixpoint_iteration_limit: usize,
         candidates: &OverloadSet,
+        inputs: &[ArgumentInput],
         narrowing: bool,
     ) {
         let db = self.db();
@@ -6725,6 +6812,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             argument_types,
             bindings,
             Some(candidates),
+            inputs,
             constraints,
             call_expression_tcx,
         );
@@ -6788,6 +6876,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &next_argument_types,
                 &next_bindings,
                 Some(candidates),
+                inputs,
                 constraints,
                 call_expression_tcx,
             );
@@ -6822,6 +6911,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &next_bindings,
                 constraints,
                 call_expression_tcx,
+                inputs,
                 &converged_argument_types,
             );
             self.union_expected_types(&converged_builder.expected_types);
@@ -6846,12 +6936,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         bindings: &Bindings<'db>,
         constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
+        inputs: &[ArgumentInput],
         checked_argument_types: &CallArguments<'_, 'db>,
     ) {
         let mut arguments_tcx = self.collect_call_arguments_type_context(
             checked_argument_types,
             bindings,
             None,
+            if inputs.is_empty() || bindings.as_result(self.db()).is_ok() {
+                inputs
+            } else {
+                &[]
+            },
             constraints,
             call_expression_tcx,
         );
@@ -6871,11 +6967,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         argument_types: &CallArguments<'_, 'db>,
         bindings: &'bindings Bindings<'db>,
         candidates: Option<&'bindings OverloadSet>,
+        inputs: &[ArgumentInput],
         constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
     ) -> SmallVec<[Option<MatchingArgumentTypeContext<'db>>; 2]> {
         let db = self.db();
         let env = self.program_environment();
+
+        if ArgumentInput::all_values(inputs) {
+            return inputs
+                .iter()
+                .map(|_| Some(MatchingArgumentTypeContext::Unique(None)))
+                .collect();
+        }
 
         // Collect the set of candidate overloads and bindings.
         let mut overloads_with_binding = SmallVec::<[_; 1]>::new();
@@ -6909,6 +7013,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     return None;
                 }
 
+                if let Some(ArgumentInput::Value) = inputs.get(argument_index) {
+                    return Some(MatchingArgumentTypeContext::Unique(None));
+                }
                 let contexts = overloads_with_binding
                     .iter()
                     .map(|(overload, binding, cache)| {
@@ -6996,6 +7103,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         self.context.clear_failed_call();
                     }
                     insert_argument_ty(argument_index, inferred_ty, argument_tcx, argument_types);
+                    // Expansion only needs contexts we haven't inferred yet.
+                    if direct.is_some() {
+                        arguments_tcx[argument_index] = None;
+                    }
                 }
 
                 MatchingArgumentTypeContext::Many(argument_tcx) => {
@@ -13746,6 +13857,75 @@ impl CallArgumentInferenceMode {
         } else {
             Self::Commit
         }
+    }
+}
+
+/// How an expression that doesn't pass its expected type to children can use it.
+#[derive(Clone, Copy)]
+enum ExpectedTypeUse {
+    /// A literal may remain unpromoted, or a value may be interpreted as a type.
+    InterpretValue,
+    /// A name or attribute can additionally denote a generic class.
+    SpecializeClass,
+}
+
+impl ExpectedTypeUse {
+    fn of(expr: &ast::Expr) -> Option<Self> {
+        match expr {
+            ast::Expr::Name(_) | ast::Expr::Attribute(_) => Some(Self::SpecializeClass),
+            ast::Expr::NumberLiteral(_)
+            | ast::Expr::BooleanLiteral(_)
+            | ast::Expr::StringLiteral(_)
+            | ast::Expr::BytesLiteral(_)
+            | ast::Expr::NoneLiteral(_)
+            | ast::Expr::UnaryOp(_)
+            | ast::Expr::Subscript(_)
+            | ast::Expr::Compare(_) => Some(Self::InterpretValue),
+            ast::Expr::BinOp(op)
+                if !TypeInferenceBuilder::binary_operand_needs_context(&op.left)
+                    && !TypeInferenceBuilder::binary_operand_needs_context(&op.right) =>
+            {
+                Some(Self::InterpretValue)
+            }
+            _ => None,
+        }
+    }
+
+    /// A variable inside a nominal type affects its type arguments. A variable
+    /// at the root could instead supply e.g. `TypeForm` or `Literal`.
+    fn needs_context<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+    ) -> bool {
+        let needs = |ty| match ty {
+            Type::NominalInstance(_)
+            | Type::ProtocolInstance(_)
+            | Type::TypedDict(_)
+            | Type::ClassLiteral(_)
+            | Type::Dynamic(_)
+            | Type::Never => false,
+            Type::SubclassOf(_) | Type::GenericAlias(_) | Type::Callable(_) => {
+                matches!(self, Self::SpecializeClass)
+            }
+            _ => true,
+        };
+        match ty.expand_top_level_aliases(db, env) {
+            Type::Union(union) => union.elements(db).iter().copied().any(needs),
+            ty => needs(ty),
+        }
+    }
+}
+
+enum ArgumentInput {
+    PerSignature,
+    Value,
+}
+
+impl ArgumentInput {
+    fn all_values(inputs: &[Self]) -> bool {
+        !inputs.is_empty() && inputs.iter().all(|input| matches!(input, Self::Value))
     }
 }
 
