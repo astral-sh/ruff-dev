@@ -547,6 +547,7 @@ impl Project {
         let initial_full_check =
             matches!(files, ProjectFiles::Indexed(_)) && !db.has_completed_full_check();
 
+        let single_file = initial_full_check && files.len() == 1;
         files
             .parallel_checks(db, initial_full_check)
             .for_each_with_project_db(db, |db, file| {
@@ -566,7 +567,7 @@ impl Project {
                 let _entered = check_file_span.entered();
                 let program_file = db.program_file(file);
 
-                match check_program_file(db, program_file) {
+                match check_program_file(db, program_file, single_file) {
                     Ok(diagnostics) => {
                         reporter.report_checked_file(db, file, diagnostics);
 
@@ -927,7 +928,7 @@ fn check_file(db: &dyn Db, file: File) -> Vec<Diagnostic> {
         return Vec::new();
     }
 
-    check_program_file(db, db.program_file(file))
+    check_program_file(db, db.program_file(file), false)
         .map(<[Diagnostic]>::to_vec)
         .unwrap_or_else(|diagnostic| vec![diagnostic])
 }
@@ -1063,12 +1064,13 @@ pub enum ProjectReloadResult {
 fn check_program_file<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
+    single_file: bool,
 ) -> Result<&'db [Diagnostic], Diagnostic> {
     let start = ruff_db::Instant::now();
 
     // Prefetching runs outside of the file-scoped Salsa query, allowing us to check
     // scopes in parallel while retaining cached inference for the outer file.
-    let result = prefetch::prefetch_scopes(db, file)
+    let result = prefetch::prefetch_scopes(db, file, single_file)
         .and_then(|()| check_file_impl(db, file).map_err(Clone::clone));
 
     let elapsed = start.elapsed();
