@@ -6215,17 +6215,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             SmallVec::new()
         };
         let all_independent = ArgumentInput::all_values(&inputs);
-
-        // If every generic argument already has a fixed inference input, the
-        // fixpoint has no feedback. Otherwise retain the entire iteration bound,
-        // including occurrences in siblings with fixed inputs.
-        if fixpoint_iteration_limit > 0
-            && generic_arguments
-                .iter()
-                .all(|&i| matches!(inputs.get(i), Some(ArgumentInput::Value)))
-        {
-            fixpoint_iteration_limit = 0;
-        }
+        // A call that would otherwise need iteration can bypass provisional checking
+        // if every argument has a fixed input.
+        let needs_fixpoint = fixpoint_iteration_limit > 0 && !all_independent;
 
         // This method is faced with the difficult task of determining which subset of the type
         // context to provide to the given generic call when the type context forms a union type.
@@ -6318,7 +6310,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let should_group_literals = literal_count > MAX_LITERAL_NARROWING_TARGETS;
 
         // Enable the expression cache if we are going to perform multi-inference.
-        let teardown_expression_cache = if fixpoint_iteration_limit > 0
+        let teardown_expression_cache = if needs_fixpoint
             || (!all_independent && requires_overload_evaluation(&overload_candidates))
             || narrow_targets.len() > 1
         {
@@ -6333,7 +6325,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
              bindings: &mut Bindings<'db>,
              tcx,
              required_return_ty: Option<Type<'db>>| {
-                if fixpoint_iteration_limit == 0 {
+                if !needs_fixpoint {
                     builder.infer_and_check_argument_types_simple(
                         ast_arguments.clone(),
                         arguments,
@@ -6868,6 +6860,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // of fixpoint iterations, and so if the types have converged, or we have reached the
             // upper bound, we are done.
             if inferred_types_converged || iteration == fixpoint_iteration_limit {
+                break (speculative_builder, next_argument_types);
+            }
+
+            // A value argument always gets `Unique(None)`. If this holds for every
+            // argument in the context comparison below, we already know it will
+            // succeed. Keep the provisional check above for contextual siblings.
+            if generic_arguments
+                .iter()
+                .all(|&index| matches!(inputs.get(index), Some(ArgumentInput::Value)))
+            {
                 break (speculative_builder, next_argument_types);
             }
 
