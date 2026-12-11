@@ -119,6 +119,11 @@ pub struct Project {
     #[returns(copy)]
     verbose_flag: bool,
 
+    /// A one-shot check only needs the parts of an unchecked file that affect its interface.
+    #[default]
+    #[returns(copy)]
+    pub index_dependency_interfaces: bool,
+
     /// Whether to enforce exclusion rules even to files explicitly passed to ty on the command line.
     #[default]
     #[returns(copy)]

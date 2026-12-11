@@ -244,6 +244,15 @@ impl ConditionFlowSnapshot {
     }
 }
 
+/// How much of the file the caller needs.
+enum IndexMode {
+    Check(SemanticSyntaxChecker),
+    /// Include local scopes, e.g., for the language server or return type inference.
+    Full,
+    /// Omit local function bodies when they cannot affect the file's interface.
+    Interface,
+}
+
 pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     // Builder state
     db: &'db dyn Db,
@@ -279,8 +288,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     resolver_environment: ResolverEnvironment<'db>,
     python_version: PythonVersion,
     source_text: OnceCell<SourceText>,
-    /// Present when the file is checked for diagnostics.
-    semantic_checker: Option<SemanticSyntaxChecker>,
+    mode: IndexMode,
     /// Whether the current statement is inside a `try` statement, including its `except`, `else`,
     /// and `finally` suites. Used for semantic syntax checks independently of handler activity.
     in_try_statement: bool,
@@ -317,7 +325,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     eager_snapshots: Vec<(EnclosingSnapshotKey, ScopedEnclosingSnapshotId)>,
     /// A reassignment can update lazy snapshots of the same name in several nested scopes.
     lazy_snapshots: FxHashMap<Name, Vec<(EnclosingSnapshotKey, ScopedEnclosingSnapshotId)>>,
-    /// Errors collected by the `semantic_checker`.
+    /// Errors collected by the semantic syntax checker.
     semantic_syntax_errors: RefCell<Vec<SemanticSyntaxError>>,
 
     /// Maps alias variable names to their narrowing expressions (same-scope only).
@@ -335,10 +343,18 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         module_ref: &'ast ParsedModuleRef,
     ) -> Self {
         let source_file = file.file(db);
+        let source_type = source_file.source_type(db);
+        let mode = if db.should_check_file(source_file) {
+            IndexMode::Check(SemanticSyntaxChecker::default())
+        } else if !source_type.is_stub() && db.can_skip_function_bodies(source_file) {
+            IndexMode::Interface
+        } else {
+            IndexMode::Full
+        };
         let mut builder = Self {
             db,
             file,
-            source_type: source_file.source_type(db),
+            source_type,
             module: module_ref,
             scope_stack: Vec::new(),
             current_assignments: Vec::new(),
@@ -379,9 +395,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             resolver_environment: file.resolver_environment(db),
             python_version: file.python_version(db),
             source_text: OnceCell::new(),
-            semantic_checker: db
-                .should_check_file(source_file)
-                .then(SemanticSyntaxChecker::default),
+            mode,
             in_try_statement: false,
             semantic_syntax_errors: RefCell::default(),
             narrowing_aliases: NarrowingAliases::default(),
@@ -2359,7 +2373,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     /// `lambda` needs its own entry. This field is temporary visitor state; only the recorded
     /// expression node IDs are retained in the semantic index.
     fn visit_boolean_test(&mut self, test: &'ast ast::Expr, context: ExpressionContext) {
-        if self.semantic_checker.is_none() {
+        if !matches!(self.mode, IndexMode::Check(_)) {
             self.visit_expr_with_context(test, context);
             return;
         }
@@ -3248,8 +3262,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
     fn declare_parameters(&mut self, parameters: &'ast ast::Parameters, parameter_only: bool) {
         let nodes = parameter_nodes(parameters);
-        if parameter_only && self.source_type.is_stub() && !self.in_type_checking_block {
-            // These bodies have no control flow. Inside a TYPE_CHECKING block we still
+        if parameter_only
+            && (self.source_type.is_stub() || matches!(self.mode, IndexMode::Interface))
+            && !self.in_type_checking_block
+        {
+            // These scopes need no control flow. Inside a TYPE_CHECKING block we still
             // need the map to retain the ranges of statements guarded by the block.
             self.current_use_def_map_mut().stub_parameters = Some(StubParameters::Deferred);
             let scope = self.current_scope();
@@ -3510,10 +3527,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     }
 
     fn with_semantic_checker(&mut self, f: impl FnOnce(&mut SemanticSyntaxChecker, &Self)) {
-        if let Some(checker) = &mut self.semantic_checker {
+        if let IndexMode::Check(checker) = &mut self.mode {
             let mut checker = std::mem::take(checker);
             f(&mut checker, self);
-            self.semantic_checker = Some(checker);
+            self.mode = IndexMode::Check(checker);
         }
     }
 
@@ -3991,6 +4008,16 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                         let rest = ast::helpers::body_without_leading_docstring(body);
                         let parameter_only = (!body.is_empty() && rest.is_empty())
                             || ast::helpers::is_stub_body(rest);
+                        // Callers still need the signature and parameter scope. Skip local
+                        // control flow only when nothing in the body affects other scopes.
+                        if matches!(builder.mode, IndexMode::Interface)
+                            && !parameter_only
+                            && !builder.in_type_checking_block
+                            && body_is_local(rest)
+                        {
+                            builder.declare_parameters(parameters, true);
+                            return builder.pop_scope();
+                        }
                         builder.declare_parameters(parameters, parameter_only);
 
                         let mut first_parameter_name = parameters
@@ -5558,6 +5585,54 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     }
 }
 
+/// Can this body be omitted without changing the rest of the file's semantic index?
+/// Keep generator status, nested bindings, imports and implicit attribute definitions.
+fn body_is_local(body: &[ast::Stmt]) -> bool {
+    struct LocalBody {
+        local: bool,
+    }
+
+    impl<'ast> Visitor<'ast> for LocalBody {
+        fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+            if !self.local {
+                return;
+            }
+            match stmt {
+                ast::Stmt::Global(_)
+                | ast::Stmt::Nonlocal(_)
+                | ast::Stmt::Import(_)
+                | ast::Stmt::ImportFrom(_)
+                | ast::Stmt::FunctionDef(_)
+                | ast::Stmt::ClassDef(_) => self.local = false,
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &'ast ast::Expr) {
+            if !self.local {
+                return;
+            }
+            match expr {
+                ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => self.local = false,
+                ast::Expr::Attribute(attribute) if attribute.ctx != ast::ExprContext::Load => {
+                    self.local = false;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    // An otherwise empty method that raises NotImplementedError can be abstract.
+    // Classifying it requires inferring the exception, even without return type inference.
+    if matches!(body, [ast::Stmt::Raise(_)]) {
+        return false;
+    }
+
+    let mut visitor = LocalBody { local: true };
+    visitor.visit_body(body);
+    visitor.local
+}
+
 /// Iterate in the order in which the function scope assigns symbol IDs.
 fn parameter_nodes(
     parameters: &ast::Parameters,
@@ -5935,7 +6010,7 @@ impl SemanticSyntaxContext for SemanticIndexBuilder<'_, '_> {
             return;
         }
 
-        if self.semantic_checker.is_some() {
+        if matches!(self.mode, IndexMode::Check(_)) {
             self.semantic_syntax_errors.borrow_mut().push(error);
         }
     }
