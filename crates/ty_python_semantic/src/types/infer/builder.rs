@@ -6086,7 +6086,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 if candidates.iter().all(|&i| {
                     binding.overloads()[i]
                         .ordinary_argument_context(db, env, binding, index)
-                        .is_some_and(|ty| !usage.needs_context(db, env, ty))
+                        .is_some_and(|ty| !usage.needs_context(db, ty))
                 }) {
                     ArgumentInput::Value
                 } else {
@@ -13895,12 +13895,7 @@ impl ExpectedTypeUse {
 
     /// A variable inside a nominal type affects its type arguments. A variable
     /// at the root could instead supply e.g. `TypeForm` or `Literal`.
-    fn needs_context<'db>(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        ty: Type<'db>,
-    ) -> bool {
+    fn needs_context<'db>(self, db: &'db dyn Db, ty: Type<'db>) -> bool {
         let needs = |ty| match ty {
             Type::NominalInstance(_)
             | Type::ProtocolInstance(_)
@@ -13913,7 +13908,13 @@ impl ExpectedTypeUse {
             }
             _ => true,
         };
-        match ty.expand_top_level_aliases(db, env) {
+        // A redundant union alternative can still supply an inference hint.
+        match ty.resolve_type_alias(db) {
+            Type::Union(union) if union.has_aliases(db) => {
+                let mut contextual = false;
+                union.for_each_expanded_element(db, |ty| contextual |= needs(ty));
+                contextual
+            }
             Type::Union(union) => union.elements(db).iter().copied().any(needs),
             ty => needs(ty),
         }

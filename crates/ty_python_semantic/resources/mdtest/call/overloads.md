@@ -3235,6 +3235,25 @@ def _(values: list[TypeForm[int]]):
     reveal_type(choose("int", values))  # revealed: TypeForm[int]
 ```
 
+### A redundant callable in a union can specialize a class argument
+
+Expanding `Object` makes the callable redundant for assignability. Its return type still tells ty
+how to specialize `list`.
+
+```py
+from typing import Callable, overload
+
+type Object = object
+
+@overload
+def select[T: Object | Callable[[], list[str]]](factory: T, tag: int) -> T: ...
+@overload
+def select(factory: object, tag: str) -> str: ...
+def select(factory, tag): ...
+
+reveal_type(select(list, 0))  # revealed: <class 'list[str]'>
+```
+
 ### Specializing a nested type to `Never`
 
 `list[type[Unknown]]` rejects `list[Never]`, but `type[T]` simplifies to `Never` when `T = Never`.
