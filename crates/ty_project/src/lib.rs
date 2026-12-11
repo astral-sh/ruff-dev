@@ -1167,6 +1167,14 @@ impl<'a> ProjectFiles<'a> {
             std::cmp::Reverse(bytes)
         });
 
+        spread_initial_checks(&mut files, rayon::current_num_threads(), |&file| {
+            if ruff_db::source::is_notebook(db, file) {
+                FxHashSet::default()
+            } else {
+                initial_imports(ruff_db::source::source_text(db, file).as_str())
+            }
+        });
+
         rayon::iter::Either::Right(parallel::schedule_in_order(files))
     }
 
@@ -1183,6 +1191,64 @@ impl<'a> ProjectFiles<'a> {
             ProjectFiles::Indexed(files) => files.len(),
         }
     }
+}
+
+/// Files that import the same modules often block on the same Salsa queries.
+/// When the two largest files share most of their imports, start the largest
+/// alongside files that look more likely to do independent work.
+fn spread_initial_checks<T>(
+    files: &mut [T],
+    workers: usize,
+    imports: impl Fn(&T) -> FxHashSet<compact_str::CompactString>,
+) {
+    // Focus on small projects, where startup accounts for more of the check.
+    // On larger projects, delaying the next largest files can increase the tail.
+    let slots = workers.min(8);
+    let window = 4 * slots;
+    if workers <= 1 || files.len() <= workers || files.len() > 4 * window {
+        return;
+    }
+
+    let first = imports(&files[0]);
+    let second = imports(&files[1]);
+    if first.intersection(&second).count() * 2 <= first.len().max(second.len()) {
+        return;
+    }
+
+    let count = files.len().min(window);
+    let mut seen = first;
+    let mut remaining = Vec::with_capacity(count - 1);
+    remaining.push(second);
+    remaining.extend(files[2..count].iter().map(imports));
+
+    // Greedily cover more module names. Break ties by size and leave all
+    // unselected files in size order.
+    let files = &mut files[1..count];
+    for next in 0..slots - 1 {
+        let best = (next..remaining.len())
+            .rev()
+            .max_by_key(|&i| remaining[i].difference(&seen).count())
+            .expect("one candidate per slot");
+        seen.extend(remaining[best].drain());
+        remaining[next..=best].rotate_right(1);
+        files[next..=best].rotate_right(1);
+    }
+}
+
+/// Extract scheduling hints without parsing a file or resolving any modules.
+/// Incomplete or spurious matches can only affect which file starts first.
+fn initial_imports(source: &str) -> FxHashSet<compact_str::CompactString> {
+    let source = &source[..source.floor_char_boundary(16 * 1024)];
+    source
+        .lines()
+        .take(64)
+        .filter_map(|line| {
+            line.strip_prefix("from ")
+                .or_else(|| line.strip_prefix("import "))
+        })
+        .filter_map(|rest| rest.split_ascii_whitespace().next())
+        .map(|module| module.trim_end_matches(',').into())
+        .collect()
 }
 
 impl<'a> IntoIterator for &'a ProjectFiles<'a> {
@@ -1303,6 +1369,34 @@ mod tests {
     use ty_python_core::semantic_index;
     use ty_python_semantic::Db as _;
     use ty_python_semantic::types::check_types;
+
+    #[test]
+    fn spread_checks_when_the_largest_files_share_imports() {
+        let sources = [
+            "import os\nfrom sys import argv",
+            "from os import path\nimport sys as system",
+            "import os",
+            "import math",
+            "import time",
+        ];
+        let mut files = [0, 1, 2, 3, 4];
+        super::spread_initial_checks(&mut files, 3, |&i| super::initial_imports(sources[i]));
+        assert_eq!(files, [0, 3, 4, 1, 2]);
+    }
+
+    #[test]
+    fn skip_import_scan_for_large_projects() {
+        let mut files = [0; 65];
+        super::spread_initial_checks(&mut files, 4, |_| unreachable!());
+    }
+
+    #[test]
+    fn retain_size_order_without_shared_imports() {
+        let mut files = ["import os", "import sys", "import math\nimport time"];
+        let original = files;
+        super::spread_initial_checks(&mut files, 2, |source| super::initial_imports(source));
+        assert_eq!(files, original);
+    }
 
     #[test]
     fn check_file_skips_type_checking_when_file_cant_be_read() -> ruff_db::system::Result<()> {
