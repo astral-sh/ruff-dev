@@ -7,6 +7,7 @@ use rustc_hash::FxHashSet;
 
 use crate::Db;
 use crate::types::enums::EnumClassLiteral;
+use crate::types::protocol_class::has_all_protocol_members_defined;
 use crate::types::set_theoretic::RecursivelyDefined;
 use crate::types::{ClassLiteral, KnownClass, Truthiness, Type, UnionType};
 use ty_python_core::definition::Definition;
@@ -214,6 +215,59 @@ impl<'db> LiteralValueType<'db> {
                 false
             }
             (left, right) => left != right,
+        }
+    }
+
+    /// Can a built-in literal fail even the nominal requirements of every
+    /// alternative of a parameter? A negative answer leaves the match open.
+    ///
+    /// Erase entire class argument slots. For example, `C[type[T]]` requires
+    /// a `C[Unknown]`. Substituting `Unknown` just for `T` would retain the
+    /// nested `type[Unknown]`, even though `type[T]` can specialize to `Never`.
+    pub(super) fn fails_nominal_requirements(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        target: Type<'db>,
+    ) -> bool {
+        if self.kind().known_class().is_none() {
+            return false;
+        }
+
+        let source = Type::LiteralValue(self);
+        let nominal_requirement = |target| {
+            let class = match target {
+                Type::SubclassOf(_) => return Some(KnownClass::Type.to_instance(db, env)),
+                Type::NominalInstance(instance) => instance.ordinary_class(db)?,
+                // A specialization can't remove required members. If one is
+                // missing, only nominal protocol inheritance can work.
+                Type::ProtocolInstance(p)
+                    if !has_all_protocol_members_defined(db, env, source, source, p) =>
+                {
+                    p.nominal_origin_instance(db)?.ordinary_class(db)?
+                }
+                _ => return None,
+            };
+            let erased = class.class_literal(db).unknown_specialization(db);
+            if erased
+                .specialization(db)
+                .is_some_and(|s| s.types(db).iter().any(|t| !t.is_dynamic()))
+            {
+                return None;
+            }
+            match Type::instance(db, env, erased) {
+                Type::ProtocolInstance(p) => {
+                    Some(Type::NominalInstance(p.nominal_origin_instance(db)?))
+                }
+                nominal @ Type::NominalInstance(_) => Some(nominal),
+                _ => None,
+            }
+        };
+        let incompatible =
+            |ty| nominal_requirement(ty).is_some_and(|ty| !source.is_assignable_to(db, env, ty));
+        match target.expand_top_level_aliases(db, env) {
+            Type::Union(union) => union.elements(db).iter().copied().all(incompatible),
+            ty => incompatible(ty),
         }
     }
 

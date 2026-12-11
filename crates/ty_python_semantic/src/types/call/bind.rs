@@ -797,7 +797,7 @@ impl<'db> DirectCandidates<'_, 'db> {
                 let matched = overload
                     .matched_argument_for_call_argument(callable, index)
                     .unwrap();
-                !overload.is_disjoint_literal_argument(db, matched, arg)
+                !overload.is_disjoint_literal_argument(db, None, matched, arg)
             });
         }
     }
@@ -4536,7 +4536,8 @@ impl<'db> CallableBinding<'db> {
             &call_arguments,
             should_retry_after_provisional_arity,
             |_, overload| {
-                !defer_mismatches || !overload.has_disjoint_literal_argument(db, &call_arguments)
+                !defer_mismatches
+                    || !overload.has_disjoint_literal_argument(db, env, &call_arguments)
             },
         ) {
             pending.finish_bound(&call_arguments, &argument_expansions);
@@ -10664,6 +10665,7 @@ impl<'db> Binding<'db> {
     fn has_disjoint_literal_argument(
         &self,
         db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         arguments: &CallArguments<'_, 'db>,
     ) -> bool {
         self.can_defer_literal_mismatches()
@@ -10671,7 +10673,9 @@ impl<'db> Binding<'db> {
                 .argument_matches
                 .iter()
                 .zip(arguments.iter())
-                .any(|(matched, argument)| self.is_disjoint_literal_argument(db, matched, argument))
+                .any(|(matched, argument)| {
+                    self.is_disjoint_literal_argument(db, Some(env), matched, argument)
+                })
     }
 
     fn can_defer_literal_mismatches(&self) -> bool {
@@ -10683,9 +10687,12 @@ impl<'db> Binding<'db> {
                 .is_none()
     }
 
+    /// During argument inference, only compare literal values. Once the inputs
+    /// are final, we can also test the parameter's nominal requirements.
     fn is_disjoint_literal_argument(
         &self,
         db: &'db dyn Db,
+        env: Option<&ProgramEnvironment<'db>>,
         matched: &MatchedArgument<'db>,
         argument: &CallArgument<'_, 'db>,
     ) -> bool {
@@ -10712,7 +10719,7 @@ impl<'db> Binding<'db> {
         else {
             return false;
         };
-        match declared {
+        let disjoint = match declared {
             Type::LiteralValue(expected) => actual.is_disjoint_from(db, expected),
             Type::Union(union) => union.elements(db).iter().all(|element| {
                 element
@@ -10720,7 +10727,12 @@ impl<'db> Binding<'db> {
                     .is_some_and(|expected| actual.is_disjoint_from(db, expected))
             }),
             _ => false,
-        }
+        };
+        disjoint
+            || env.is_some_and(|env| {
+                self.signature.generic_context.is_some()
+                    && actual.fails_nominal_requirements(db, env, declared)
+            })
     }
 
     fn check_types(
