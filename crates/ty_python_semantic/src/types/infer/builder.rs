@@ -57,7 +57,8 @@ use crate::types::attribute_write::{
 };
 use crate::types::call::bind::{
     ArgumentContextCache, ArgumentTypeContext, CallableDescription, CheckTypesMode,
-    DirectCandidates, OverloadSet, inferable_typevar_occurrences, requires_overload_evaluation,
+    DirectCandidates, DirectOverloads, OverloadSet, inferable_typevar_occurrences,
+    requires_overload_evaluation,
 };
 use crate::types::call::{Binding, Bindings, CallArguments, CallError, CallErrorKind};
 use crate::types::callable::CallableTypeKind;
@@ -6063,10 +6064,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         overload: &Binding<'db>,
         arguments: &CallArguments<'_, 'db>,
         generic_arguments: &mut [bool],
+        ast_arguments: &ArgumentsIter<'_>,
     ) -> Option<usize> {
+        let generic_context = overload.signature.generic_context?;
+        if matches!(ast_arguments, ArgumentsIter::Fixed(_)) {
+            // Some(0) keeps this signature eligible for return type narrowing,
+            // even when a literal rules out a direct match. Only argument inference is fixed.
+            return Some(0);
+        }
         let db = self.db();
         let env = self.program_environment();
-        let generic_context = overload.signature.generic_context?;
         let inferable = generic_context.inferable_typevars(db);
         let receiver_offset = usize::from(binding.bound_type.is_some());
         let mut occurrences = 0;
@@ -6108,6 +6115,36 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         Some(if can_skip_fixpoint { 0 } else { occurrences })
     }
 
+    /// Infer the arguments once if every arity-compatible parameter would give them
+    /// the same types. If even one argument needs context, retain ordinary inference
+    /// for the whole call, including all fixpoint iterations and return contexts.
+    ///
+    /// For example, an annotation fixes the element type of `rows` in
+    /// `read(rows, depth=0)`, while an empty list in `read([], depth=0)` needs context.
+    #[inline(never)]
+    fn infer_fixed_arguments(
+        &mut self,
+        arguments: &ast::Arguments,
+        types: &mut CallArguments<'_, 'db>,
+        bindings: &Bindings<'db>,
+    ) -> Option<DirectOverloads> {
+        let mut trial = self.speculate();
+        let values = arguments
+            .iter_source_order()
+            .map(|arg| trial.synthesize_argument(arg.value()))
+            .collect::<Option<SmallVec<[_; 4]>>>()?;
+        if values.is_empty() || trial.context.has_failed_call() {
+            return None;
+        }
+        let direct = bindings.precheck_overloads(self.db(), self.program_environment(), &values)?;
+        debug_assert_eq!(types.len(), values.len());
+        for (i, value) in values.into_iter().enumerate() {
+            types.insert_type(i, TypeContext::default(), value.ty());
+        }
+        self.extend(trial);
+        Some(direct)
+    }
+
     fn infer_and_check_argument_types<'args, 'call>(
         &mut self,
         ast_arguments: ArgumentsIter<'_>,
@@ -6144,6 +6181,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     overload,
                     argument_types,
                     &mut generic_arguments,
+                    &ast_arguments,
                 ) {
                     has_generic_context = true;
                     fixpoint_iteration_limit = fixpoint_iteration_limit.max(limit);
@@ -6265,7 +6303,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
              bindings: &mut Bindings<'db>,
              tcx,
              required_return_ty: Option<Type<'db>>| {
-                if fixpoint_iteration_limit == 0 {
+                if let ArgumentsIter::Fixed(direct) = ast_arguments {
+                    // Even if one target succeeds directly, another may match by
+                    // argument expansion. Keep every overload available to the binder.
+                    if let Some(pending) = bindings.check_direct_overloads(
+                        db,
+                        env,
+                        &constraints,
+                        arguments,
+                        tcx,
+                        direct.candidates(),
+                    ) {
+                        pending.finish(arguments);
+                    }
+                    bindings.finalize_argument_inference(
+                        db,
+                        env,
+                        arguments,
+                        &builder.dataclass_field_specifiers,
+                    );
+                    ControlFlow::Continue(())
+                } else if fixpoint_iteration_limit == 0 {
                     builder.infer_and_check_argument_types_simple(
                         ast_arguments.clone(),
                         arguments,
@@ -7374,6 +7432,46 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         expression: &ast::Expr,
         tcx: TypeContext<'db>,
     ) -> Type<'db> {
+        let Ok(mut ty) = self.infer_expression_value(expression, Ok::<_, Infallible>(tcx));
+        if matches!(expression, ast::Expr::Name(_) | ast::Expr::Attribute(_))
+            && let Some(target) = tcx.expected_type()
+        {
+            ty = self.specialize_generic_class_from_context(ty, target);
+        }
+        self.finish_expression_type(expression, ty, tcx)
+    }
+
+    /// Infer a value without passing an expected argument type to any child expression.
+    /// [`Bindings::precheck_overloads`] must still check that every parameter context
+    /// interprets the root as a value and preserves its literal promotion.
+    fn synthesize_argument(&mut self, expr: &ast::Expr) -> Option<SynthesizedArgument<'db>> {
+        struct NeedsContext;
+
+        // The expected type of a use can constrain an earlier initializer.
+        if self
+            .index
+            .unannotated_collection_initializer(expr)
+            .is_some()
+        {
+            return None;
+        }
+        let value = self.infer_expression_value(expr, Err(NeedsContext)).ok()?;
+        // The root value of a generic class can specialize under a callable or class context.
+        if matches!(value, Type::ClassLiteral(class) if class.generic_context(self.db()).is_some())
+        {
+            return None;
+        }
+        self.store_expression_type(expr, value);
+        Some(SynthesizedArgument(value))
+    }
+
+    /// Ordinary inference supplies `Ok(tcx)`. Synthesis uses `Err` so each branch
+    /// that needs to pass context to a child stops at `tcx?`.
+    fn infer_expression_value<E>(
+        &mut self,
+        expression: &ast::Expr,
+        tcx: Result<TypeContext<'db>, E>,
+    ) -> Result<Type<'db>, E> {
         let db = self.db();
         let ty = match expression {
             ast::Expr::NoneLiteral(ast::ExprNoneLiteral {
@@ -7382,53 +7480,55 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }) => Type::none(db, self.program_environment()),
             ast::Expr::NumberLiteral(literal) => self.infer_number_literal_expression(literal),
             ast::Expr::BooleanLiteral(literal) => self.infer_boolean_literal_expression(literal),
-            ast::Expr::StringLiteral(literal) => self.infer_string_literal_expression(literal, tcx),
+            ast::Expr::StringLiteral(literal) => {
+                // Synthesis checks the root for a possible type-alias context separately.
+                self.infer_string_literal_expression(literal, tcx.unwrap_or_default())
+            }
             ast::Expr::BytesLiteral(bytes_literal) => {
                 self.infer_bytes_literal_expression(bytes_literal)
             }
             ast::Expr::FString(fstring) => self.infer_fstring_expression(fstring),
             ast::Expr::TString(tstring) => self.infer_tstring_expression(tstring),
             ast::Expr::EllipsisLiteral(literal) => self.infer_ellipsis_literal_expression(literal),
-            ast::Expr::Tuple(tuple) => self.infer_tuple_expression(tuple, tcx),
-            ast::Expr::List(list) => self.infer_list_expression(list, tcx),
-            ast::Expr::Set(set) => self.infer_set_expression(set, tcx),
-            ast::Expr::Dict(dict) => self.infer_dict_expression(dict, tcx),
-            ast::Expr::Generator(generator) => self.infer_generator_expression(generator, tcx),
+            ast::Expr::Tuple(tuple) => self.infer_tuple_expression(tuple, tcx?),
+            ast::Expr::List(list) => self.infer_list_expression(list, tcx?),
+            ast::Expr::Set(set) => self.infer_set_expression(set, tcx?),
+            ast::Expr::Dict(dict) => self.infer_dict_expression(dict, tcx?),
+            ast::Expr::Generator(generator) => self.infer_generator_expression(generator, tcx?),
             ast::Expr::ListComp(listcomp) => {
-                self.infer_list_comprehension_expression(listcomp, tcx)
+                self.infer_list_comprehension_expression(listcomp, tcx?)
             }
             ast::Expr::DictComp(dictcomp) => {
-                self.infer_dict_comprehension_expression(dictcomp, tcx)
+                self.infer_dict_comprehension_expression(dictcomp, tcx?)
             }
-            ast::Expr::SetComp(setcomp) => self.infer_set_comprehension_expression(setcomp, tcx),
-            ast::Expr::Name(name) => {
-                let ty = self.infer_name_expression(name);
-                tcx.expected_type().map_or(ty, |target| {
-                    self.specialize_generic_class_from_context(ty, target)
-                })
-            }
-            ast::Expr::Attribute(attribute) => {
-                let ty = self.infer_attribute_expression(attribute);
-                tcx.expected_type().map_or(ty, |target| {
-                    self.specialize_generic_class_from_context(ty, target)
-                })
-            }
+            ast::Expr::SetComp(setcomp) => self.infer_set_comprehension_expression(setcomp, tcx?),
+            ast::Expr::Name(name) => self.infer_name_expression(name),
+            ast::Expr::Attribute(attribute) => self.infer_attribute_expression(attribute),
             ast::Expr::UnaryOp(unary_op) => self.infer_unary_expression(unary_op),
-            ast::Expr::BinOp(binary) => self.infer_binary_expression(binary, tcx),
-            ast::Expr::BoolOp(bool_op) => self.infer_boolean_expression(bool_op, tcx),
+            ast::Expr::BinOp(binary) => {
+                let tcx = if Self::binary_operand_needs_context(&binary.left)
+                    || Self::binary_operand_needs_context(&binary.right)
+                {
+                    tcx?
+                } else {
+                    tcx.unwrap_or_default()
+                };
+                self.infer_binary_expression(binary, tcx)
+            }
+            ast::Expr::BoolOp(bool_op) => self.infer_boolean_expression(bool_op, tcx?),
             ast::Expr::Compare(compare) => self.infer_compare_expression(compare),
             ast::Expr::Subscript(subscript) => self.infer_subscript_expression(subscript),
             ast::Expr::Slice(slice) => self.infer_slice_expression(slice),
-            ast::Expr::If(if_expression) => self.infer_if_expression(if_expression, tcx),
+            ast::Expr::If(if_expression) => self.infer_if_expression(if_expression, tcx?),
             ast::Expr::Lambda(lambda_expression) => {
-                self.infer_lambda_expression(lambda_expression, tcx)
+                self.infer_lambda_expression(lambda_expression, tcx?)
             }
-            ast::Expr::Call(call_expression) => self.infer_call_expression(call_expression, tcx),
-            ast::Expr::Starred(starred) => self.infer_starred_expression(starred, tcx),
+            ast::Expr::Call(call_expression) => self.infer_call_expression(call_expression, tcx?),
+            ast::Expr::Starred(starred) => self.infer_starred_expression(starred, tcx?),
             ast::Expr::Yield(yield_expression) => self.infer_yield_expression(yield_expression),
             ast::Expr::YieldFrom(yield_from) => self.infer_yield_from_expression(yield_from),
             ast::Expr::Await(await_expression) => {
-                self.infer_await_expression(await_expression, tcx)
+                self.infer_await_expression(await_expression, tcx?)
             }
             ast::Expr::Named(named) => self.infer_named_expression(named),
             ast::Expr::IpyEscapeCommand(_) => {
@@ -7436,7 +7536,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         };
 
-        self.finish_expression_type(expression, ty, tcx)
+        Ok(ty)
     }
 
     /// Apply context before recording an inferred expression type.
@@ -10676,8 +10776,20 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             _ => None,
         };
 
+        let probe = bindings.can_precheck_overloads(db)
+            && !arguments.iter_source_order().any(ArgOrKeyword::is_variadic)
+            && !collects_expected_types(db, self.file());
+        // If a later argument needs context, reuse any nested inference on the ordinary path.
+        let teardown = probe && self.setup_expression_cache();
+        let direct = if probe {
+            self.infer_fixed_arguments(arguments, &mut call_arguments, &bindings)
+        } else {
+            None
+        };
         let bindings_result = self.infer_and_check_argument_types(
-            ArgumentsIter::from_ast(arguments),
+            direct
+                .as_ref()
+                .map_or_else(|| ArgumentsIter::from_ast(arguments), ArgumentsIter::Fixed),
             &mut call_arguments,
             &mut |builder, (_, expr, tcx)| {
                 if let Some((value, value_tcx)) = value_context
@@ -10720,6 +10832,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             call_expression_tcx,
         );
 
+        if teardown {
+            self.teardown_expression_cache();
+        }
         let inferred = match bindings_result {
             Ok(inferred) => inferred,
             Err(CallError(_, bindings)) => {
@@ -13799,9 +13914,22 @@ fn prefer_collection_literal_peer_context<'db>(
             })
 }
 
+/// An argument inferred without consulting the expected argument type. A parameter
+/// could still affect literal promotion or interpret the root as a type expression.
+#[derive(Clone, Copy)]
+pub(in crate::types) struct SynthesizedArgument<'db>(Type<'db>);
+
+impl<'db> SynthesizedArgument<'db> {
+    pub(in crate::types) fn ty(self) -> Type<'db> {
+        self.0
+    }
+}
+
 /// An iterator over arguments to a functional call.
 #[derive(Clone)]
 enum ArgumentsIter<'a> {
+    /// The call has a context-independent type for every argument.
+    Fixed(&'a DirectOverloads),
     FromAst(ArgumentsSourceOrder<'a>),
     Synthesized(std::slice::Iter<'a, ArgOrKeyword<'a>>),
 }
@@ -13821,6 +13949,7 @@ impl<'a> Iterator for ArgumentsIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            ArgumentsIter::Fixed(_) => None,
             ArgumentsIter::FromAst(args) => args.next(),
             ArgumentsIter::Synthesized(args) => args.next().copied(),
         }
