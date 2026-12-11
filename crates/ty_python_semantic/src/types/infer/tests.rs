@@ -3033,6 +3033,50 @@ fn dependency_implicit_class_member() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn only_open_files_cache_simple_call_statements_for_edits() -> anyhow::Result<()> {
+    fn print_call(db: &TestDb, file: File) -> InferExpression<'_> {
+        let file = program_file(db, file);
+        let module = parsed_module(db, file.python_file(db)).load(db);
+        let statement = module.syntax().body[2].as_expr_stmt().expect("print call");
+        InferExpression::Bare(semantic_index(db, file).expression(statement.value.as_ref()))
+    }
+
+    let mut db = setup_db();
+    db.write_file("/src/dependency.pyi", "value: int")?;
+    let source = r#"
+        from typing import reveal_type
+        from dependency import value
+
+        print("ready")
+        reveal_type(value)
+    "#;
+    db.write_dedented("/src/closed.py", source)?;
+    let closed = system_path_to_file(&db, "/src/closed.py")?;
+    assert_revealed_type(&db, "/src/closed.py", "int");
+    let events = db.take_salsa_events();
+    let call = print_call(&db, closed);
+    assert_function_query_was_not_run(&db, infer_expression_types_impl, call, &events);
+
+    db.write_dedented("/src/main.py", source)?;
+    let file = system_path_to_file(&db, "/src/main.py")?;
+    db.open_file(file);
+
+    assert_revealed_type(&db, "/src/main.py", "int");
+    let events = db.take_salsa_events();
+    let call = print_call(&db, file);
+    assert_function_query_was_run(&db, infer_expression_types_impl, call, &events);
+
+    db.write_file("/src/dependency.pyi", "value: str")?;
+    assert_revealed_type(&db, "/src/main.py", "str");
+    let events = db.take_salsa_events();
+    let scope = InferScope::Bare(global_scope(&db, program_file(&db, file)));
+    let call = print_call(&db, file);
+    assert_function_query_was_run(&db, infer_scope_types_impl, scope, &events);
+    assert_function_query_was_not_run(&db, infer_expression_types_impl, call, &events);
+    Ok(())
+}
+
 /// Inferring the result of a call-expression shouldn't need to re-run after
 /// a trivial change to the function's file (e.g. by adding a docstring to the function).
 #[test]

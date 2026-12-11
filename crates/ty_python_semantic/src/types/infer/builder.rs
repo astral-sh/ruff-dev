@@ -645,6 +645,36 @@ impl<'a> MethodCall<'a> {
     }
 }
 
+/// Checks whether reachability can cheaply classify a direct call from its callee alone.
+///
+/// This only decides whether to cache the full call. Leave overload resolution and
+/// traversal of nested return types to reachability, which might never be queried.
+fn can_inline_statement_call<'db>(db: &'db dyn Db, callee: Type<'db>) -> bool {
+    let signatures = match callee {
+        Type::Dynamic(_) | Type::Never => return true,
+        Type::FunctionLiteral(function) => function.signature(db),
+        Type::Callable(callable) => callable.signatures(db),
+        Type::BoundMethod(method) => {
+            let Some(signatures) = method.unbound_signatures(db) else {
+                return false;
+            };
+            signatures
+        }
+        _ => return false,
+    };
+    let return_ty = match signatures.overloads.as_slice() {
+        [signature] => signature.return_ty,
+        // Common builtins like `print` have two overloads with the same return type.
+        [first, second] if first.return_ty == second.return_ty => first.return_ty,
+        _ => return false,
+    };
+    match return_ty {
+        Type::Dynamic(_) | Type::Never | Type::LiteralValue(_) | Type::ClassLiteral(_) => true,
+        Type::NominalInstance(instance) => !instance.is_definition_generic(db),
+        _ => false,
+    }
+}
+
 /// Expected types for string completions are only read for files open in the editor.
 fn collects_expected_types(db: &dyn Db, file: File) -> bool {
     db.is_open_file(file)
@@ -2496,8 +2526,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         };
 
-        // If the signature decides reachability, only the callee needs a shared inference
-        // result. Keep argument types and diagnostics in the scope in that case.
+        // Cache calls independently in open files so an edit to an unrelated
+        // import can invalidate the scope without rechecking the arguments.
         // Class bodies need the expression region's dataclass field specifiers.
         let db = self.db();
         if let ast::Expr::Call(call) = value
@@ -2507,17 +2537,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .scope(self.scope().file_scope_id(db))
                 .kind()
                 .is_class()
+            && !db.is_open_file(self.file())
         {
             let callee = infer_statement_callee_types(db, expression);
-            let callable_type = callee.expression_type(&call.func);
-            if crate::reachability::non_terminal_from_callee(
-                db,
-                self.program_environment(),
-                callable_type,
-                false,
-            )
-            .is_some()
-            {
+            if can_inline_statement_call(db, callee.expression_type(&call.func)) {
                 self.infer_statement_call(value, callee);
                 return;
             }
