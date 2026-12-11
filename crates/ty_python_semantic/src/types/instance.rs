@@ -275,6 +275,24 @@ impl<'db> NominalInstanceType<'db> {
         Some(class.class(db))
     }
 
+    /// Erase whole type arguments while preserving the instance's nominal identity.
+    /// Decline special forms, including variadics whose unknown value retains structure.
+    pub(super) fn erase_type_arguments(self, db: &'db dyn Db) -> Option<Self> {
+        let NominalInstanceInner::NonTuple(class) = self.0.kind() else {
+            return None;
+        };
+        let erased = class.class(db).class_literal(db).unknown_specialization(db);
+        if erased
+            .specialization(db)
+            .is_some_and(|s| s.types(db).iter().any(|ty| !ty.is_dynamic()))
+        {
+            return None;
+        }
+        Some(Self(NominalInstanceRepr::non_tuple(
+            class.with_class(db, erased),
+        )))
+    }
+
     pub(super) fn class_for_redundancy(
         self,
         db: &'db dyn Db,

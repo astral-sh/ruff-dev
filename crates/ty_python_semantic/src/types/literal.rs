@@ -9,6 +9,7 @@ use crate::Db;
 use crate::types::enums::EnumClassLiteral;
 use crate::types::protocol_class::has_all_protocol_members_defined;
 use crate::types::set_theoretic::RecursivelyDefined;
+use crate::types::typevar::TypeVarSet;
 use crate::types::{ClassLiteral, KnownClass, Truthiness, Type, UnionType};
 use ty_python_core::definition::Definition;
 use ty_python_core::{place_table, use_def_map};
@@ -218,8 +219,7 @@ impl<'db> LiteralValueType<'db> {
         }
     }
 
-    /// Can a built-in literal fail even the nominal requirements of every
-    /// alternative of a parameter? A negative answer leaves the match open.
+    /// Does the solver rule out this built-in literal for every specialization of `target`?
     ///
     /// Erase entire class argument slots. For example, `C[type[T]]` requires
     /// a `C[Unknown]`. Substituting `Unknown` just for `T` would retain the
@@ -236,39 +236,27 @@ impl<'db> LiteralValueType<'db> {
 
         let source = Type::LiteralValue(self);
         let nominal_requirement = |target| {
-            let class = match target {
+            let nominal = match target {
                 Type::SubclassOf(_) => return Some(KnownClass::Type.to_instance(db, env)),
-                Type::NominalInstance(instance) => instance.ordinary_class(db)?,
+                Type::NominalInstance(instance) => instance,
                 // A specialization can't remove required members. If one is
                 // missing, only nominal protocol inheritance can work.
                 Type::ProtocolInstance(p)
                     if !has_all_protocol_members_defined(db, env, source, source, p) =>
                 {
-                    p.nominal_origin_instance(db)?.ordinary_class(db)?
+                    p.nominal_origin_instance(db)?
                 }
                 _ => return None,
             };
-            let erased = class.class_literal(db).unknown_specialization(db);
-            if erased
-                .specialization(db)
-                .is_some_and(|s| s.types(db).iter().any(|t| !t.is_dynamic()))
-            {
-                return None;
-            }
-            match Type::instance(db, env, erased) {
-                Type::ProtocolInstance(p) => {
-                    Some(Type::NominalInstance(p.nominal_origin_instance(db)?))
-                }
-                nominal @ Type::NominalInstance(_) => Some(nominal),
-                _ => None,
-            }
+            nominal.erase_type_arguments(db).map(Type::NominalInstance)
         };
-        let incompatible =
-            |ty| nominal_requirement(ty).is_some_and(|ty| !source.is_assignable_to(db, env, ty));
-        match target.expand_top_level_aliases(db, env) {
-            Type::Union(union) => union.elements(db).iter().copied().all(incompatible),
-            ty => incompatible(ty),
-        }
+        target.all_union_alternatives(db, |ty| {
+            nominal_requirement(ty).is_some_and(|ty| {
+                source
+                    .when_assignable_to_owned(db, env, ty, TypeVarSet::None)
+                    .query(|_, when| when.is_trivially_never_satisfied())
+            })
+        })
     }
 
     pub(crate) fn as_bytes(self) -> Option<BytesLiteralType<'db>> {
