@@ -13,7 +13,6 @@ mod property;
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
@@ -4523,8 +4522,11 @@ impl<'db> CallableBinding<'db> {
             self.should_retry_after_provisional_arity(&argument_expansions);
         // Signature details and provisional inference need the types of losing candidates too.
         // An expandable `*args` can also change which parameters the arguments match.
-        let defer_mismatches =
-            mode == CheckTypesMode::Finalize && !should_retry_after_provisional_arity;
+        let can_defer = mode == CheckTypesMode::Finalize && !should_retry_after_provisional_arity;
+        // If a variadic match succeeds, step 4 discards the other overloads. Otherwise
+        // the pending check tries them before expanding arguments or reporting errors.
+        let prefer_variadic =
+            can_defer && self.overloads.len() > 1 && self.prefers_variadic_overloads();
         let check = OverloadCheckContext {
             db,
             env,
@@ -4536,7 +4538,8 @@ impl<'db> CallableBinding<'db> {
             &call_arguments,
             should_retry_after_provisional_arity,
             |_, overload| {
-                !defer_mismatches || !overload.has_disjoint_literal_argument(db, &call_arguments)
+                (!prefer_variadic || overload.variadic_argument_matched_to_variadic_parameter)
+                    && (!can_defer || !overload.has_disjoint_literal_argument(db, &call_arguments))
             },
         ) {
             pending.finish_bound(&call_arguments, &argument_expansions);
@@ -4546,10 +4549,8 @@ impl<'db> CallableBinding<'db> {
     /// Check whether we can resolve this call without checking every overload
     /// or expanding the arguments.
     ///
-    /// `is_direct_candidate` can exclude overloads that we know cannot match
-    /// the unexpanded arguments, such as overloads with incompatible literal
-    /// parameters. If another overload matches, we can skip checking those
-    /// overloads entirely.
+    /// `is_direct_candidate` may defer overloads that cannot be selected if any
+    /// direct candidate accepts the unexpanded arguments.
     ///
     /// Returns `None` if overload resolution is complete, even if the call
     /// failed. Otherwise, the caller must finish the pending check, which
@@ -4887,7 +4888,14 @@ impl<'db> CallableBinding<'db> {
             return;
         }
 
-        self.filter_overloads_containing_variadic(indexes);
+        if self.prefers_variadic_overloads() {
+            for &index in indexes {
+                let overload = &mut self.overloads[index];
+                if !overload.variadic_argument_matched_to_variadic_parameter {
+                    overload.mark_as_unmatched_overload();
+                }
+            }
+        }
         tracing::trace!(
             target: "ty_python_semantic::types::call::bind",
             matching_overload_index = ?self.matching_overload_index(),
@@ -4910,30 +4918,15 @@ impl<'db> CallableBinding<'db> {
             .is_some_and(|overload| overload.is_partial_application)
     }
 
-    /// Filter overloads based on variadic argument to variadic parameter match.
+    /// [Step 4] prefers overloads that match an indeterminate number of arguments to
+    /// a variadic parameter. Partial applications keep all candidates for a later call.
     ///
-    /// This is the step 4 of the [overload call evaluation algorithm][1].
-    ///
-    /// [1]: https://typing.python.org/en/latest/spec/overload.html#overload-call-evaluation
-    fn filter_overloads_containing_variadic(&mut self, matching_overload_indexes: &[usize]) {
-        let variadic_matching_overloads = matching_overload_indexes
-            .iter()
-            .filter(|&&overload_index| {
-                self.overloads[overload_index].variadic_argument_matched_to_variadic_parameter
-            })
-            .collect::<HashSet<_>>();
-
-        if variadic_matching_overloads.is_empty()
-            || variadic_matching_overloads.len() == matching_overload_indexes.len()
-        {
-            return;
-        }
-
-        for overload_index in matching_overload_indexes {
-            if !variadic_matching_overloads.contains(overload_index) {
-                self.overloads[*overload_index].mark_as_unmatched_overload();
-            }
-        }
+    /// [Step 4]: https://typing.python.org/en/latest/spec/overload.html#overload-call-evaluation
+    fn prefers_variadic_overloads(&self) -> bool {
+        !self.is_partial_application()
+            && self
+                .matching_overloads()
+                .any(|(_, overload)| overload.variadic_argument_matched_to_variadic_parameter)
     }
 
     /// Filter overloads based on [`Any`] or [`Unknown`] argument types.
