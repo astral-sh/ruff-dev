@@ -7,9 +7,7 @@ use rustc_hash::FxHashSet;
 
 use crate::Db;
 use crate::types::enums::EnumClassLiteral;
-use crate::types::protocol_class::has_all_protocol_members_defined;
 use crate::types::set_theoretic::RecursivelyDefined;
-use crate::types::typevar::TypeVarSet;
 use crate::types::{ClassLiteral, KnownClass, Truthiness, Type, UnionType};
 use ty_python_core::definition::Definition;
 use ty_python_core::{place_table, use_def_map};
@@ -217,46 +215,6 @@ impl<'db> LiteralValueType<'db> {
             }
             (left, right) => left != right,
         }
-    }
-
-    /// Does the solver rule out this built-in literal for every specialization of `target`?
-    ///
-    /// Erase entire class argument slots. For example, `C[type[T]]` requires
-    /// a `C[Unknown]`. Substituting `Unknown` just for `T` would retain the
-    /// nested `type[Unknown]`, even though `type[T]` can specialize to `Never`.
-    pub(super) fn fails_nominal_requirements(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        target: Type<'db>,
-    ) -> bool {
-        if self.kind().known_class().is_none() {
-            return false;
-        }
-
-        let source = Type::LiteralValue(self);
-        let nominal_requirement = |target| {
-            let nominal = match target {
-                Type::SubclassOf(_) => return Some(KnownClass::Type.to_instance(db, env)),
-                Type::NominalInstance(instance) => instance,
-                // A specialization can't remove required members. If one is
-                // missing, only nominal protocol inheritance can work.
-                Type::ProtocolInstance(p)
-                    if !has_all_protocol_members_defined(db, env, source, source, p) =>
-                {
-                    p.nominal_origin_instance(db)?
-                }
-                _ => return None,
-            };
-            nominal.erase_type_arguments(db).map(Type::NominalInstance)
-        };
-        target.all_union_alternatives(db, |ty| {
-            nominal_requirement(ty).is_some_and(|ty| {
-                source
-                    .when_assignable_to_owned(db, env, ty, TypeVarSet::None)
-                    .query(|_, when| when.is_trivially_never_satisfied())
-            })
-        })
     }
 
     pub(crate) fn as_bytes(self) -> Option<BytesLiteralType<'db>> {

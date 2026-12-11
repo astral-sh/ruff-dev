@@ -6056,34 +6056,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
-    /// Can every competing overload use the same argument values throughout inference?
-    #[inline(never)]
-    fn can_infer_arguments_once(
-        &self,
-        arguments: &ArgumentsIter<'_>,
-        binding: &CallableBinding<'db>,
-        candidates: &[usize],
-    ) -> bool {
-        let db = self.db();
-        let env = self.program_environment();
-        arguments.clone().enumerate().all(|(index, arg)| {
-            let expr = arg.value();
-            let Some(usage) = ExpectedTypeUse::of(expr) else {
-                return false;
-            };
-            !arg.is_variadic()
-                && self
-                    .index
-                    .unannotated_collection_initializer(expr)
-                    .is_none()
-                && candidates.iter().all(|&i| {
-                    binding.overloads()[i]
-                        .ordinary_argument_context(db, env, binding, index)
-                        .is_some_and(|ty| usage.is_independent_of(db, ty))
-                })
-        })
-    }
-
     /// Returns the maximum number of fixpoint iterations to perform when inferring this generic call.
     fn fixpoint_iteration_limit(
         &self,
@@ -6187,25 +6159,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .filter_map(|(index, is_generic)| is_generic.then_some(index))
             .collect();
 
-        // Analyze competing signatures of one callable. Keep the normal contexts
-        // for editor completions and when refining an already inferred argument.
-        let infer_once = if let [indices] = overload_candidates.as_slice()
-            && indices.len() > 1
-            && let Some(binding) = bindings.single_element()
-            && matches!(ast_arguments, ArgumentsIter::FromAst(_))
-            && argument_types
-                .iter()
-                .all(|arg| arg.source_types().is_empty())
-            && !collects_expected_types(db, self.file())
-        {
-            self.can_infer_arguments_once(&ast_arguments, binding, indices)
-        } else {
-            false
-        };
-        // A call that would otherwise need iteration can bypass provisional checking
-        // if every argument has a fixed input.
-        let needs_fixpoint = fixpoint_iteration_limit > 0 && !infer_once;
-
         // This method is faced with the difficult task of determining which subset of the type
         // context to provide to the given generic call when the type context forms a union type.
         // Naively, you might assume that the entire union would provide the most information to
@@ -6297,8 +6250,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let should_group_literals = literal_count > MAX_LITERAL_NARROWING_TARGETS;
 
         // Enable the expression cache if we are going to perform multi-inference.
-        let teardown_expression_cache = if needs_fixpoint
-            || (!infer_once && requires_overload_evaluation(&overload_candidates))
+        let teardown_expression_cache = if fixpoint_iteration_limit > 0
+            || requires_overload_evaluation(&overload_candidates)
             || narrow_targets.len() > 1
         {
             self.setup_expression_cache()
@@ -6312,7 +6265,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
              bindings: &mut Bindings<'db>,
              tcx,
              required_return_ty: Option<Type<'db>>| {
-                if !needs_fixpoint {
+                if fixpoint_iteration_limit == 0 {
                     builder.infer_and_check_argument_types_simple(
                         ast_arguments.clone(),
                         arguments,
@@ -6321,7 +6274,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         &constraints,
                         tcx,
                         &overload_candidates,
-                        infer_once,
                         required_return_ty,
                     )
                 } else {
@@ -6640,25 +6592,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
         candidates: &OverloadSet,
-        infer_once: bool,
         required_return_ty: Option<Type<'db>>,
     ) -> ControlFlow<()> {
         let db = self.db();
         let env = self.program_environment();
         let requires_overload_evaluation = requires_overload_evaluation(candidates);
-        let mut arguments_tcx = if infer_once {
-            (0..argument_types.len())
-                .map(|_| Some(MatchingArgumentTypeContext::Unique(None)))
-                .collect()
-        } else {
-            self.collect_call_arguments_type_context(
-                argument_types,
-                bindings,
-                requires_overload_evaluation.then_some(candidates),
-                constraints,
-                call_expression_tcx,
-            )
-        };
+        let mut arguments_tcx = self.collect_call_arguments_type_context(
+            argument_types,
+            bindings,
+            requires_overload_evaluation.then_some(candidates),
+            constraints,
+            call_expression_tcx,
+        );
 
         // If we are not inferring against multiple overloads, we can infer the arguments
         // and check the binding directly.
@@ -6687,11 +6632,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Otherwise, we first infer the argument types speculatively.
         let mut speculative_builder = self.speculate();
         let mut checked_argument_types = argument_types.clone();
-        let mut direct = if infer_once {
-            None
-        } else {
-            bindings.direct_candidates(candidates, argument_types)
-        };
+        let mut direct = bindings.direct_candidates(candidates, argument_types);
         speculative_builder.infer_all_argument_types(
             ast_arguments.clone(),
             &mut checked_argument_types,
@@ -6740,14 +6681,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &self.dataclass_field_specifiers,
                 CheckTypesMode::Finalize,
             );
-        }
-
-        // On success the checked values also suffice for commit. On failure a
-        // signature excluded by arity can still provide context for diagnostics.
-        if infer_once && bindings.as_result(db).is_ok() {
-            *argument_types = checked_argument_types;
-            self.extend(speculative_builder);
-            return ControlFlow::Continue(());
         }
 
         // The best failing overload used for diagnostics might have been ruled out by
@@ -7468,8 +7401,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 self.infer_dict_comprehension_expression(dictcomp, tcx)
             }
             ast::Expr::SetComp(setcomp) => self.infer_set_comprehension_expression(setcomp, tcx),
-            ast::Expr::Name(name) => self.infer_name_expression(name),
-            ast::Expr::Attribute(attribute) => self.infer_attribute_expression(attribute),
+            ast::Expr::Name(name) => {
+                let ty = self.infer_name_expression(name);
+                tcx.expected_type().map_or(ty, |target| {
+                    self.specialize_generic_class_from_context(ty, target)
+                })
+            }
+            ast::Expr::Attribute(attribute) => {
+                let ty = self.infer_attribute_expression(attribute);
+                tcx.expected_type().map_or(ty, |target| {
+                    self.specialize_generic_class_from_context(ty, target)
+                })
+            }
             ast::Expr::UnaryOp(unary_op) => self.infer_unary_expression(unary_op),
             ast::Expr::BinOp(binary) => self.infer_binary_expression(binary, tcx),
             ast::Expr::BoolOp(bool_op) => self.infer_boolean_expression(bool_op, tcx),
@@ -7493,16 +7436,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         };
 
-        let ty = if let Type::ClassLiteral(class) = ty
-            && let Some(target) = tcx.expected_type()
-            && matches!(
-                ExpectedTypeUse::of(expression),
-                Some(ExpectedTypeUse::SpecializeClass)
-            ) {
-            self.specialize_generic_class_from_context(class, target)
-        } else {
-            ty
-        };
         self.finish_expression_type(expression, ty, tcx)
     }
 
@@ -7691,13 +7624,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     ///
     /// This allows `list` to be specialized to `list[str]` given the type context
     /// `type[list[str]]` or `Callable[[], list[str]]`.
-    fn specialize_generic_class_from_context(
-        &self,
-        class: ClassLiteral<'db>,
-        target: Type<'db>,
-    ) -> Type<'db> {
+    fn specialize_generic_class_from_context(&self, ty: Type<'db>, target: Type<'db>) -> Type<'db> {
         let db = self.db();
         let env = self.program_environment();
+
+        let Type::ClassLiteral(class) = ty else {
+            return ty;
+        };
 
         if let Some(specialized) =
             self.specialize_generic_class_from_callable_context(class, target)
@@ -7737,7 +7670,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         class_type
             .map(Type::GenericAlias)
             .filter(|class_type| !class_type.has_provisional_marker(db, env))
-            .unwrap_or(Type::ClassLiteral(class))
+            .unwrap_or(ty)
     }
 
     #[track_caller]
@@ -13813,51 +13746,6 @@ impl CallArgumentInferenceMode {
         } else {
             Self::Commit
         }
-    }
-}
-
-/// How an expression that doesn't pass its expected type to children can use it.
-#[derive(Clone, Copy)]
-enum ExpectedTypeUse {
-    /// A literal may remain unpromoted, or a value may be interpreted as a type.
-    InterpretValue,
-    /// A name or attribute can additionally denote a generic class.
-    SpecializeClass,
-}
-
-impl ExpectedTypeUse {
-    fn of(expr: &ast::Expr) -> Option<Self> {
-        match expr {
-            ast::Expr::Name(_) | ast::Expr::Attribute(_) => Some(Self::SpecializeClass),
-            expr if expr.is_literal_expr() => Some(Self::InterpretValue),
-            ast::Expr::UnaryOp(_) | ast::Expr::Subscript(_) | ast::Expr::Compare(_) => {
-                Some(Self::InterpretValue)
-            }
-            ast::Expr::BinOp(op)
-                if !TypeInferenceBuilder::binary_operand_needs_context(&op.left)
-                    && !TypeInferenceBuilder::binary_operand_needs_context(&op.right) =>
-            {
-                Some(Self::InterpretValue)
-            }
-            _ => None,
-        }
-    }
-
-    /// A variable inside a nominal type affects its type arguments. A variable
-    /// at the root could instead supply e.g. `TypeForm` or `Literal`.
-    fn is_independent_of<'db>(self, db: &'db dyn Db, ty: Type<'db>) -> bool {
-        ty.all_union_alternatives(db, |ty| match ty {
-            Type::NominalInstance(_)
-            | Type::ProtocolInstance(_)
-            | Type::TypedDict(_)
-            | Type::ClassLiteral(_)
-            | Type::Dynamic(_)
-            | Type::Never => true,
-            Type::SubclassOf(_) | Type::GenericAlias(_) | Type::Callable(_) => {
-                matches!(self, Self::InterpretValue)
-            }
-            _ => false,
-        })
     }
 }
 

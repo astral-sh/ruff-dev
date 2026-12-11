@@ -332,30 +332,6 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         )
     }
 
-    pub(super) fn binary_operand_needs_context(expr: &ast::Expr) -> bool {
-        // As a special case, pass `tcx` to binary operands that are collection literals/displays.
-        // Note that it's not correct to pass it to all binary operands, for example:
-        // ```
-        // x: list[str] = ["x"] * 3
-        // ```
-        // It doesn't make sense to pass the list type context to the `3` expression. It wouldn't
-        // have any effect in this case, but it could in more complicated cases.
-        // TODO: When we support passing `tcx` through generic method calls, we can remove this
-        // special case and handle the relevant dunder method instead.
-
-        matches!(
-            expr,
-            ast::Expr::List(_)
-                | ast::Expr::Tuple(_)
-                | ast::Expr::Set(_)
-                | ast::Expr::Dict(_)
-                | ast::Expr::ListComp(_)
-                | ast::Expr::SetComp(_)
-                | ast::Expr::DictComp(_)
-                | ast::Expr::BinOp(_)
-        )
-    }
-
     /// Returns a `TypedDict` result when a PEP 584 special case succeeds, otherwise the inferred
     /// operand types for ordinary binary inference.
     fn infer_binary_expression_operand_types(
@@ -366,11 +342,27 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         tcx: TypeContext<'db>,
     ) -> BinaryExpressionOperandTypes<'db> {
         let db = self.db();
-        let operand_tcx = |expr: &ast::Expr| {
-            if Self::binary_operand_needs_context(expr) {
-                tcx
-            } else {
-                TypeContext::default()
+        // As a special case, pass `tcx` to binary operands that are collection literals/displays.
+        // Note that it's not correct to pass it to all binary operands, for example:
+        // ```
+        // x: list[str] = ["x"] * 3
+        // ```
+        // It doesn't make sense to pass the list type context to the `3` expression. It wouldn't
+        // have any effect in this case, but it could in more complicated cases.
+        // TODO: When we support passing `tcx` through generic method calls, we can remove this
+        // special case and handle the relevant dunder method instead.
+        let operand_tcx = |expr: &ast::Expr| -> TypeContext<'db> {
+            match expr {
+                ast::Expr::List(_)
+                | ast::Expr::Tuple(_)
+                | ast::Expr::Set(_)
+                | ast::Expr::Dict(_)
+                | ast::Expr::ListComp(_)
+                | ast::Expr::SetComp(_)
+                | ast::Expr::DictComp(_) => tcx,
+                // Also pass `tcx` to nested binary expressions.
+                ast::Expr::BinOp(_) => tcx,
+                _ => TypeContext::default(),
             }
         };
 

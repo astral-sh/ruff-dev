@@ -3785,6 +3785,23 @@ def check(value: list[int] | None):
     reveal_type(element(value))  # revealed: int
 ```
 
+## Recovery with an expected return type
+
+When one argument cannot match, the other argument still determines the diagnostic and the recovered
+return type.
+
+```py
+from typing import reveal_type
+
+def choose[T](values: list[T] | None, fallback: T) -> T:
+    return fallback
+
+def check(fallback: str):
+    # error: [invalid-argument-type] "Expected `list[str] | None`, found `Literal[0]`"
+    result: str | bytes = choose(0, fallback)
+    reveal_type(result)  # revealed: str
+```
+
 ## Gradual evidence in union arguments
 
 A gradual argument retains its gradual type when matched to the variable member of a union. Concrete

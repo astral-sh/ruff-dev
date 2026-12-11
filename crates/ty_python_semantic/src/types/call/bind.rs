@@ -797,7 +797,7 @@ impl<'db> DirectCandidates<'_, 'db> {
                 let matched = overload
                     .matched_argument_for_call_argument(callable, index)
                     .unwrap();
-                !overload.is_disjoint_literal_argument(db, None, matched, arg)
+                !overload.is_disjoint_literal_argument(db, matched, arg)
             });
         }
     }
@@ -4536,8 +4536,7 @@ impl<'db> CallableBinding<'db> {
             &call_arguments,
             should_retry_after_provisional_arity,
             |_, overload| {
-                !defer_mismatches
-                    || !overload.has_disjoint_literal_argument(db, env, &call_arguments)
+                !defer_mismatches || !overload.has_disjoint_literal_argument(db, &call_arguments)
             },
         ) {
             pending.finish_bound(&call_arguments, &argument_expansions);
@@ -6898,6 +6897,11 @@ fn infer_generic_arguments<'db>(
     }
     let return_ty = arguments.return_ty(db);
     let tcx = arguments.tcx(db);
+    // Intersecting with return constraints cannot make the argument constraints satisfiable.
+    // Retry without the expected type to recover a specialization for diagnostics.
+    if tcx.expected_type().is_some() && builder.is_trivially_unsatisfiable() {
+        return Some(GenericSolution::Retry);
+    }
     let return_context = infer_return_constraints(
         db,
         env,
@@ -9899,39 +9903,6 @@ impl<'db> Binding<'db> {
             .get(argument_index + usize::from(binding.bound_type.is_some()))
     }
 
-    /// The starting expected type of an ordinary argument.
-    /// For forwarded or unpacked parameters, use full contextual inference.
-    pub(crate) fn ordinary_argument_context(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        binding: &CallableBinding<'db>,
-        index: usize,
-    ) -> Option<Type<'db>> {
-        let matched = self.matched_argument_for_call_argument(binding, index)?;
-        let [matched] = matched.parameters.as_slice() else {
-            return None;
-        };
-        let parameter = &self.signature.parameters()[matched.index];
-        if matched.expected_type.is_some() || parameter.has_starred_annotation() {
-            return None;
-        }
-        let ty = parameter.argument_context_type()?;
-        Some(Self::argument_context_bound(db, env, ty).unwrap_or(ty))
-    }
-
-    fn argument_context_bound(
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        ty: Type<'db>,
-    ) -> Option<Type<'db>> {
-        let var = ty.as_typevar()?;
-        if var.is_paramspec(db) {
-            return None;
-        }
-        var.typevar(db).upper_bound(db, env)
-    }
-
     /// Returns the specialized wrapped-call parameter type for a forwarded argument.
     ///
     /// The forwarded outer arguments are first projected into a sub-call against the callable stored
@@ -10145,7 +10116,11 @@ impl<'db> Binding<'db> {
         // e.g., `typing.Self`, use the upper bound as type context. ParamSpec components
         // need to reach generic call specialization below, where earlier arguments can
         // specialize the full `ParamSpec`.
-        if let Some(bound) = Self::argument_context_bound(db, env, parameter_type) {
+        if let Type::TypeVar(typevar) = parameter_type
+            && !typevar.is_paramspec(db)
+            && let Some(TypeVarBoundOrConstraints::UpperBound(bound)) =
+                typevar.typevar(db).bound_or_constraints(db, env)
+        {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
                 TypeContext::new(Some(bound), TypeContextKind::Validity),
@@ -10665,7 +10640,6 @@ impl<'db> Binding<'db> {
     fn has_disjoint_literal_argument(
         &self,
         db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
         arguments: &CallArguments<'_, 'db>,
     ) -> bool {
         self.can_defer_literal_mismatches()
@@ -10673,9 +10647,7 @@ impl<'db> Binding<'db> {
                 .argument_matches
                 .iter()
                 .zip(arguments.iter())
-                .any(|(matched, argument)| {
-                    self.is_disjoint_literal_argument(db, Some(env), matched, argument)
-                })
+                .any(|(matched, argument)| self.is_disjoint_literal_argument(db, matched, argument))
     }
 
     fn can_defer_literal_mismatches(&self) -> bool {
@@ -10687,12 +10659,9 @@ impl<'db> Binding<'db> {
                 .is_none()
     }
 
-    /// During argument inference, only compare literal values. Once the inputs
-    /// are final, we can also test the parameter's nominal requirements.
     fn is_disjoint_literal_argument(
         &self,
         db: &'db dyn Db,
-        env: Option<&ProgramEnvironment<'db>>,
         matched: &MatchedArgument<'db>,
         argument: &CallArgument<'_, 'db>,
     ) -> bool {
@@ -10719,7 +10688,7 @@ impl<'db> Binding<'db> {
         else {
             return false;
         };
-        let disjoint = match declared {
+        match declared {
             Type::LiteralValue(expected) => actual.is_disjoint_from(db, expected),
             Type::Union(union) => union.elements(db).iter().all(|element| {
                 element
@@ -10727,12 +10696,7 @@ impl<'db> Binding<'db> {
                     .is_some_and(|expected| actual.is_disjoint_from(db, expected))
             }),
             _ => false,
-        };
-        disjoint
-            || env.is_some_and(|env| {
-                self.signature.generic_context.is_some()
-                    && actual.fails_nominal_requirements(db, env, declared)
-            })
+        }
     }
 
     fn check_types(

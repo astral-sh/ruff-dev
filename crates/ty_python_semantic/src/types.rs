@@ -3354,20 +3354,6 @@ impl<'db> Type<'db> {
         }
     }
 
-    /// Test every alternative exposed by top-level aliases without reducing the union.
-    /// An alternative that is redundant for assignability can still guide inference.
-    fn all_union_alternatives(self, db: &'db dyn Db, test: impl Fn(Self) -> bool) -> bool {
-        match self.resolve_type_alias(db) {
-            Type::Union(union) if union.has_aliases(db) => {
-                let mut all = true;
-                union.for_each_expanded_element(db, |ty| all = all && test(ty));
-                all
-            }
-            Type::Union(union) => union.elements(db).iter().copied().all(test),
-            ty => test(ty),
-        }
-    }
-
     /// Selects the constructor used for a type variable's upper bound.
     ///
     /// The meta-type of `object` simplifies to permissive bare `type`, so retain the exact class
