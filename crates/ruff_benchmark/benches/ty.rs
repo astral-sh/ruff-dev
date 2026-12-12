@@ -2115,6 +2115,14 @@ fn benchmark_typed_dict_union_assignability(criterion: &mut Criterion) {
         write!(schema, " | Schema{i}").unwrap();
     }
     writeln!(tagged, "\n{schema}\n").unwrap();
+    // With a declared union return type, each expected member is a candidate
+    // for specializing the Self return of every bound copy method.
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[recursive_tagged_schema_copy]",
+        &format!("{tagged}def copy(schema: Schema) -> Schema:\n    return schema.copy()\n"),
+    );
+
     tagged.push_str(
         "def any_schema() -> AnySchema:\n    return {'type': 'any'}\n\n\
          def check(schema: Schema) -> bool:\n    return schema.copy() != any_schema()\n",
