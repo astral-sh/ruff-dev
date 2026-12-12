@@ -2746,6 +2746,65 @@ def log(value: int) -> None: ...
 reveal_type(wrap(echo, log)(True))  # revealed: Literal[True]
 ```
 
+### Forwarding to an overload with an unknown signature
+
+The first overload cannot accept `"a"`. With `list[int]`, the second overload accepts every possible
+element. With `list[Any]`, the unknown signature also remains a candidate.
+
+```pyi
+from typing import Any, Callable, Generic, ParamSpec, overload
+from ty_extensions import Top
+
+P = ParamSpec("P", contravariant=True)
+
+class Handler(Generic[P]):
+    @overload
+    def handle(self, x: int, y: int) -> None: ...
+    @overload
+    def handle(self, x: str, *args: int) -> None: ...
+    @overload
+    def handle(self, *args: P.args, **kwargs: P.kwargs) -> None: ...
+
+def forward(f: Callable[P, None], /, *args: P.args, **kwargs: P.kwargs) -> None: ...
+
+handler: Top[Handler[...]]
+ints: list[int]
+values: list[Any]
+forward(handler.handle, "a", *ints)  # ok
+forward(handler.handle, "a", *values)  # error: [call-to-function-with-unknown-signature]
+```
+
+If the forwarding function has another overload, that overload can accept the call without relying
+on the unknown signature.
+
+```pyi
+@overload
+def try_call(f: Callable[P, None], /, *args: P.args, **kwargs: P.kwargs) -> int: ...
+@overload
+def try_call(f: object, x: str, y: object, /) -> object: ...
+
+reveal_type(try_call(handler.handle, "a", *ints))  # revealed: int
+reveal_type(try_call(handler.handle, "a", *values))  # revealed: object
+reveal_type(try_call(handler.handle, "a", values[0]))  # revealed: object
+```
+
+A known signature on the callback itself can also guarantee that the call is safe, even when it
+appears after the unknown signature.
+
+```pyi
+class Sink(Generic[P]):
+    @overload
+    def put(self, *args: P.args, **kwargs: P.kwargs) -> None: ...
+    @overload
+    def put(self, x: object) -> None: ...
+    @overload
+    def put(self, x: int = 0, *rest: int, flag: str) -> None: ...
+
+sink: Top[Sink[...]]
+forward(sink.put, values[0])  # ok
+forward(sink.put, *ints, flag="ok")  # ok
+```
+
 ### A fixed type variable in the callback's parameter and return types
 
 The callback can return `None`, but it only accepts `T` as an argument. Capturing its parameter list
