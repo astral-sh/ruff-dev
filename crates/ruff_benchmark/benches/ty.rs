@@ -3090,6 +3090,54 @@ fn benchmark_disjoint_membership_exclusions(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[disjoint_membership_exclusions]", code);
 }
 
+/// Each clause can fail because `x` is `None` or because it differs from the literal.
+fn benchmark_repeated_boolean_guard(criterion: &mut Criterion) {
+    let condition = |indices: Range<usize>| {
+        indices
+            .map(|i| format!(r#"(x is not None and x == "s{i}")"#))
+            .join(" or ")
+    };
+
+    // Reads in the second group inherit the constraints from the first group.
+    // At the final return, distributing the alternatives for x gives 2^14 conjunctions.
+    let code = format!(
+        "
+        def select(x: str | None, flag: bool):
+            if ({}) or (flag or {}):
+                return x
+            return x
+        ",
+        condition(0..7),
+        condition(7..14)
+    );
+    benchmark_micro_case(criterion, "ty_micro[repeated_boolean_guard]", &code);
+
+    // Each read at the final return combines both groups and the non-None check.
+    // The earlier reserved values collapse many of the resulting conjunctions.
+    let code = format!(
+        r#"
+        def flags(x: str | None):
+            reserved = x == "s0" or x == "s1" or x == "s2" or x == "s3"
+            first = {}
+            second = {} or x is None
+            if reserved:
+                return
+            if first:
+                return
+            if second:
+                return
+            return x == "a", x == "b", x == "c", x == "d"
+        "#,
+        condition(0..6),
+        condition(6..12)
+    );
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[repeated_boolean_guard_composed]",
+        &code,
+    );
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4256>.
 ///
 /// Excluding rejected gradual string literals must not expand the complement of each intersection
@@ -3976,6 +4024,7 @@ criterion_group!(
     benchmark_literal_equality_fallthrough_guarded_any,
     benchmark_enum_union_equality,
     benchmark_disjoint_membership_exclusions,
+    benchmark_repeated_boolean_guard,
     benchmark_gradual_literal_union_equality,
     benchmark_gradual_intersection_union_equality,
     benchmark_gradual_intersection_negation,
