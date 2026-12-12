@@ -1,0 +1,14 @@
+set -e
+export UV_CACHE_DIR=/workspace/cache
+exe=$1; n=$2; prefix=$3; pairs=$4
+python tri-h/audit.py $exe $n >$prefix.audit
+python tri-h/freeze.py $prefix >$prefix.freeze
+head -1 /proc/stat >$prefix.host
+PYTHONPATH=tri-h taskset -c 0-3 python pred-place.py $exe $n $pairs >$prefix.raw 2>$prefix.aa.raw
+head -1 /proc/stat >>$prefix.host
+for p in $prefix $prefix.aa;do
+python tri-h/summarize.py $p.raw >$p.csv
+python tri-h/noise.py $p.raw >$p.noise
+done
+python tri-h/cache.py $exe $n >$prefix.ir
+date -u +%FT%TZ >$prefix.finished

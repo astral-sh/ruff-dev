@@ -1,0 +1,6 @@
+set -eu
+for i in 1000 10000; do
+  sed "s/10000/$i/" loop.s | as -o /tmp/iw-v.o
+  ld /tmp/iw-v.o -o /tmp/iw-v
+  VALGRIND_LIB=/tmp/v/usr/libexec/valgrind /tmp/v/usr/bin/valgrind --tool=callgrind --callgrind-out-file=/tmp/iw-call /tmp/iw-v
+done

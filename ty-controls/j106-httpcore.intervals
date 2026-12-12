@@ -1,0 +1,41 @@
+Warmed block-bootstrap intervals with block resampling within each baseline inode. 2000 samples, seed 77. Numerical values shown as percent except context switch deltas (counts).
+httpcore 1 0 control
+wall reduction estimate 3.725 interval [-5.250,7.498] base-left 5.029 base-right 1.396
+CPU-time reduction estimate 2.733 interval [-5.557,5.815] base-left 2.772 base-right 2.733
+CPU utilization increase estimate -0.107 interval [-0.360,0.382] base-left 0.471 base-right -0.724
+voluntary switches delta estimate 0.000 interval [0.000,0.000] base-left 0.000 base-right 0.000
+httpcore 1 0 j106-httpcore
+wall reduction estimate 3.447 interval [-4.848,20.430] base-left 3.447 base-right 6.812
+CPU-time reduction estimate 3.482 interval [-4.997,19.286] base-left 3.482 base-right 6.335
+CPU utilization increase estimate -0.138 interval [-0.299,0.517] base-left -0.138 base-right 0.089
+voluntary switches delta estimate 0.000 interval [0.000,0.000] base-left 0.000 base-right 0.000
+httpcore 1 1 control
+wall reduction estimate 7.573 interval [-3.490,18.197] base-left 6.280 base-right 8.874
+CPU-time reduction estimate 7.704 interval [-3.329,18.587] base-left 5.965 base-right 8.693
+CPU utilization increase estimate 0.092 interval [-0.155,0.333] base-left 0.261 base-right -0.087
+voluntary switches delta estimate 0.000 interval [0.000,0.000] base-left 0.000 base-right 0.000
+httpcore 1 1 j106-httpcore
+wall reduction estimate -5.056 interval [-16.692,-0.844] base-left 5.235 base-right -16.393
+CPU-time reduction estimate -4.747 interval [-16.489,-1.781] base-left 3.236 base-right -16.320
+CPU utilization increase estimate 0.053 interval [-0.635,0.740] base-left 0.053 base-right -0.058
+voluntary switches delta estimate 0.000 interval [0.000,0.000] base-left 0.000 base-right 0.000
+httpcore 4 0 control
+wall reduction estimate -0.863 interval [-1.629,0.340] base-left 1.941 base-right -1.469
+CPU-time reduction estimate -0.872 interval [-2.155,0.990] base-left -0.872 base-right -0.463
+CPU utilization increase estimate -1.487 interval [-2.388,0.643] base-left 0.083 base-right -2.099
+voluntary switches delta estimate 9.000 interval [-20.000,24.500] base-left 24.500 base-right -9.500
+httpcore 4 0 j106-httpcore
+wall reduction estimate 1.844 interval [0.817,2.727] base-left 1.561 base-right 2.195
+CPU-time reduction estimate -0.314 interval [-1.016,0.557] base-left -0.620 base-right 0.360
+CPU utilization increase estimate 1.413 interval [0.312,2.836] base-left 1.462 base-right 1.308
+voluntary switches delta estimate -102.500 interval [-109.500,-92.500] base-left -103.000 base-right -101.500
+httpcore 4 1 control
+wall reduction estimate -0.833 interval [-3.176,1.325] base-left -0.833 base-right -1.260
+CPU-time reduction estimate -0.337 interval [-2.976,1.663] base-left -0.795 base-right 0.485
+CPU utilization increase estimate -0.918 interval [-2.824,-0.344] base-left -0.856 base-right -1.336
+voluntary switches delta estimate -4.500 interval [-25.500,12.500] base-left 17.000 base-right -25.500
+httpcore 4 1 j106-httpcore
+wall reduction estimate 1.746 interval [1.209,3.250] base-left 3.019 base-right 1.357
+CPU-time reduction estimate 0.917 interval [-0.128,1.757] base-left 1.516 base-right 0.624
+CPU utilization increase estimate 2.379 interval [1.456,3.164] base-left 2.803 base-right 1.789
+voluntary switches delta estimate -100.000 interval [-104.500,-97.500] base-left -99.500 base-right -103.500

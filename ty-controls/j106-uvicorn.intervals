@@ -1,0 +1,41 @@
+Warmed block-bootstrap intervals with block resampling within each baseline inode. 2000 samples, seed 77. Numerical values shown as percent except context switch deltas (counts).
+uvicorn 1 0 control
+wall reduction estimate -11.478 interval [-21.340,3.989] base-left -22.187 base-right 15.446
+CPU-time reduction estimate -11.301 interval [-22.718,4.134] base-left -22.769 base-right 15.139
+CPU utilization increase estimate -0.046 interval [-0.494,0.234] base-left 0.204 base-right -0.494
+voluntary switches delta estimate 0.000 interval [0.000,0.000] base-left 0.000 base-right 0.000
+uvicorn 1 0 j106-uvicorn
+wall reduction estimate 2.396 interval [-26.783,17.200] base-left -39.578 base-right 11.528
+CPU-time reduction estimate 2.300 interval [-39.428,18.473] base-left -39.428 base-right 11.335
+CPU utilization increase estimate 0.125 interval [-0.299,0.292] base-left -0.378 base-right 0.287
+voluntary switches delta estimate 0.000 interval [0.000,0.000] base-left 0.000 base-right 0.000
+uvicorn 1 1 control
+wall reduction estimate 4.198 interval [-6.148,23.832] base-left 4.198 base-right 8.538
+CPU-time reduction estimate 4.584 interval [-5.728,20.087] base-left 4.584 base-right 7.795
+CPU utilization increase estimate -0.145 interval [-0.394,0.373] base-left -0.198 base-right 0.087
+voluntary switches delta estimate 0.000 interval [0.000,0.000] base-left 0.000 base-right 0.000
+uvicorn 1 1 j106-uvicorn
+wall reduction estimate 11.597 interval [-2.178,14.893] base-left 11.242 base-right 13.462
+CPU-time reduction estimate 10.989 interval [-2.177,14.639] base-left 10.427 base-right 13.131
+CPU utilization increase estimate 0.224 interval [0.084,0.380] base-left 0.084 base-right 0.380
+voluntary switches delta estimate 0.000 interval [0.000,0.000] base-left 0.000 base-right 0.000
+uvicorn 4 0 control
+wall reduction estimate -2.523 interval [-8.800,1.715] base-left -0.701 base-right -5.298
+CPU-time reduction estimate -2.687 interval [-3.809,-0.964] base-left -1.918 base-right -3.437
+CPU utilization increase estimate 0.360 interval [-1.499,0.925] base-left -1.332 base-right 0.838
+voluntary switches delta estimate -0.500 interval [-7.000,3.000] base-left -5.500 base-right 0.500
+uvicorn 4 0 j106-uvicorn
+wall reduction estimate -10.271 interval [-15.925,-0.635] base-left -16.866 base-right -1.734
+CPU-time reduction estimate -1.460 interval [-7.263,2.539] base-left -6.356 base-right 0.227
+CPU utilization increase estimate -2.912 interval [-4.356,-0.990] base-left -3.705 base-right -2.062
+voluntary switches delta estimate -8.000 interval [-9.000,-5.000] base-left -8.000 base-right -8.000
+uvicorn 4 1 control
+wall reduction estimate -0.229 interval [-3.699,1.345] base-left -3.466 base-right 1.345
+CPU-time reduction estimate -1.238 interval [-5.518,0.707] base-left -3.843 base-right -0.311
+CPU utilization increase estimate 0.284 interval [-1.115,1.675] base-left -0.314 base-right 1.675
+voluntary switches delta estimate 2.000 interval [-2.000,3.000] base-left -0.500 base-right 3.000
+uvicorn 4 1 j106-uvicorn
+wall reduction estimate -2.508 interval [-3.569,-1.683] base-left -2.112 base-right -2.646
+CPU-time reduction estimate -0.053 interval [-1.190,0.715] base-left -0.185 base-right -0.011
+CPU utilization increase estimate -2.145 interval [-2.719,-1.597] base-left -2.006 base-right -2.251
+voluntary switches delta estimate -8.000 interval [-11.500,-4.000] base-left -8.000 base-right -8.000

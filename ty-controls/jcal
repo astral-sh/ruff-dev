@@ -1,0 +1,14 @@
+==151096== Cachegrind, a high-precision tracing profiler
+==151096== Copyright (C) 2002-2024, and GNU GPL'd, by Nicholas Nethercote et al.
+==151096== Using Valgrind-3.24.0 and LibVEX; rerun with -h for copyright info
+==151096== Command: /tmp/iw-v
+==151096== 
+==151096== 
+==151096== I refs:        2,004
+==151100== Cachegrind, a high-precision tracing profiler
+==151100== Copyright (C) 2002-2024, and GNU GPL'd, by Nicholas Nethercote et al.
+==151100== Using Valgrind-3.24.0 and LibVEX; rerun with -h for copyright info
+==151100== Command: /tmp/iw-v
+==151100== 
+==151100== 
+==151100== I refs:        20,004
