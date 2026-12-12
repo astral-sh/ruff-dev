@@ -3052,6 +3052,15 @@ class C:
     def run(self):
         choose(self.items, reveal_type([]))  # revealed: list[int]
         reveal_type(choose(self.items, Self))  # revealed: Self@run
+
+def use_row(rows: list[list[int]], n: int):
+    # `rows[n]` supplies T, and the left operand of `*` still needs that context.
+    reveal_type(choose(rows[n], [] * n))  # revealed: int
+
+    # Each of these arguments can also be interpreted as a type expression.
+    reveal_type(choose(rows[n], list[str]))  # revealed: list[str]
+    reveal_type(choose(rows[n], "str"))  # revealed: str
+    reveal_type(choose(rows[n], str | bytes))  # revealed: str | bytes
 ```
 
 Non-matching overloads do not produce diagnostics:
