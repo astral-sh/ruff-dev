@@ -1,0 +1,96 @@
+--- a/crates/ty_project/src/lib.rs
++++ b/crates/ty_project/src/lib.rs
+@@ -1167,6 +1167,15 @@
+             std::cmp::Reverse(bytes)
+         });
+ 
++        prioritize_attribute_writes(&mut files, rayon::current_num_threads(), |&file| {
++            db.unwind_if_revision_cancelled();
++            if ruff_db::source::is_notebook(db, file) {
++                0
++            } else {
++                instance_writes(ruff_db::source::source_text(db, file).as_str())
++            }
++        });
++
+         rayon::iter::Either::Right(parallel::schedule_in_order(files))
+     }
+ 
+@@ -1183,6 +1192,46 @@
+             ProjectFiles::Indexed(files) => files.len(),
+         }
+     }
++}
++
++/// Start files with concentrated instance writes alongside large files.
++/// Resolving an instance attribute can depend on writes from several methods.
++fn prioritize_attribute_writes<T>(files: &mut [T], workers: usize, writes: impl Fn(&T) -> usize) {
++    // Bound the cost of the scan and avoid delaying large files when there are
++    // already many other files available for work stealing.
++    if !(2..=8).contains(&workers) || files.len() <= workers || files.len() > 16 * workers {
++        return;
++    }
++
++    let mut counts: Vec<_> = files.iter().take(4 * workers).map(writes).collect();
++    let threshold: usize = counts[..workers].iter().sum();
++    // Keep at least half of the original first group. Promote a file only
++    // when it contains more writes than that entire group.
++    for next in 1..=workers / 2 {
++        let best = (next..counts.len())
++            .rev()
++            .max_by_key(|&i| counts[i])
++            .expect("there are more files than workers");
++        if counts[best] <= threshold {
++            break;
++        }
++        counts[next..=best].rotate_right(1);
++        files[next..=best].rotate_right(1);
++    }
++}
++
++/// Estimate instance writes from a cached source prefix without parsing the file.
++fn instance_writes(source: &str) -> usize {
++    source[..source.floor_char_boundary(32 * 1024)]
++        .lines()
++        .filter_map(|line| line.trim_ascii_start().strip_prefix("self."))
++        .filter(|rest| {
++            let suffix = rest
++                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
++                .trim_ascii_start();
++            suffix.starts_with([':', '=']) && !suffix.starts_with("==")
++        })
++        .count()
+ }
+ 
+ impl<'a> IntoIterator for &'a ProjectFiles<'a> {
+@@ -1305,6 +1354,30 @@
+     use ty_python_semantic::types::check_types;
+ 
+     #[test]
++    fn prioritize_concentrated_writes_and_preserve_size_ties() {
++        let counts = [1, 2, 0, 0, 3, 4, 5, 5];
++        let mut files = [0, 1, 2, 3, 4, 5, 6, 7];
++        super::prioritize_attribute_writes(&mut files, 4, |&i| counts[i]);
++        assert_eq!(files, [0, 6, 7, 1, 2, 3, 4, 5]);
++    }
++
++    #[test]
++    fn retain_size_order_when_writes_are_spread_out() {
++        let mut files = [2, 1, 3];
++        super::prioritize_attribute_writes(&mut files, 2, |&count| count);
++        assert_eq!(files, [2, 1, 3]);
++        super::prioritize_attribute_writes(&mut [0; 65], 4, |_| unreachable!());
++    }
++
++    #[test]
++    fn count_simple_writes_in_a_source_prefix() {
++        let source = "  self.x = 1\nself.y: int\nself.z == 42\nself.f()";
++        assert_eq!(super::instance_writes(source), 2);
++        let source = format!("{}é\nself.x = 1", " ".repeat(32 * 1024 - 1));
++        assert_eq!(super::instance_writes(&source), 0);
++    }
++
++    #[test]
+     fn check_file_skips_type_checking_when_file_cant_be_read() -> ruff_db::system::Result<()> {
+         let project = ProjectMetadata::new("test", SystemPathBuf::from("/"));
+         let mut db = TestDb::new(project);
