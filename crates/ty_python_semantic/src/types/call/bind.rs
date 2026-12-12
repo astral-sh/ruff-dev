@@ -83,7 +83,7 @@ use crate::types::typevar::{
 use crate::types::variance::VarianceInferable;
 use crate::types::visitor::{
     TypeCollector, TypeKind, TypeVisitor, any_over_type, any_over_type_expanding_aliases,
-    walk_non_atomic_type, walk_type_with_recursion_guard,
+    any_over_type_including_alias_arguments, walk_non_atomic_type, walk_type_with_recursion_guard,
 };
 use crate::types::{
     BoundTypeVarInstance, CallableType, CallableTypes, ClassLiteral, CycleDetector,
@@ -6407,6 +6407,98 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
     }
 }
 
+/// Ordinary substitution only maps an alias's arguments. When inferring an argument, we
+/// can also expand the alias to specialize union members or apply a hint from a sibling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+enum ArgumentSpecialization {
+    Required,
+    FixedWithAliases,
+    Fixed,
+}
+
+/// Only accept types whose variable occurrences the visitor can see. For example, a
+/// function can refer to variables in its lazy signature.
+fn argument_specialization<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> ArgumentSpecialization {
+    #[salsa::tracked(
+        returns(copy),
+        cycle_initial=|_, _, _, _, _| ArgumentSpecialization::Required,
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    fn fixed_compound_argument<'db>(
+        db: &'db dyn Db,
+        program: Program<'db>,
+        ty: Type<'db>,
+    ) -> ArgumentSpecialization {
+        let env = &ProgramEnvironment::from_program(program);
+        let has_alias = Cell::new(false);
+        let needs_specialization =
+            any_over_type_including_alias_arguments(db, env, ty, |nested| match nested {
+                Type::Dynamic(_)
+                | Type::ClassLiteral(_)
+                | Type::LiteralValue(_)
+                | Type::Never
+                | Type::Union(_)
+                | Type::NominalInstance(_)
+                | Type::GenericAlias(_) => false,
+                Type::ProtocolInstance(protocol) => protocol.class_origin(db).is_none_or(|class| {
+                    !class
+                        .definition(db)
+                        .is_some_and(|def| def.file_scope(db).is_global())
+                }),
+                Type::TypeAlias(alias) => {
+                    has_alias.set(true);
+                    !alias.definition(db).file_scope(db).is_global()
+                        || (alias.specialization(db).is_none()
+                            && alias.generic_context(db).is_some())
+                }
+                _ => true,
+            });
+        if needs_specialization {
+            ArgumentSpecialization::Required
+        } else if has_alias.get() {
+            ArgumentSpecialization::FixedWithAliases
+        } else {
+            ArgumentSpecialization::Fixed
+        }
+    }
+
+    match ty {
+        Type::Dynamic(_) | Type::ClassLiteral(_) | Type::LiteralValue(_) | Type::Never => {
+            ArgumentSpecialization::Fixed
+        }
+        Type::NominalInstance(instance) if !instance.is_definition_generic(db) => {
+            ArgumentSpecialization::Fixed
+        }
+        Type::Union(_)
+        | Type::NominalInstance(_)
+        | Type::ProtocolInstance(_)
+        | Type::GenericAlias(_)
+        | Type::TypeAlias(_) => fixed_compound_argument(db, env.program(db), ty),
+        _ => ArgumentSpecialization::Required,
+    }
+}
+
+fn is_fixed_argument_context<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    match (ty, argument_specialization(db, env, ty)) {
+        (_, ArgumentSpecialization::Fixed) => true,
+        // A module-level alias can refer to a generic class member. Resolve the outer
+        // alias chain as argument inference would, but leave nested aliases lazy.
+        (Type::TypeAlias(_), ArgumentSpecialization::FixedWithAliases) => {
+            argument_specialization(db, env, ty.resolve_type_alias(db))
+                == ArgumentSpecialization::Fixed
+        }
+        _ => false,
+    }
+}
+
 struct ArgumentTypeChecker<'a, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
@@ -8767,10 +8859,17 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
 
         let mut expected_ty = declared_type;
         if let Some(specialization) = self.merged_specialization() {
-            if !constructor_receiver {
+            if !constructor_receiver
+                && argument_specialization(db, self.env, argument_type)
+                    == ArgumentSpecialization::Required
+            {
                 argument_type = argument_type.apply_specialization(db, specialization);
             }
-            expected_ty = expected_ty.apply_specialization(db, specialization);
+            if argument_specialization(db, self.env, declared_type)
+                == ArgumentSpecialization::Required
+            {
+                expected_ty = declared_type.apply_specialization(db, specialization);
+            }
         }
 
         // Some typing special forms are valid class-info arguments at runtime but are not
@@ -10125,7 +10224,10 @@ impl<'db> Binding<'db> {
         let mut tcx_kind = TypeContextKind::preference();
 
         // If this is a generic call, specialize the parameter type using the computed constraints.
-        if let Some(generic_context) = self.signature.generic_context {
+        if let Some(generic_context) = self.signature.generic_context
+            && (original_parameter_type != parameter_type
+                || !is_fixed_argument_context(db, env, parameter_type))
+        {
             let ordinary_context = || {
                 if let Some(context) = cache.ordinary.get() {
                     return Cow::Borrowed(context.as_ref());
