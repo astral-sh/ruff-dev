@@ -177,6 +177,46 @@ fn path_limit_is_checked_before_solving() {
 }
 
 #[test]
+fn shared_paths_are_selected_independently_in_each_builder() {
+    let db = setup_db();
+    let db = &db;
+    let env = db.program_environment();
+    let choices = [
+        known_instance(db, KnownClass::Int),
+        known_instance(db, KnownClass::Str),
+    ];
+    let t = create_typevar(db, "T").map_bound_or_constraints(db, |_| {
+        Some(TypeVarBoundOrConstraints::Constraints(
+            TypeVarConstraints::new(db, choices.as_slice()),
+        ))
+    });
+    let inferable = TypeVarSet::from_typevars(db, [t]);
+
+    for preferred in choices {
+        let builder = ConstraintSetBuilder::new();
+        let set = binary_choice(db, builder.unlimited(), t, choices);
+        let choose = |_, candidate: &CandidateTypeVarSolution<'_>| {
+            if candidate.inference_lower() == Some(preferred) {
+                PathBoundSolution::Solved(preferred)
+            } else {
+                PathBoundSolution::Unsatisfiable
+            }
+        };
+        // The default budget allows sharing. A custom budget collects the paths locally.
+        let default = SolutionBudget::default();
+        for paths in [default.paths, 2] {
+            let budget = SolutionBudget { paths, ..default };
+            assert_eq!(
+                set.solutions_with(db, &env, inferable, budget, ReportDiagnostics::Yes, choose),
+                Ok(Solutions::Constrained(SolutionPaths::Complete(vec![
+                    solution([binding(t, preferred)])
+                ])))
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_paths_respect_projection_budgets() {
     let db = setup_db();
     let db = &db;
