@@ -1,0 +1,17 @@
+from pathlib import Path
+import json,sys,statistics as st
+name=sys.argv[1]; root=Path('entropy')
+def records(path):
+ return {(a['project'],a['threads']):a for a in map(json.loads,(root/path).open())}
+v=records(name+'.verify')
+bs=[records(name+'.'+b)for b in ('1','2')]
+for k in bs[1]:
+ rows=[b[k] for b in bs]
+ valid=v[k]['ok'] and all(r['same'] and [v[k]['validation'][0]['status'],v[k]['validation'][0]['stdout']]==r['warm'][0][2:4] for r in rows)
+ d=dict(project=k[0],threads=k[1],valid=valid,files=v[k]['validation'][0]['count'],pairs=len(rows[0]['rows']))
+ for field in ['reduction','delta_kib','rss_pct','mad_pct']:
+  d[field]=[round(r[field],4)for r in rows]
+ d['peak_kib']=[r['rss']for r in rows]
+ for i,n in [(0,'ms'),(4,'cpu_ms'),(5,'switches')]:
+  d[n]=[[round(st.median(pair[j][i] for pair in r['rows']),3)for j in range(2)] for r in rows]
+ print(json.dumps(d))

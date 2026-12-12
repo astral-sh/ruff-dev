@@ -1,0 +1,14 @@
+import statistics as st,random,json,sys
+med=st.median
+rng=random.Random(915)
+for f in sys.argv[1:]:
+ for d in map(json.loads,open(f)):
+  rows=d['rows']
+  gain=[100*(1-b[0]/a[0])for a,b in rows]
+  blocks=list(zip(gain[::2],gain[1::2]))
+  boot=sorted(med(g for ab in rng.choices(blocks,k=len(blocks))for g in ab)for _ in range(4000))
+  cpu=[med(p[k][4]/p[k][0]for p in rows)for k in range(2)]
+  switches=[med(p[k][5]for p in rows)for k in range(2)]
+  t=d['threads']
+  delta=[sum(int(a.split()[i])-int(b.split()[i])for a,b in zip(d['after'][:t],d['before'][:t]))for i in range(1,9)]
+  print(f.split('/')[-1],d['project'],t,*[round(n,2)for n in [med(gain),boot[100],boot[-101],med(gain[::2]),med(gain[1::2]),*cpu,*switches,100*delta[7]/sum(delta)]])
