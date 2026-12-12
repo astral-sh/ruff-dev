@@ -1,0 +1,14 @@
+import statistics as s,random,json,collections
+rng=random.Random(3015)
+d=collections.defaultdict(lambda:collections.defaultdict(dict))
+for p,i,b,end,states in map(json.loads,open('entropy/states')):
+ if i<0:continue
+ cuts=[0]+[(a[0]+b[0])/2/end for a,b in zip(states,states[1:])]+[1]
+ xs=list(zip(cuts,cuts[1:],states))
+ d[p][i][b]=[4*sum(max(min(y,(j+1)/4)-max(x,j/4),0)*r for x,y,(_,r,t)in xs)for j in range(4)]
+for p,recs in d.items():
+ for j in range(4):
+  pairs=[(r['rbase'][j],r['await106'][j]) for r in recs.values()]
+  blocks=[(b-a+d-c)/2 for (a,b),(c,d)in zip(pairs[::2],pairs[1::2])]
+  boot=sorted(s.fmean(rng.choices(blocks,k=len(blocks)))for _ in range(4000))
+  print(p,j+1,*[round(n,3)for n in [*map(s.fmean,zip(*pairs)),s.fmean(blocks),boot[100],boot[-101]]])

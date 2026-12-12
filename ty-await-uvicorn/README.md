@@ -41,3 +41,20 @@ python entropy/ci entropy/await106.{1,2}
 [Batch 1](await106.1) and [batch 2](await106.2) store native pairs in main, candidate order, alternating execution order after warmup. Per process fields are wall milliseconds, peak RSS in KiB, status, full stdout SHA256, CPU milliseconds, voluntary switches and involuntary switches. The runner pins to CPUs 0 through T−1 and sets TY_MAX_PARALLELISM and RAYON_NUM_THREADS. Timing includes process launch and file-backed output. No sorting or filtering of diagnostics or timing outliers.
 
 The [summary](await106.summary) reports median paired reductions, absolute deviation from median paired ratio in percentage points and native median process peaks. Score is the smaller reduction. [Additional estimates](await106.ci) list the batch, project, threads, reduction, 95% interval endpoints from 4,000 bootstrap resamples of ABBA blocks, reduction by execution order, median CPU/wall ratio and voluntary switches for each binary, and VM steal percentage for the selected CPUs.
+
+## Supplemental four-thread samples
+
+The guest exposes CPUs 0–4 and limits the cgroup to four CPUs of execution. The timed runs above pin CPUs 0 through T−1. In a **separate** run after timing, a sampler on CPU 4 read non-main, non-ctrl-c thread states from Linux /proc every 2–5 ms. Exclude one warmup pair, retain 80 alternating pairs. Weight by midpoint intervals within each quarter of process lifetime. Runnable means running or waiting for CPU. Startup includes short-lived helper threads, and 339 of 19,691 snapshots had more than four threads. None had more than four runnable. Sampling can affect the check and equal time fractions may cover different work. This cannot identify a particular blocked query.
+
+```bash
+cd /workspace
+python entropy/sample.py > entropy/states
+python entropy/sample-summary
+# To recalculate from the archived observations
+gzip -dc entropy/states.gz > entropy/states
+python entropy/sample-summary
+```
+
+[Results](workers) list project, quarter, mean runnable threads on main and patch, paired change and 95% ABBA block bootstrap interval. The change is largest early on both projects. Uvicorn lost 0.34 runnable threads in the first quarter [−0.45, −0.23] and 0.16 in the next quarter [−0.30, −0.02]. FastAPI gained 0.52 [0.43, 0.61] and 0.31 [0.22, 0.42]. Both last-quarter intervals include zero. The sampler verifies status 1 and the baseline diagnostic hash in every process.
+
+[Full-process 4T counts](await106.counts) and [percentage reductions](await106.ir) are supplemental. Run `TY_MAX_PARALLELISM=4 RAYON_NUM_THREADS=4 valgrind --tool=cachegrind --cache-sim=no --branch-sim=no --cachegrind-out-file=/tmp/cg --log-file=/tmp/log /tmp/rbase check --python .venv fastapi` from the FastAPI checkout and likewise for await106 and Uvicorn. Order main, patched, patched, main. The two projects ran independently, each on a dedicated core, with guest workers serialized by Valgrind 3.24.0. Calibration used static programs with a two-instruction loop and four setup/exit instructions, expecting exactly 20,004 and 40,004 Ir. Outputs and exits matched. Both used slightly more instructions, under 0.1% in all pairs. These counts and the sampled runs do not contribute to either the wall-time scores or peak RSS figures.
