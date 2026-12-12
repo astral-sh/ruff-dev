@@ -3713,7 +3713,28 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let target_ty =
             self.infer_assignment_definition_impl(assignment, definition, add.type_context);
         self.store_expression_type(target, target_ty);
-        add.insert(self, target_ty);
+        let bound = if assignment.unpack().is_none()
+            && let ast::Expr::BinOp(expr) = assignment.value(self.module())
+        {
+            self.loop_update_fixed_point(
+                &add,
+                &expr.left,
+                &expr.right,
+                target_ty,
+                |probe, left, right| {
+                    probe.infer_binary_expression_type(
+                        expr.into(),
+                        left,
+                        right,
+                        expr.op,
+                        &mut BinaryInferenceState::default(),
+                    )
+                },
+            )
+        } else {
+            None
+        };
+        add.insert(self, bound.unwrap_or(target_ty));
     }
 
     fn stub_placeholder_binding_type(&self, value: &ast::Expr) -> Option<Type<'db>> {
@@ -5410,8 +5431,117 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let target_ty = self
             .infer_augment_assignment(assignment)
             .unwrap_or_else(|recovery_ty| recovery_ty);
-        self.add_binding(assignment.target.as_ref().into(), definition)
-            .insert(self, target_ty);
+        let add = self.add_binding(assignment.target.as_ref().into(), definition);
+        let bound = self.loop_update_fixed_point(
+            &add,
+            &assignment.target,
+            &assignment.value,
+            target_ty,
+            |probe, left, right| {
+                probe
+                    .infer_augmented_op(
+                        assignment,
+                        left,
+                        &assignment.value,
+                        &mut |_, _| right,
+                        &mut BinaryInferenceState::default(),
+                    )
+                    .ok()
+            },
+        );
+        add.insert(self, bound.unwrap_or(target_ty));
+    }
+
+    /// Infer the fixed point of an assignment that feeds its result back into its own input.
+    ///
+    /// With one varying operand and a literal on the right, we can apply the operator to
+    /// each successive set of values without re-inferring the rest of the loop.
+    fn loop_update_fixed_point(
+        &self,
+        add: &AddBinding<'db, 'ast>,
+        input: &ast::Expr,
+        operand: &ast::Expr,
+        inferred: Type<'db>,
+        update: impl Fn(&mut Self, Type<'db>, Type<'db>) -> Option<Type<'db>>,
+    ) -> Option<Type<'db>> {
+        let db = self.db();
+        let values = inferred.as_union()?;
+        if !add.is_local || !operand.is_literal_expr() || !values.recursively_defined(db).is_yes() {
+            return None;
+        }
+        let rhs = self.try_expression_type(operand)?;
+
+        // Only the initial binding and this update, via the loop header, can supply the input.
+        let name = input.as_name_expr()?;
+        let place = add.binding.place(db);
+        let use_def = self.index.use_def_map(db, add.binding.file_scope(db));
+        let (initial, source) = use_def
+            .bindings_at_use(name.scoped_use_id(db, self.program_file()))
+            .collect_tuple()?;
+        let header = source.binding.definition()?;
+        let DefinitionKind::LoopHeader(kind) = header.kind(db) else {
+            return None;
+        };
+        if kind.place() != place {
+            return None;
+        }
+        let back = use_def
+            .loop_header(kind.loop_header_id())
+            .bindings_for_place(place)
+            .exactly_one()
+            .ok()?;
+        if use_def.definition(back.binding()).definition()? != add.binding {
+            return None;
+        }
+
+        // A cycle initially assumes that all loop-back bindings are reachable. Wait until
+        // a single starting value has produced a growing union at the loop header.
+        let seed = binding_type(db, initial.binding.definition()?).as_literal_value()?;
+        if !seed.is_concrete_builtin()
+            || binding_type(db, header).as_union()?.elements(db).len() >= values.elements(db).len()
+        {
+            return None;
+        }
+
+        let env = self.program_environment();
+        let mut probe = self.speculate_without_diagnostics();
+        let mut result = inferred;
+        loop {
+            // Check every proposed set. A break at `i == 4`, for example, only narrows
+            // the path back to the header once the set contains 4.
+            let carried = use_def
+                .narrowing_evaluator(back.narrowing_constraint())
+                .narrow(db, env, result, place);
+            if carried != result
+                || source.narrowing_constraint.narrow(db, env, carried, place) != result
+            {
+                return None;
+            }
+
+            let Type::Union(union) = result else {
+                break;
+            };
+            if !union.elements(db).iter().all(|ty| {
+                ty.as_literal_value()
+                    .is_some_and(LiteralValueType::is_concrete_builtin)
+            }) {
+                return None;
+            }
+            let updated = update(&mut probe, result, rhs)?;
+            // The recursive literal limit bounds the number of local iterations.
+            let next = UnionType::from_elements_cycle_recovery(db, env, [result, updated]);
+            if next == result {
+                break;
+            }
+            result = next;
+        }
+
+        if let Some(declared) = add.type_context.expected_type()
+            && !result.is_assignable_to(db, env, declared)
+        {
+            return None;
+        }
+        Some(result)
     }
 
     fn infer_augment_assignment(
