@@ -1,0 +1,6 @@
+set -eu
+c=$1; n=$2; shift 2
+python replaybr/run.py verify "$c" "$@" >replaybr/$c.verify
+for b in 1 2; do
+ BATCH=$b N1=16 taskset -c 0-3 python replaybr/run.py $n "$c" "$@" >replaybr/$c.$b
+done

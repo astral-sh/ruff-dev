@@ -1,0 +1,8 @@
+set -e
+cd /workspace/ruff
+source ../ty-env.sh
+export CARGO_PROFILE_RELEASE_LTO=off CARGO_TARGET_DIR=targetbr
+git diff > ../replaybr/$1.checkdiff
+cargo +1.100.1 build --release --locked --offline -p ty >../replaybr/$1.log 2>&1
+cp targetbr/release/ty /tmp/$1
+cargo +1.100.1 test --release --locked --offline --lib -p ty_project >../replaybr/$1.test 2>&1
