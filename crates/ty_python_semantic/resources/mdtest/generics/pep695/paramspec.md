@@ -1892,33 +1892,6 @@ def log(value: int) -> None: ...
 reveal_type(wrap(echo, log)(True))  # revealed: Literal[True]
 ```
 
-### Forwarding to an overload with an unknown signature
-
-The first overload cannot accept `"a"`. With `list[int]`, the second overload accepts every possible
-element. With `list[Any]`, the last overload also remains a candidate, so forwarding the call
-reports its unknown signature.
-
-```pyi
-from typing import Any, Callable, overload
-from ty_extensions import Top
-
-class Handler[**P]:
-    @overload
-    def handle(self, x: int, y: int) -> None: ...
-    @overload
-    def handle(self, x: str, *args: int) -> None: ...
-    @overload
-    def handle(self, *args: P.args, **kwargs: P.kwargs) -> None: ...
-
-def forward[**P](f: Callable[P, None], /, *args: P.args, **kwargs: P.kwargs) -> None: ...
-
-handler: Top[Handler[...]]
-ints: list[int]
-values: list[Any]
-forward(handler.handle, "a", *ints)  # ok
-forward(handler.handle, "a", *values)  # error: [call-to-function-with-unknown-signature]
-```
-
 ### A fixed type variable in the callback's parameter and return types
 
 The callback can return `None`, but it only accepts `T` as an argument. Capturing its parameter list

@@ -9190,16 +9190,11 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                         extend_errors(binding);
                     }
                     (Some(_), Some(_)) => {
-                        // A semantic error can come from any matching overload. A discarded
-                        // overload may have unrelated argument errors or never have been checked.
                         if !matches!(
                             callable_binding.overload_call_result,
                             Some(OverloadCallResult::ArgumentTypeExpansion(_))
-                        ) && let Some((_, binding)) = callable_binding
-                            .matching_overloads()
-                            .find(|(_, overload)| !overload.errors.is_empty())
-                        {
-                            extend_errors(binding);
+                        ) {
+                            extend_errors(&callable_binding.overloads()[0]);
                         }
                     }
                 }
