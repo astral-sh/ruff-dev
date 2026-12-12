@@ -2087,6 +2087,32 @@ class Bytes(Either[bytes], Generic[T]):
         Bytes.__init__(self, str, int, default)  # error: [invalid-argument-type] "found `Self@initialize`"
 ```
 
+### Constrained type variables in initializer callbacks
+
+`StringBox` specializes `Box` with `U = str`, so the initializer needs a callback that accepts
+`type[str]`. The callback returned by `make_callback(int)` accepts any `type[str]` as well as the
+class `int` itself.
+
+```py
+from collections.abc import Callable
+from typing_extensions import Generic, Self, TypeVar
+
+U = TypeVar("U", int, str)
+C = TypeVar("C", int, str)
+T = TypeVar("T")
+
+class Box(Generic[U]):
+    def __init__(self, factory: Callable[[C], Self], callback: Callable[[type[U]], None]) -> None: ...
+
+def make_callback(x: T) -> Callable[[T | type[str]], None]:
+    return lambda _: None
+
+class StringBox(Box[str]):
+    def __init__(self) -> None:
+        callback = make_callback(int)
+        Box.__init__(self, lambda _: self, callback)  # ok
+```
+
 ### Class-scoped type variables in `__init__` receiver annotations
 
 The `invalid-init-type-variable` rule rejects class-scoped type variables in explicit `__init__`

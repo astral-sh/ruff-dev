@@ -81,9 +81,9 @@ fn shared_candidates<'db>(
     inferable: TypeVarSet<'db>,
     diagnostics: ReportDiagnostics,
 ) -> Option<CandidateSolutions<'db>> {
-    let candidates = set
-        .query(|_, when| {
-            when.collect_candidates(
+    set.query(|builder, when| {
+        let candidates = when
+            .collect_candidates(
                 db,
                 &ProgramEnvironment::from_program(program),
                 inferable,
@@ -94,10 +94,19 @@ fn shared_candidates<'db>(
                 ),
                 diagnostics,
             )
-        })
-        .ok()?;
-    // A small input can still yield many paths. Keep large results local to the builder.
-    (get_size2::GetSize::get_heap_size(&candidates) <= 4096).then_some(candidates)
+            .ok()?;
+
+        // The input typevars live in compacted storage. Any local entries were discovered
+        // during collection, e.g. `U` in a `Self` bound of `Box[U]`. The caller must register
+        // them too, since the first instance registered for each typevar determines the
+        // bounds used for later arguments.
+        if !builder.storage.borrow().typevars.is_empty() {
+            return None;
+        }
+
+        // A small input can still yield many paths. Keep large results local to the builder.
+        (get_size2::GetSize::get_heap_size(&candidates) <= 4096).then_some(candidates)
+    })
 }
 
 /// Limits for one projection, including preprocessing, path collection, and its result.
