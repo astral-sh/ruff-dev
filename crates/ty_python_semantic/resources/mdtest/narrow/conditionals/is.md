@@ -965,3 +965,23 @@ def h(x: object):
     else:
         reveal_type(x)  # revealed: None
 ```
+
+## Identity at the lower bound of a recursive type
+
+Both operands carry the same unresolved recursive marker at its lower bound. Their intersection is
+`Never`. Annotating the comparison as `Any` keeps the branch reachable so we can check the narrowed
+type.
+
+```py
+from typing import Any
+from ty_extensions import Bottom
+from ty_extensions._internal import TypeOf
+
+source = lambda: source
+Target = Bottom[TypeOf[source()()]]
+
+def _(x: Target, y: Target):
+    same: Any = x is y
+    if same:
+        reveal_type(x)  # revealed: Never
+```
