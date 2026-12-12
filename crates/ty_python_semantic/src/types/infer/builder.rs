@@ -8437,36 +8437,46 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         infer_elt_expression: &mut dyn FnMut(&mut Self, ArgExpr<'db, 'expr>) -> Type<'db>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
-        self.infer_collection_with_union_context(tcx, |builder, tcx| {
+        self.infer_collection_with_union_context(tcx, |builder, tcx, candidate| {
             builder.infer_collection_literal_impl(
                 collection_class,
                 collection_expr,
                 elts,
                 infer_elt_expression,
                 tcx,
+                candidate,
             )
         })
     }
 
+    /// Infer a collection against each specialization in the expected union.
+    /// We pass a candidate to `infer` only on speculative attempts, where it can
+    /// return `None` without solving if the bounds rule out the candidate.
     fn infer_collection_with_union_context(
         &mut self,
         tcx: TypeContext<'db>,
-        mut infer: impl FnMut(&mut Self, TypeContext<'db>) -> Option<Type<'db>>,
+        mut infer: impl FnMut(
+            &mut Self,
+            TypeContext<'db>,
+            Option<Specialization<'db>>,
+        ) -> Option<Type<'db>>,
     ) -> Option<Type<'db>> {
         let db = self.db();
         let env = self.program_environment();
         let Some(narrowed_tys) = tcx.narrow_targets(db, env) else {
-            return infer(self, tcx);
+            return infer(self, tcx, None);
         };
 
         let teardown_expression_cache = self.setup_expression_cache();
-        let mut try_narrow = |narrowed_ty| {
+        let try_narrow = |&narrowed_ty: &Type<'db>| {
+            let (_, specialization) = narrowed_ty.class_specialization(db, env)?;
             let mut speculative_builder = self.speculate();
 
             // Attempt to infer the collection using the narrowed type context.
             let inferred_ty = infer(
                 &mut speculative_builder,
                 tcx.with_expected_type(Some(narrowed_ty)),
+                Some(specialization),
             )?;
 
             // Ensure the inferred return type is assignable to the narrowed declared type.
@@ -8481,14 +8491,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // If the type context is a union, attempt to narrow to each element.
         let mut narrowed = narrowed_tys
             .iter()
-            .filter(|ty| ty.class_specialization(db, env).is_some())
-            .filter_map(|ty| try_narrow(*ty))
+            .filter_map(try_narrow)
             .collect::<Vec<_>>();
 
         let result = if narrowed.len() > 1 {
             // If there are multiple applicable type contexts, infer the elements without
             // type context as the default inference.
-            infer(self, TypeContext::default());
+            infer(self, TypeContext::default(), None);
             Some(self.union_narrowed_types(narrowed))
         } else {
             narrowed.pop().map(|(ty, builder)| {
@@ -8501,7 +8510,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.teardown_expression_cache();
         }
 
-        result.or_else(|| infer(self, tcx))
+        result.or_else(|| infer(self, tcx, None))
     }
 
     // Infer the type of a collection literal expression.
@@ -8512,6 +8521,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         elts: &[[Option<&'expr ast::Expr>; N]],
         infer_elt_expression: &mut dyn FnMut(&mut Self, ArgExpr<'db, 'expr>) -> Type<'db>,
         tcx: TypeContext<'db>,
+        candidate: Option<Specialization<'db>>,
     ) -> Option<Type<'db>> {
         let db = self.db();
         let env = self.program_environment();
@@ -8710,7 +8720,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // Infer the elements once here and retain their types so that a failed fast-path check
             // does not recursively re-infer nested collection literals on the slow path.
             let mut inferred_elts = Vec::with_capacity(elts.len());
-            let mut compatible = true;
+            let mut all_compatible = true;
+            let mut all_incompatible = true;
 
             for elts in elts {
                 let mut inferred_elt_tys = [None; N];
@@ -8726,18 +8737,33 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         infer_elt_expression(self, (i, elt, tcx.with_expected_type(Some(elt_tcx))));
                     inferred_elt_tys[i] = Some(inferred_elt_ty);
 
-                    if !inferred_elt_ty.is_assignable_to(db, env, elt_tcx) {
-                        compatible = false;
+                    if inferred_elt_ty.is_assignable_to(db, env, elt_tcx) {
+                        all_incompatible = false;
+                    } else {
+                        all_compatible = false;
                     }
                 }
                 inferred_elts.push(inferred_elt_tys);
             }
 
-            if compatible {
+            if all_compatible {
                 let class_type = class.apply_specialization(db, |generic_context| {
                     generic_context.specialize_recursive(db, specialization.into_iter().map(Some))
                 });
                 return Type::from(class_type).to_instance_approximation(db, env);
+            }
+
+            if all_incompatible
+                && let Some(candidate) = candidate
+                && self.can_reject_collection_candidate(
+                    candidate,
+                    generic_context,
+                    &specialization,
+                    elts,
+                    &inferred_elts,
+                )
+            {
+                return None;
             }
 
             pre_inferred_elt_tys = Some(inferred_elts);
@@ -9044,6 +9070,102 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         Some(collection_ty)
     }
 
+    /// Returns whether incompatible elements rule out this union alternative in both solves.
+    ///
+    /// The caller has checked that every element is incompatible before promotion. One
+    /// mismatch alone isn't enough because a later bound can subsume it. A list
+    /// is unhashable, but its union with `object` simplifies to `object`, which ty
+    /// accepts as `Hashable`.
+    fn can_reject_collection_candidate<const N: usize>(
+        &self,
+        candidate: Specialization<'db>,
+        generic_context: GenericContext<'db>,
+        specialization: &[Type<'db>],
+        elts: &[[Option<&ast::Expr>; N]],
+        inferred_elts: &[[Option<Type<'db>>; N]],
+    ) -> bool {
+        // Leave large problems to the solver so it can apply its usual budget fallback.
+        const MAX_BOUNDS: usize = 16;
+
+        let db = self.db();
+        let env = self.program_environment();
+
+        // Check that we're solving for the same specialization the caller tested.
+        // Filtering or materialization can change the expected element type.
+        let [expected] = specialization else {
+            return false;
+        };
+        if N != 1
+            || elts.len() > MAX_BOUNDS
+            || candidate.generic_context(db) != generic_context
+            || candidate.materialization_kind(db).is_some()
+            || candidate.types(db) != specialization
+        {
+            return false;
+        }
+
+        // Require one simple invariant parameter, so the expected element type
+        // supplies both its upper and lower bounds in the contextual solve.
+        let Ok(parameter) = generic_context.variables(db).exactly_one() else {
+            return false;
+        };
+        if parameter.variance(db) != TypeVarVariance::Invariant
+            || !parameter.typevar(db).is_simple(db)
+        {
+            return false;
+        }
+
+        // Require a simple callable or tuple as the expected element type,
+        // or a small union of such types.
+        let alternatives = match expected {
+            Type::Union(union) => union.elements(db),
+            _ => specialization,
+        };
+        if alternatives.len() > MAX_BOUNDS
+            || !alternatives
+                .iter()
+                .all(|&ty| self.is_simple_collection_bound(ty))
+        {
+            return false;
+        }
+
+        // Check that every element is still incompatible after promotion. When
+        // the retry unions these simple bounds, dropping redundant members still
+        // leaves an incompatible bound.
+        elts.iter().zip(inferred_elts).all(|(exprs, types)| {
+            let (Some(expr), Some(ty)) = (exprs[0], types[0]) else {
+                return false;
+            };
+            // A starred expression contributes the types of the unpacked elements.
+            if expr.is_starred_expr() {
+                return false;
+            }
+            let promoted = ty.promote(db, env);
+            self.is_simple_collection_bound(promoted)
+                && (promoted == ty || !promoted.is_assignable_to(db, env, *expected))
+        })
+    }
+
+    /// Returns whether the bound is a callable or tuple without nested types that
+    /// require expansion, substitution or union simplification.
+    fn is_simple_collection_bound(&self, ty: Type<'db>) -> bool {
+        let is_tuple = matches!(ty, Type::NominalInstance(instance) if instance.is_exact_tuple());
+        if !ty.is_callable_type() && !is_tuple {
+            return false;
+        }
+        !any_over_type(self.db(), self.program_environment(), ty, false, |ty| {
+            matches!(
+                ty,
+                Type::TypeVar(_)
+                    | Type::TypeAlias(_)
+                    | Type::Recursive(_)
+                    | Type::Divergent(_)
+                    | Type::Union(_)
+                    | Type::Intersection(_)
+            )
+        })
+    }
+
     /// Infer the type of the `iter` expression of the first comprehension.
     fn infer_first_comprehension_iter(&mut self, comprehensions: &[ast::Comprehension]) {
         let mut comprehensions_iter = comprehensions.iter();
@@ -9186,7 +9308,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         scope: ScopeId<'db>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
-        self.infer_collection_with_union_context(tcx, |builder, narrowed_tcx| {
+        self.infer_collection_with_union_context(tcx, |builder, narrowed_tcx, candidate| {
             let inference = infer_scope_types(builder.db(), scope, narrowed_tcx);
             builder.extend_scope(inference);
 
@@ -9196,6 +9318,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &[elements],
                 &mut |_builder, (_, elt, _)| inference.expression_type(elt),
                 narrowed_tcx,
+                candidate,
             )
         })
     }
