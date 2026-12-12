@@ -4990,7 +4990,7 @@ impl<'db> CallableBinding<'db> {
                     })
         };
 
-        let matching_overload_slots = matching_overload_indexes
+        let mut matching_overload_slots = matching_overload_indexes
             .iter()
             .map(|&index| {
                 let overload = &self.overloads[index];
@@ -5022,6 +5022,41 @@ impl<'db> CallableBinding<'db> {
                 (index, slots)
             })
             .collect::<Vec<_>>();
+
+        // Captured parameter lists have no return types to disambiguate. If a known
+        // signature covers the forwarded arguments, a top signature's placeholder
+        // object parameters must not shadow it. Use each signature's own slots because
+        // an unpacked argument can bind to different numbers of parameters.
+        if matching_overload_indexes
+            .iter()
+            .all(|&index| self.overloads[index].signature.is_paramspec_value())
+            && matching_overload_slots
+                .iter()
+                .any(|(index, _)| self.overloads[*index].signature.parameters().is_top())
+            && matching_overload_slots.iter().any(|(index, slots)| {
+                let overload = &self.overloads[*index];
+                overload.errors.is_empty()
+                    && slots.iter().all(|slot| {
+                        slot.variadic_argument
+                            .unwrap_or(slot.argument)
+                            .top_materialization(db, env)
+                            .is_assignable_to(db, env, slot.parameter)
+                    })
+            })
+        {
+            matching_overload_slots.retain(|(index, _)| {
+                let overload = &mut self.overloads[*index];
+                if overload.signature.parameters().is_top() {
+                    overload.mark_as_unmatched_overload();
+                    false
+                } else {
+                    true
+                }
+            });
+            if matching_overload_slots.len() == 1 {
+                return;
+            }
+        }
 
         let max_slot_count = matching_overload_slots
             .iter()
@@ -5068,7 +5103,7 @@ impl<'db> CallableBinding<'db> {
             .collect::<Box<[_]>>();
         let prefix_len =
             OverloadFilter::new(db, env.program(db), candidates).covering_prefix_len(db);
-        for &index in &matching_overload_indexes[prefix_len..] {
+        for &(index, _) in &matching_overload_slots[prefix_len..] {
             self.overloads[index].mark_as_unmatched_overload();
         }
 
@@ -9125,6 +9160,9 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
 
             self.errors
                 .extend(binding.errors.iter().cloned().map(|mut error| {
+                    if let BindingError::CalledTopCallable(callable) = error {
+                        return BindingError::UnknownParamSpecSignature(callable);
+                    }
                     if let BindingError::InvalidArgumentType {
                         parameter,
                         argument_index,
@@ -9185,11 +9223,16 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                         extend_errors(binding);
                     }
                     (Some(_), Some(_)) => {
+                        // A semantic error can come from any matching overload. A discarded
+                        // overload may have unrelated argument errors or never have been checked.
                         if !matches!(
                             callable_binding.overload_call_result,
                             Some(OverloadCallResult::ArgumentTypeExpansion(_))
-                        ) {
-                            extend_errors(&callable_binding.overloads()[0]);
+                        ) && let Some((_, binding)) = callable_binding
+                            .matching_overloads()
+                            .find(|(_, overload)| !overload.errors.is_empty())
+                        {
+                            extend_errors(binding);
                         }
                     }
                 }
@@ -11637,6 +11680,9 @@ pub(crate) enum BindingError<'db> {
     /// represents the infinite union of all callables. While such types *are* callable (they pass
     /// `callable()`), any specific call should fail because we don't know the actual signature.
     CalledTopCallable(Type<'db>),
+    /// The forwarded arguments cannot be checked against a captured top parameter list.
+    /// This rules out the forwarding overload so that another overload can accept the call.
+    UnknownParamSpecSignature(Type<'db>),
     /// The `@dataclass` decorator was applied to an invalid target.
     InvalidDataclassApplication(InvalidDataclassTarget),
     /// The stdlib `dataclass` decorator factory was called with incompatible arguments.
@@ -11740,6 +11786,7 @@ impl BindingError<'_> {
             }
 
             BindingError::CalledTopCallable(..)
+            | BindingError::UnknownParamSpecSignature(..)
             | BindingError::InternalCallError(..)
             | BindingError::InvalidDataclassApplication(..)
             | BindingError::InvalidDataclassArgument(..)
@@ -11856,6 +11903,7 @@ impl<'db> BindingError<'db> {
 
             // Matching errors: the overload doesn't apply to these arguments
             Self::InvalidArgumentType { .. }
+            | Self::UnknownParamSpecSignature(_)
             | Self::InvalidKeyType { .. }
             | Self::MissingArguments { .. }
             | Self::UnknownArgument { .. }
@@ -12470,7 +12518,7 @@ impl<'db> BindingError<'db> {
 
             Self::UnmatchedOverload => {}
 
-            Self::CalledTopCallable(callable_ty) => {
+            Self::CalledTopCallable(callable_ty) | Self::UnknownParamSpecSignature(callable_ty) => {
                 let range = context.get_range(node, None);
                 if let Some(builder) =
                     context.report_lint(&CALL_TO_FUNCTION_WITH_UNKNOWN_SIGNATURE, range)
