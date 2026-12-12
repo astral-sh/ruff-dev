@@ -1,0 +1,26 @@
+--- corpus_fasync/django.4.fbase	2026-12-12 03:44:42.798459051 +0000
++++ corpus_fasync/django.4.fasync	2026-12-12 03:44:32.530611353 +0000
+@@ -12715,7 +12715,7 @@
+ 422 |         obj._filtered_relations = self._filtered_relations.copy()
+     |         ^^^^^^^^^^^^^^^^^^^^^^^
+ 
+-error[invalid-assignment]: Object of type `tuple[Divergent | Divergent, ...]` is not assignable to attribute `select` of type `tuple[()]`
++error[invalid-assignment]: Object of type `tuple[Divergent | Unknown, ...]` is not assignable to attribute `select` of type `tuple[()]`
+    --> django/db/models/sql/query.py:996:9
+     |
+ 996 |         self.select = tuple([col.relabeled_clone(change_map) for col in self.select])
+@@ -12759,12 +12759,12 @@
+ 1975 |             final_transformer.has_transforms = True
+      |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ 
+-error[invalid-assignment]: Object of type `tuple[*tuple[Divergent, ...], Unknown] | tuple[*tuple[Divergent, ...], Unknown]` is not assignable to attribute `select` of type `tuple[()]`
++error[invalid-assignment]: Object of type `tuple[*tuple[Divergent, ...], Unknown] | tuple[*tuple[Unknown, ...], Unknown]` is not assignable to attribute `select` of type `tuple[()]`
+     --> django/db/models/sql/query.py:2255:9
+      |
+ 2255 |         self.select += (col,)
+      |         ^^^^^^^^^^^
+-info: element `tuple[*tuple[Divergent, ...], Unknown]` of union `tuple[*tuple[Divergent, ...], Unknown] | tuple[*tuple[Divergent, ...], Unknown]` is not assignable to `tuple[()]`
++info: element `tuple[*tuple[Divergent, ...], Unknown]` of union `tuple[*tuple[Divergent, ...], Unknown] | tuple[*tuple[Unknown, ...], Unknown]` is not assignable to `tuple[()]`
+ 
+ error[invalid-assignment]: Object of type `tuple[*tuple[Unknown, ...], Unknown]` is not assignable to attribute `values_select` of type `tuple[()]`
+     --> django/db/models/sql/query.py:2256:9

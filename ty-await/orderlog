@@ -1,0 +1,16 @@
+error[missing-union-attribute]: Attribute `model` is not defined on `list[Divergent | Unknown]` in union `list[Divergent | Unknown] | Unknown`
+ --> mini.py:9:5
+  |
+9 |     c.x.model
+  |     ^^^^^^^^^
+
+Found 1 diagnostic
+error[missing-union-attribute]: Attribute `model` is not defined on `list[Divergent]` in union `list[Divergent] | Unknown`
+ --> mini.py:2:5
+  |
+2 |     c.x.model
+  |     ^^^^^^^^^
+
+Found 1 diagnostic
+target 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a ref 1d34fb6825c74f8ee89f4a5f6b62b98ec9636b84a4b68df8cb7b72d141344c9a
+4 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a

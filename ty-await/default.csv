@@ -1,0 +1,107 @@
+project,threads,files,exit,file_match,exit_match,output_match,base_peak_KiB,candidate_peak_KiB,delta_KiB,delta_percent,predicted_first_four_zero_based_ranks
+boto3,4,39,1,True,True,True,63388,63024,-364,-0.5742,"[0, 1, 2, 3]"
+wheel,4,15,1,True,True,True,58296,57516,-780,-1.338,"[0, 1, 2, 3]"
+httpcore,4,31,1,True,True,True,59512,59104,-408,-0.6856,"[0, 3, 7, 8]"
+httpx,4,23,1,True,True,True,70220,69716,-504,-0.7177,"[0, 5, 7, 15]"
+requests,4,19,1,True,True,True,67692,67532,-160,-0.2364,"[0, 1, 2, 3]"
+flask,4,24,1,True,True,True,87680,87776,96,0.1095,"[0, 1, 2, 3]"
+markitdown,4,44,1,True,True,True,73804,73820,16,0.0217,"[0, 1, 2, 3]"
+aiohttp,4,52,1,True,True,True,112124,112412,288,0.2569,"[0, 3, 11, 12]"
+starlette,4,71,1,True,True,True,87104,87392,288,0.3306,"[0, 1, 5, 6]"
+urllib3,4,83,1,True,True,True,113992,113936,-56,-0.0491,"[0, 8, 14, 1]"
+uvicorn,4,45,1,True,True,True,70716,69912,-804,-1.1369,"[0, 2, 8, 9]"
+pytest,4,246,1,True,True,True,172592,172648,56,0.0324,"[0, 1, 2, 3]"
+luigi,4,102,1,True,True,True,104536,104612,76,0.0727,"[0, 1, 2, 3]"
+fastapi,4,54,1,True,True,True,101404,104864,3460,3.4121,"[0, 3, 8, 13]"
+jinja,4,60,1,True,True,True,89608,90068,460,0.5133,"[0, 2, 6, 12]"
+setuptools,4,333,1,True,True,True,183236,183048,-188,-0.1026,"[0, 1, 2, 3]"
+cryptography,4,228,1,True,True,True,122324,123172,848,0.6932,"[0, 1, 2, 3]"
+rich,4,100,1,True,True,True,91832,92476,644,0.7013,"[0, 1, 2, 3]"
+typer,4,34,0,True,True,True,82880,81916,-964,-1.1631,"[0, 1, 2, 3]"
+botocore,4,77,1,True,True,True,104348,103876,-472,-0.4523,"[0, 1, 2, 3]"
+langchain,4,1522,1,True,True,True,223996,223724,-272,-0.1214,"[0, 3, 8, 12]"
+pydantic,4,106,1,True,True,True,134816,136160,1344,0.9969,"[0, 1, 2, 3]"
+black,4,43,1,True,True,True,107032,105320,-1712,-1.5995,"[0, 1, 2, 3]"
+sentry-python,4,202,1,True,True,True,115576,114264,-1312,-1.1352,"[0, 3, 6, 11]"
+celery,4,161,1,True,True,True,137856,137812,-44,-0.0319,"[0, 1, 2, 3]"
+trio,4,144,1,True,True,True,131340,131376,36,0.0274,"[0, 1, 4, 12]"
+scrapy,4,546,1,True,True,True,202768,202816,48,0.0237,"[0, 2, 6, 12]"
+streamlit,4,447,1,True,True,True,203480,203684,204,0.1003,"[0, 11, 1, 2]"
+gradio,4,144,1,True,True,True,256508,255640,-868,-0.3384,"[0, 1, 5, 10]"
+manim,4,191,1,True,True,True,232592,232292,-300,-0.129,"[0, 1, 2, 3]"
+openai-python,4,2285,1,True,True,True,278988,278692,-296,-0.1061,"[0, 10, 13, 15]"
+django,4,909,1,True,True,False,271468,271596,128,0.0472,"[0, 1, 4, 13]"
+ansible,4,591,1,True,True,True,257380,258880,1500,0.5828,"[0, 1, 2, 3]"
+networkx,4,585,1,True,True,True,254244,254852,608,0.2391,"[0, 1, 2, 3]"
+sqlalchemy,4,258,1,True,True,True,343808,343796,-12,-0.0035,"[0, 1, 2, 3]"
+yt-dlp,4,1044,1,True,True,True,333324,334236,912,0.2736,"[0, 1, 2, 3]"
+langflow,4,1151,1,True,True,True,420860,420276,-584,-0.1388,"[0, 4, 9, 15]"
+open-webui,4,359,1,True,True,True,370020,370848,828,0.2238,"[0, 8, 11, 15]"
+matplotlib,4,343,1,True,True,True,430672,430412,-260,-0.0604,"[0, 1, 2, 3]"
+airflow,4,759,1,True,True,True,489624,488852,-772,-0.1577,"[0, 11, 13, 1]"
+dask,4,362,1,True,True,True,517316,516512,-804,-0.1554,"[0, 1, 2, 3]"
+prefect,4,1303,1,True,True,True,634272,633832,-440,-0.0694,"[0, 5, 8, 15]"
+salt,4,997,1,True,True,True,600748,600164,-584,-0.0972,"[0, 5, 13, 1]"
+scikit-learn,4,678,1,True,True,True,531484,531620,136,0.0256,"[0, 1, 2, 3]"
+ComfyUI,4,1091,1,True,True,True,831052,828776,-2276,-0.2739,"[0, 6, 9, 11]"
+pandas,4,1480,1,True,True,True,798400,797356,-1044,-0.1308,"[0, 1, 2, 3]"
+sympy,4,1574,1,True,True,True,923572,923368,-204,-0.0221,"[0, 1, 2, 3]"
+scipy,4,834,1,True,True,True,758532,755836,-2696,-0.3554,"[0, 1, 2, 3]"
+transformers,4,3356,1,True,True,True,1457712,1461640,3928,0.2695,"[0, 1, 2, 3]"
+tensorflow,4,2462,1,True,True,True,1130756,1130248,-508,-0.0449,"[0, 1, 2, 3]"
+core,4,7725,1,True,True,True,1247368,1247576,208,0.0167,"[0, 3, 8, 13]"
+ray,4,4395,1,True,True,True,1826784,1827156,372,0.0204,"[0, 9, 15, 1]"
+numpy,4,709,1,True,True,True,1513184,1512820,-364,-0.0241,"[0, 1, 2, 3]"
+openai-python,1,2285,1,True,True,True,268052,267748,-304,-0.1134,
+flask,1,24,1,True,True,True,81484,81604,120,0.1473,
+aiohttp,1,52,1,True,True,True,106088,105868,-220,-0.2074,
+typer,1,34,0,True,True,True,77820,78100,280,0.3598,
+ansible,1,591,1,True,True,True,251784,251640,-144,-0.0572,
+cryptography,1,228,1,True,True,True,118928,119224,296,0.2489,
+black,1,43,1,True,True,True,99528,100052,524,0.5265,
+streamlit,1,447,1,True,True,True,191876,192340,464,0.2418,
+fastapi,1,54,1,True,True,True,96404,96788,384,0.3983,
+gradio,1,144,1,True,True,True,251640,250668,-972,-0.3863,
+sympy,1,1574,1,True,True,True,906068,906744,676,0.0746,
+manim,1,191,1,True,True,True,217828,217800,-28,-0.0129,
+boto3,1,39,1,True,True,True,58164,58128,-36,-0.0619,
+ComfyUI,1,1091,1,True,True,True,820720,820872,152,0.0185,
+setuptools,1,333,1,True,True,True,177460,177820,360,0.2029,
+sentry-python,1,202,1,True,True,True,109948,109916,-32,-0.0291,
+uvicorn,1,45,1,True,True,True,63988,64776,788,1.2315,
+scipy,1,834,1,True,True,True,749804,749856,52,0.0069,
+langchain,1,1522,1,True,True,True,218700,218664,-36,-0.0165,
+sqlalchemy,1,258,1,True,True,True,330724,330624,-100,-0.0302,
+salt,1,997,1,True,True,True,593204,593060,-144,-0.0243,
+dask,1,362,1,True,True,True,509132,509056,-76,-0.0149,
+pytest,1,246,1,True,True,True,166888,166864,-24,-0.0144,
+luigi,1,102,1,True,True,True,98744,99156,412,0.4172,
+pandas,1,1480,1,True,True,True,784144,784788,644,0.0821,
+jinja,1,60,1,True,True,True,84264,84028,-236,-0.2801,
+scikit-learn,1,678,1,True,True,True,524884,524196,-688,-0.1311,
+wheel,1,15,1,True,True,True,53372,53352,-20,-0.0375,
+httpcore,1,31,1,True,True,True,52896,53476,580,1.0965,
+celery,1,161,1,True,True,True,131688,131876,188,0.1428,
+yt-dlp,1,1044,1,True,True,True,316920,316968,48,0.0151,
+matplotlib,1,343,1,True,True,True,423824,424204,380,0.0897,
+urllib3,1,83,1,True,True,True,108092,108220,128,0.1184,
+trio,1,144,1,True,True,True,126452,126604,152,0.1202,
+transformers,1,3356,1,True,True,True,1440812,1441436,624,0.0433,
+pydantic,1,106,1,True,True,True,128668,128612,-56,-0.0435,
+airflow,1,759,1,True,True,True,481964,482108,144,0.0299,
+requests,1,19,1,True,True,True,62268,61920,-348,-0.5589,
+django,1,909,1,True,True,True,262396,262700,304,0.1159,
+langflow,1,1151,1,True,True,True,414456,414520,64,0.0154,
+scrapy,1,546,1,True,True,True,197612,198320,708,0.3583,
+networkx,1,585,1,True,True,True,247664,247012,-652,-0.2633,
+rich,1,100,1,True,True,True,86172,86180,8,0.0093,
+botocore,1,77,1,True,True,True,98768,98852,84,0.085,
+numpy,1,709,1,True,True,True,1505144,1505056,-88,-0.0058,
+tensorflow,1,2462,1,True,True,True,1114864,1114924,60,0.0054,
+core,1,7725,1,True,True,True,1235648,1235756,108,0.0087,
+ray,1,4395,1,True,True,True,1805420,1805636,216,0.012,
+open-webui,1,359,1,True,True,True,364760,365020,260,0.0713,
+prefect,1,1303,1,True,True,True,630528,630400,-128,-0.0203,
+httpx,1,23,1,True,True,True,64808,64892,84,0.1296,
+markitdown,1,44,1,True,True,True,66088,66108,20,0.0303,
+starlette,1,71,1,True,True,True,81492,82012,520,0.6381,

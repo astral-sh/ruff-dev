@@ -1,0 +1,5 @@
+set -e
+cd /tmp
+CHECK_THREADS=4 python auditF.py fasync > default4
+mkdir -p default1
+python -c "import json;print(*reversed(json.load(open('audit-order.json'))))" | CHECK_THREADS=1 xargs -P4 -n1 sh -c 'python auditF.py fasync "$0" > default1/"$0"'

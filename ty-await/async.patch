@@ -1,0 +1,34 @@
+diff --git a/crates/ty_project/src/lib.rs b/crates/ty_project/src/lib.rs
+index 7d9dc80751..c18e839ad1 100644
+--- a/crates/ty_project/src/lib.rs
++++ b/crates/ty_project/src/lib.rs
+@@ -1167,6 +1167,29 @@ impl<'a> ProjectFiles<'a> {
+             std::cmp::Reverse(bytes)
+         });
+ 
++        // Await expressions can involve both call inference and checking the await
++        // protocol. Start await-heavy files alongside the largest file.
++        let workers = rayon::current_num_threads().min(8);
++        if files.len() > workers {
++            let end = files.len().min(4 * workers);
++            let mut ranked: Vec<_> = (1..end)
++                .filter(|&i| !ruff_db::source::is_notebook(db, files[i]))
++                .map(|i| {
++                    let text = ruff_db::source::source_text(db, files[i]);
++                    let text = text.as_str();
++                    let end = text.floor_char_boundary(text.len().min(32 * 1024));
++                    (std::cmp::Reverse(text[..end].matches("await ").count()), i)
++                })
++                .collect();
++            ranked.sort_unstable();
++            ranked.truncate(workers - 1);
++            ranked.retain(|(std::cmp::Reverse(count), _)| *count > 0);
++            ranked.sort_unstable_by_key(|(_, i)| *i);
++            for (next, (_, i)) in ranked.into_iter().enumerate() {
++                files[next + 1..=i].rotate_right(1);
++            }
++        }
++
+         rayon::iter::Either::Right(parallel::schedule_in_order(files))
+     }
+ 

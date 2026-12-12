@@ -1,0 +1,17 @@
+1 error[invalid-assignment]: Object of type `tuple[Divergent | Divergent, ...]` is not assignable to attribute `select` of type `tuple[()]`
+1 error[invalid-assignment]: Object of type `tuple[*tuple[Divergent, ...], Unknown] | tuple[*tuple[Divergent, ...], Unknown]` is not assignable to attribute `select` of type `tuple[()]`
+-1 error[invalid-assignment]: Object of type `tuple[Divergent | Unknown, ...]` is not assignable to attribute `select` of type `tuple[()]`
+-1 error[invalid-assignment]: Object of type `tuple[*tuple[Divergent, ...], Unknown] | tuple[*tuple[Unknown, ...], Unknown]` is not assignable to attribute `select` of type `tuple[()]`
+4 0 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 1 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 2 1 5452745f9a0e52f44ceae20821de2116c677852041f06a7f0a69a42173193b6e
+4 3 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 4 1 1d34fb6825c74f8ee89f4a5f6b62b98ec9636b84a4b68df8cb7b72d141344c9a
+4 5 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 6 1 5452745f9a0e52f44ceae20821de2116c677852041f06a7f0a69a42173193b6e
+4 7 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 8 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 9 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 10 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 11 1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a
+4 12 1 79af53f963ed0581517d13e2cdf8ed940a353a90800f7aa7517e738b4a058988

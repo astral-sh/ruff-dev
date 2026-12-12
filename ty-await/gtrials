@@ -1,0 +1,11 @@
+set -e
+cd /tmp
+python fbench.py verify fg fastapi >fgv
+for i in 1 2;do
+ grep "^cpu " /proc/stat >>/tmp/tripCPU
+ taskset -c 1-4 python trip.py 4 160 >trip4.$i
+ taskset -c 1 python trip.py 1 12 >trip1.$i
+ grep "^cpu " /proc/stat >>/tmp/tripCPU
+done
+python tripSummary.py
+python table.py {g,async}-trip[14].[12] >trip.csv
