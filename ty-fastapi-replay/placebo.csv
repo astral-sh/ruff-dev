@@ -1,0 +1,5 @@
+metric,estimate,lower,upper
+bundled_pct,6.7554,4.7535,8.5203
+placebo_pct,0.178,-4.0507,4.5276
+difference_pp,6.5774,1.5191,11.3161
+worker_difference_cores,0.1188,0.0865,0.1509
