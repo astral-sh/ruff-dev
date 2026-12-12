@@ -217,6 +217,92 @@ fn shared_paths_are_selected_independently_in_each_builder() {
 }
 
 #[test]
+fn shared_paths_register_constraints_in_local_order() {
+    let db = &setup_db();
+    let env = db.program_environment();
+    let int = known_instance(db, KnownClass::Int);
+    let str = known_instance(db, KnownClass::Str);
+    let t = create_typevar(db, "T").map_bound_or_constraints(db, |_| {
+        Some(TypeVarBoundOrConstraints::Constraints(
+            TypeVarConstraints::new(db, [int, str].as_slice()),
+        ))
+    });
+    let inferable = TypeVarSet::from_typevars(db, [t]);
+    let solve = |budget| {
+        let builder = ConstraintSetBuilder::new();
+        let set = exact(db, builder.unlimited(), t, int);
+        let result = set.solutions_with(
+            db,
+            &env,
+            inferable,
+            budget,
+            ReportDiagnostics::Yes,
+            |_, _| PathBoundSolution::Solved(int),
+        );
+        assert!(matches!(result, Ok(Solutions::Constrained(_))));
+        builder.storage.borrow().constraints.local.clone()
+    };
+
+    // Local validation interns the declared choices in addition to the inferred equality.
+    // Their IDs determine the order of constraints added for later arguments.
+    let local = solve(SolutionBudget {
+        paths: 2,
+        ..SolutionBudget::default()
+    });
+    assert!(local.len() > 1);
+
+    // Both the first shared solve and a cache hit must populate their own builder.
+    assert_eq!(solve(SolutionBudget::default()), local);
+    assert_eq!(solve(SolutionBudget::default()), local);
+}
+
+#[test]
+fn shared_paths_preserve_source_order_during_validation() {
+    let db = &setup_db();
+    let env = db.program_environment();
+    let int = known_instance(db, KnownClass::Int);
+    let str = known_instance(db, KnownClass::Str);
+    let u = create_typevar(db, "U").map_bound_or_constraints(db, |_| {
+        Some(TypeVarBoundOrConstraints::Constraints(
+            TypeVarConstraints::new(db, [int, str].as_slice()),
+        ))
+    });
+    let t = create_typevar(db, "T").map_bound_or_constraints(db, |_| {
+        Some(TypeVarBoundOrConstraints::UpperBound(Type::TypeVar(u)))
+    });
+    let builder = ConstraintSetBuilder::new();
+    let build = builder.unlimited();
+
+    // Absorption removes the first U = int atom from the diagram. Checking T's
+    // upper bound later reintroduces U and its declared choices.
+    let earlier = exact_with_provenance(db, build, ConstraintProvenance::VALIDITY, u, int);
+    let later = binary_choice(db, build, t, [str, int]);
+    let set = earlier.or(db, build, || later).and(db, build, || later);
+    let inferable = TypeVarSet::from_typevars(db, [t, u]);
+    let solve = |paths| {
+        set.solutions_with(
+            db,
+            &env,
+            inferable,
+            SolutionBudget {
+                paths,
+                ..SolutionBudget::default()
+            },
+            ReportDiagnostics::Yes,
+            |_, bound| CandidateSolutions::default_solve(db, &env, &builder, bound),
+        )
+    };
+
+    // A custom path budget forces local collection. Both budgets allow both paths.
+    let shared = solve(SolutionBudget::default().paths);
+    assert!(matches!(
+        &shared,
+        Ok(Solutions::Constrained(SolutionPaths::Complete(paths))) if paths.len() == 2
+    ));
+    assert_eq!(shared, solve(2));
+}
+
+#[test]
 fn shared_path_limit_preserves_the_full_local_solution() {
     let db = &setup_db();
     let env = db.program_environment();

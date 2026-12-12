@@ -25,11 +25,31 @@ impl OwnedConstraintSetBuilder {
         root: InteriorNode,
         source_order: SourceOrderId,
     ) -> OwnedConstraintSet<'db> {
+        let live_support = storage.node_support(root.node()).cloned();
+        Self::build_with_support(storage, root, source_order, live_support)
+    }
+
+    /// Preserve the first occurrence of every source constraint for solution selection.
+    /// Validation can reintroduce a constraint on a variable absent from the reduced BDD.
+    pub(super) fn build_for_projection<'db>(
+        storage: &ConstraintSetStorage<'db>,
+        root: InteriorNode,
+        source_order: SourceOrderId,
+    ) -> OwnedConstraintSet<'db> {
+        Self::build_with_support(storage, root, source_order, None)
+    }
+
+    fn build_with_support<'db>(
+        storage: &ConstraintSetStorage<'db>,
+        root: InteriorNode,
+        source_order: SourceOrderId,
+        live_support: Option<Support>,
+    ) -> OwnedConstraintSet<'db> {
         let mut builder = Self {
             used_nodes: RankBitBox::bits_with_capacity(storage.nodes.local.len()),
             used_constraints: RankBitBox::bits_with_capacity(storage.constraints.local.len()),
             used_supports: RankBitBox::bits_with_capacity(storage.supports.len()),
-            live_support: storage.node_support(root.node()).cloned(),
+            live_support,
             source_orders: IndexVec::default(),
         };
         builder.mark_node_used(storage, root.node());

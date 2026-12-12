@@ -3,7 +3,7 @@
 use rustc_hash::FxHashSet;
 
 use super::{
-    CandidateSearch, CandidateSolutions, CandidateTypeVarSolution, ConstraintSet,
+    CandidateSearch, CandidateSolutions, CandidateTypeVarSolution, Constraint, ConstraintSet,
     ConstructionBudget, PathBoundSolution, ReportDiagnostics, SolutionCache, SolutionContext,
     Solutions, TypeVarSolution, UnspecializedTypeVarPolicy,
 };
@@ -34,7 +34,7 @@ impl<'db> ProjectionKey<'db> {
         db: &'db dyn Db,
         builder: &super::ConstraintSetBuilder<'db>,
         construction: &ConstructionBudget,
-    ) -> Option<&'db CandidateSolutions<'db>> {
+    ) -> Option<&'db SharedCandidates<'db>> {
         const MAX_ARENA: usize = 256;
         // A shared solve must not bypass a caller's construction or traversal limits.
         if !matches!(construction, ConstructionBudget::Unlimited)
@@ -60,10 +60,21 @@ impl<'db> ProjectionKey<'db> {
         }
         // Local node IDs alone cannot identify the same solve across builders. Freezing
         // retains the reachable constraints, their source order and the typevar registry.
-        let set = super::OwnedConstraintSetBuilder::build(&storage, root, self.source_order?);
+        let set = super::OwnedConstraintSetBuilder::build_for_projection(
+            &storage,
+            root,
+            self.source_order?,
+        );
         drop(storage);
         shared_candidates(db, self.program, set, self.inferable, self.diagnostics).as_ref()
     }
+}
+
+/// The candidate paths and the constraints interned while collecting them, in insertion order.
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct SharedCandidates<'db> {
+    candidates: CandidateSolutions<'db>,
+    constraints: Box<[Constraint<'db>]>,
 }
 
 /// Collect raw paths in isolation so callers with the same owned diagram can reuse them.
@@ -80,7 +91,7 @@ fn shared_candidates<'db>(
     set: super::OwnedConstraintSet<'db>,
     inferable: TypeVarSet<'db>,
     diagnostics: ReportDiagnostics,
-) -> Option<CandidateSolutions<'db>> {
+) -> Option<SharedCandidates<'db>> {
     const MAX_SHARED_BYTES: usize = 4096;
 
     set.query(|builder, when| {
@@ -121,12 +132,18 @@ fn shared_candidates<'db>(
         // during collection, e.g. `U` in a `Self` bound of `Box[U]`. The caller must register
         // them too, since the first instance registered for each typevar determines the
         // bounds used for later arguments.
-        if !builder.storage.borrow().typevars.is_empty() {
+        let mut storage = builder.storage.borrow_mut();
+        if !storage.typevars.is_empty() {
             return None;
         }
 
-        // Bounds and diagnostics can allocate additional storage beyond the estimate.
-        (get_size2::GetSize::get_heap_size(&candidates) <= MAX_SHARED_BYTES).then_some(candidates)
+        // Only the newly interned constraints live in the local arena. Include them
+        // alongside the bounds and diagnostics in the size limit for a shared result.
+        let shared = SharedCandidates {
+            candidates,
+            constraints: std::mem::take(&mut storage.constraints.local.raw).into_boxed_slice(),
+        };
+        (get_size2::GetSize::get_heap_size(&shared) <= MAX_SHARED_BYTES).then_some(shared)
     })
 }
 
@@ -395,7 +412,15 @@ impl<'db> ConstraintSet<'db, '_> {
             Some(previous) if previous.0 == key => previous,
             _ => {
                 let candidates = match key.shared_candidates(db, diagram.builder, construction) {
-                    Some(paths) => paths.clone(),
+                    Some(shared) => {
+                        // Constraint IDs determine the BDD variable order for later arguments.
+                        // Give this builder the same registrations as a local collection.
+                        let mut storage = diagram.builder.storage.borrow_mut();
+                        for constraint in &shared.constraints {
+                            storage.intern_constraint(db, env, constraint.clone());
+                        }
+                        shared.candidates.clone()
+                    }
                     None => collect()?,
                 };
                 Box::new((key, candidates))
