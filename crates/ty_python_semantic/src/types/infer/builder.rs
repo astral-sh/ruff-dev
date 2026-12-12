@@ -5501,11 +5501,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if element_types.is_empty() {
             None
         } else {
-            Some(UnionType::from_elements(
-                db,
-                env,
-                element_types.iter().copied(),
-            ))
+            Some(UnionType::from_elements(db, env, element_types))
         }
     }
 
