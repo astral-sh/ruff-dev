@@ -1,5 +1,7 @@
 # Independent audit of scheduling by bundled imports
 
+A [longer independent Black replay](BLACK.md) found four-thread slowdowns of 0.86% and 1.54% across two fresh batches of 128 pairs. The initial 17% slowdown reported below did not repeat.
+
 Full checks of all 53 frozen projects covered 40,436 files at each of one and four threads. [Peak RSS in KiB](bundled.csv) gives uninstrumented medians per project, absolute and relative changes and pair counts. The largest observed increase after repeats was 1.50% (1,098 KiB) at four threads on markitdown. All checked path multisets, statuses and native stderr matched. All stdout matched directly except [Django at four threads](exceptions.md). Both candidate variants there exactly reproduced on four-thread main. Django has 909 files and this patch skips projects with over 64. A post-check type probe at four threads matched all 320,405 expression records in all 13 potentially affected projects (483 files). Type display can hide some internal distinctions. Repository tests in ty_project passed on both main (90) and the patch (91). The reference binary from the prepared runner matched a fresh main rebuild byte for byte.
 
 ## Timing
