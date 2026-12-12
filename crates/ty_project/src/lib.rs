@@ -1167,6 +1167,14 @@ impl<'a> ProjectFiles<'a> {
             std::cmp::Reverse(bytes)
         });
 
+        prioritize_definitions(&mut files, rayon::current_num_threads(), |&file| {
+            if ruff_db::source::is_notebook(db, file) {
+                return 0;
+            }
+            let text = ruff_db::source::source_text(db, file);
+            module_definitions(text.as_str())
+        });
+
         rayon::iter::Either::Right(parallel::schedule_in_order(files))
     }
 
@@ -1480,4 +1488,51 @@ mod tests {
 
         Ok(())
     }
+}
+
+// Other files may need the types of module-level bindings. Start files with
+// many such bindings alongside the largest file to overlap that work.
+fn prioritize_definitions<T>(files: &mut [T], workers: usize, score: impl Fn(&T) -> usize) {
+    let slots = workers.min(8);
+    if slots < 2 || files.len() <= workers {
+        return;
+    }
+
+    let count = files.len().min(4 * slots);
+    let mut scores: Vec<_> = files[1..count].iter().map(score).collect();
+    for slot in 0..slots - 1 {
+        // Prefer larger files on ties. Keep the rest in size order.
+        let best = (slot..scores.len())
+            .rev()
+            .max_by_key(|&i| scores[i])
+            .unwrap();
+        scores[slot..=best].rotate_right(1);
+        files[slot + 1..=best + 1].rotate_right(1);
+    }
+}
+
+// Approximate classes and assignments without parsing. False positives
+// (for instance, lines in a multiline string) can only affect scheduling.
+fn module_definitions(text: &str) -> usize {
+    text[..text.floor_char_boundary(text.len().min(32768))]
+        .lines()
+        .filter(|line| {
+            if line.starts_with("class ") || line.starts_with("type ") {
+                return true;
+            }
+            let rest = line.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            rest.len() < line.len() && rest.trim_start().starts_with(['=', ':'])
+        })
+        .count()
+}
+
+#[test]
+fn schedule_module_definitions() {
+    assert_eq!(
+        module_definitions("class A:\n    field = 1\nx: A\n_T = 2\nimport m"),
+        3
+    );
+    let mut files = [0, 1, 5, 2, 5, 4];
+    prioritize_definitions(&mut files, 3, |n| *n);
+    assert_eq!(files, [0, 5, 5, 1, 2, 4]);
 }
