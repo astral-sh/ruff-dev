@@ -1,8 +1,8 @@
-# Starting expensive FastAPI files earlier
+# Starting expensive files earlier
 
 This is supporting evidence for the draft that prioritizes files with many occurrences of `await `. It also records an alternative that prioritizes repeated local assignments. Both methods start FastAPI’s `dependencies/utils.py` and `telemetry/_asgi.py` alongside `routing.py`. The alternative favors `applications.py` over `telemetry/_runtime.py`. An independent review found that 19 of the 23 apparent repeated assignments in `applications.py` were in examples in docstrings. Excluding these would give the same first four files as the simpler await heuristic. The alternative also needs a hash set and inspects more source. I recommend only the await proposal.
 
-## Results
+## FastAPI results
 
 Results compare each patch separately with unmodified astral-sh/ruff at aa767877ceec82cce3b8359929443b0496303934. The runner is a shared Linux VM, Xeon Platinum 8573C, CPU quota of four. Rust 1.100.0 locked release with LTO off, no allocator changes. Scores are for the full [FastAPI](https://github.com/fastapi/fastapi) workload db70c3c1, four threads. Each is the smaller of the two batch reductions. No suite-wide benefit is claimed.
 
@@ -12,9 +12,23 @@ Results compare each patch separately with unmodified astral-sh/ruff at aa767877
 | Await | 160 | 8.20%, 4.25% | 4.25% | +1,048, +1,210 KiB (+1.02%, +1.18%) |
 | Await | 640 | 7.25%, 5.52% | 5.52% | +998, +1,052 KiB (+0.97%, +1.03%) |
 
-The last two batches were specified in advance to match other 640-pair studies. All warmups, batches and outliers are retained. In two other Rust 1.98.0 LTO-off studies, repeated assignments scored 3.45% and 6.80% on FastAPI with four threads. Those results are summaries only. The archive here covers this runner.
+The last two batches were specified in advance to match other 640-pair studies. All warmups, batches and outliers are retained. In two other Rust 1.98.0 LTO-off studies, repeated assignments scored 3.45% and 6.80% on FastAPI with four threads. A subsequent independent Rust 1.100.1 default release study of the assignment alternative scored 4.44% (4.44%, 7.94% in two 320-pair batches). Its direct comparison with await on that runner favored assignments by 1.41% and 0.63%, with both intervals spanning zero. Those results are summaries only. The archive here covers this runner.
 
 [timings.csv](timings.csv) includes all batches and the one-thread controls, which bypass both changes. It also shows regressions from a six-project screen, median peak RSS, median paired-ratio reductions, ratio MAD and 95% bootstrap intervals over successive ABBA blocks. [strata.csv](strata.csv) splits results by order and gives maximum process peaks, changes in CPU time and CPU time per wall second. The machine was otherwise idle locally during timing. Shared host variability is considerable. There were fewer voluntary context switches. Neither change reduces instructions materially. Four-thread FastAPI Cachegrind 3.24.0 Ir changed by −0.005% and +0.024% with await, and +0.34% and +0.33% with assignments. It serializes guest threads. Calibration against a known 100,004-instruction assembly loop passed.
+
+## Gradio results
+
+Independent follow-up on the await patch and the same runner using Gradio cd7056ea. Both threads checked the same 144 files with the same full diagnostic output and status 1. Adjacent pairs and conditions match the FastAPI runs.
+
+| Threads | Pairs per batch | Reductions | Score | Median process peak RSS changes |
+|---|---:|---:|---:|---:|
+| 4 | 48 | 7.11%, 6.93% | 6.93% | −446, −522 KiB (−0.17%, −0.20%) |
+| 1 | 10 | −2.63%, −7.49% | −7.49% | −88, −176 KiB (−0.04%, −0.07%) |
+| 1 | 24 | 0.17%, 1.97% | 0.17% | −124, −202 KiB (−0.05%, −0.08%) |
+
+Both four-thread bootstrap intervals span zero. The median paired CPU utilization increased 6.85% and 6.90%. Although the one-thread check bypasses the changed scheduler, it showed apparent regressions. I specified a follow-up one-thread comparison of 24 pairs per batch to check for persistent slowdowns. The initial slowdowns did not repeat. Both one-thread studies have wide intervals.
+
+See [gradio.csv](gradio.csv) and [gradio-strata.csv](gradio-strata.csv) for absolute wall and native peak memory by batch, ratio variability and order effects. Unpack [gradio.tar.xz](gradio.tar.xz) under /tmp alongside the main archive below. After building both executables and replaying the same freeze, run `bash runG` and `bash runH`. Raw JSON lines g1/g2 and h1/h2 follow the format described below.
 
 ## Validity and memory
 
