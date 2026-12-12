@@ -3723,6 +3723,26 @@ def _(item: Item | str) -> None:
         reveal_type(dict(item))  # revealed: dict[str, object]
 ```
 
+When a key test refines two differently tagged variants, both survive. A third variant
+with the same tag and an explicitly declared key is still subsumed by the refinement.
+
+```py
+class KeyLeft(TypedDict):
+    tag: Literal["left"]
+
+class KeyRight(TypedDict):
+    tag: Literal["right"]
+
+class LeftWithKey(TypedDict):
+    tag: Literal["left"]
+    key: str
+
+def check_key(value: KeyLeft | KeyRight | LeftWithKey) -> None:
+    if "key" in value:
+        # revealed: (KeyLeft & <TypedDict with items 'key'>) | (KeyRight & <TypedDict with items 'key'>)
+        reveal_type(value)
+```
+
 A successful membership test for an undeclared key narrows each union member to an intersection with
 a synthesized `TypedDict`. Its mapping methods should retain their precise types, and copying the
 narrowed union should remain efficient even when each member has a distinct optional field:
