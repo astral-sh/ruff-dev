@@ -1,0 +1,451 @@
+batch,label,base_mean,aw_mean,base_median,aw_median,median_paired_delta
+0,active file - count,1.781,2.188,2.0,2.0,0.5
+0,active file - gap_ms,1.706,2.875,0.477,0.858,0.284
+0,active file _compat/shared.py count,0.062,0.062,0.0,0.0,0.0
+0,active file _compat/shared.py gap_ms,0.004,0.004,0.0,0.0,0.0
+0,active file _compat/v2.py count,0.031,0.156,0.0,0.0,0.0
+0,active file _compat/v2.py gap_ms,0.007,0.044,0.0,0.0,0.0
+0,active file applications.py count,9.5,4.594,9.5,4.0,-5.0
+0,active file applications.py gap_ms,15.412,14.532,17.182,15.259,-2.103
+0,active file dependencies/utils.py count,6.906,7.594,6.0,7.5,1.0
+0,active file dependencies/utils.py gap_ms,28.901,25.629,25.77,22.438,-5.105
+0,active file encoders.py count,0,0.344,0.0,0.0,0.0
+0,active file encoders.py gap_ms,0,0.535,0.0,0.0,0.0
+0,active file exceptions.py count,0,0.062,0.0,0.0,0.0
+0,active file exceptions.py gap_ms,0,0.005,0.0,0.0,0.0
+0,active file openapi/docs.py count,0,0.062,0.0,0.0,0.0
+0,active file openapi/docs.py gap_ms,0,0.026,0.0,0.0,0.0
+0,active file openapi/utils.py count,15.156,2.875,17.5,0.0,-13.0
+0,active file openapi/utils.py gap_ms,3.972,1.113,3.277,0.0,-3.126
+0,active file param_functions.py count,3.156,0.562,3.0,0.0,-2.0
+0,active file param_functions.py gap_ms,33.01,0.172,27.082,0.0,-26.949
+0,active file params.py count,0.688,0.062,0.0,0.0,0.0
+0,active file params.py gap_ms,0.079,0.006,0.0,0.0,0.0
+0,active file routing.py count,16.562,7.875,17.0,8.0,-9.0
+0,active file routing.py gap_ms,46.744,8.816,42.453,8.446,-32.897
+0,active file security/oauth2.py count,20.562,3.25,19.0,0.0,-17.5
+0,active file security/oauth2.py gap_ms,3.372,0.223,3.183,0.0,-3.076
+0,active file telemetry/_asgi.py count,0.188,10.062,0.0,11.5,11.5
+0,active file telemetry/_asgi.py gap_ms,0.017,13.165,0.0,10.319,10.319
+0,active file telemetry/_runtime.py count,0,2.688,0.0,2.0,2.0
+0,active file telemetry/_runtime.py gap_ms,0,1.628,0.0,1.09,1.09
+0,active file utils.py count,0,0.062,0.0,0.0,0.0
+0,active file utils.py gap_ms,0,0.014,0.0,0.0,0.0
+0,any_wait_ms,72.122,54.676,65.349,52.727,-14.575
+0,multiple_wait_ms,43.466,11.471,37.656,8.287,-28.529
+0,owner file - count,1.719,1.875,2.0,1.5,0.0
+0,owner file - gap_ms,1.343,1.468,0.457,0.569,0.036
+0,owner file _compat/shared.py count,0.125,0.375,0.0,0.0,0.0
+0,owner file _compat/shared.py gap_ms,0.367,1.41,0.0,0.0,0.0
+0,owner file _compat/v2.py count,0,0.438,0.0,0.0,0.0
+0,owner file _compat/v2.py gap_ms,0,0.556,0.0,0.0,0.0
+0,owner file applications.py count,11.5,0.938,11.5,1.0,-10.0
+0,owner file applications.py gap_ms,72.964,0.443,59.806,0.081,-59.242
+0,owner file dependencies/utils.py count,10.25,7.219,11.0,8.0,-4.0
+0,owner file dependencies/utils.py gap_ms,12.655,8.388,10.128,8.056,-1.612
+0,owner file encoders.py count,0.219,0.125,0.0,0.0,0.0
+0,owner file encoders.py gap_ms,0.04,0.032,0.0,0.0,0.0
+0,owner file openapi/docs.py count,0,0.094,0.0,0.0,0.0
+0,owner file openapi/docs.py gap_ms,0,0.016,0.0,0.0,0.0
+0,owner file openapi/utils.py count,20.844,3.594,19.0,0.0,-18.0
+0,owner file openapi/utils.py gap_ms,3.679,0.417,3.28,0.0,-3.102
+0,owner file param_functions.py count,6.594,1.125,7.0,0.0,-6.0
+0,owner file param_functions.py gap_ms,33.205,0.588,36.569,0.0,-36.569
+0,owner file params.py count,0.688,0.031,0.0,0.0,0.0
+0,owner file params.py gap_ms,0.057,0.006,0.0,0.0,0.0
+0,owner file routing.py count,7.812,11.188,7.0,11.0,4.0
+0,owner file routing.py gap_ms,5.59,29.752,5.33,30.318,24.524
+0,owner file security/oauth2.py count,14.688,2.5,17.0,0.0,-11.5
+0,owner file security/oauth2.py gap_ms,3.278,0.751,3.085,0.0,-2.5
+0,owner file telemetry/_api.py count,0,0.062,0.0,0.0,0.0
+0,owner file telemetry/_api.py gap_ms,0,0.005,0.0,0.0,0.0
+0,owner file telemetry/_asgi.py count,0.156,3.031,0.0,2.0,2.0
+0,owner file telemetry/_asgi.py gap_ms,0.044,1.803,0.0,1.369,1.369
+0,owner file telemetry/_runtime.py count,0,9.875,0.0,11.0,11.0
+0,owner file telemetry/_runtime.py gap_ms,0,23.142,0.0,16.062,16.062
+0,owner file utils.py count,0,0.031,0.0,0.0,0.0
+0,owner file utils.py gap_ms,0,0.008,0.0,0.0,0.0
+0,pair - - count,1.656,1.812,1.5,1.5,0.0
+0,pair - - gap_ms,1.339,1.464,0.439,0.536,0.036
+0,pair - _compat/shared.py count,0.188,0.438,0.0,0.0,0.0
+0,pair - _compat/shared.py gap_ms,0.371,1.415,0.0,0.0,0.0
+0,pair _compat/v2.py dependencies/utils.py count,0.031,0.062,0.0,0.0,0.0
+0,pair _compat/v2.py dependencies/utils.py gap_ms,0.007,0.009,0.0,0.0,0.0
+0,pair _compat/v2.py encoders.py count,0,0.406,0.0,0.0,0.0
+0,pair _compat/v2.py encoders.py gap_ms,0,0.562,0.0,0.0,0.0
+0,pair _compat/v2.py routing.py count,0,0.031,0.0,0.0,0.0
+0,pair _compat/v2.py routing.py gap_ms,0,0.008,0.0,0.0,0.0
+0,pair _compat/v2.py utils.py count,0,0.094,0.0,0.0,0.0
+0,pair _compat/v2.py utils.py gap_ms,0,0.022,0.0,0.0,0.0
+0,pair applications.py dependencies/utils.py count,1.5,0.031,2.0,0.0,-2.0
+0,pair applications.py dependencies/utils.py gap_ms,5.198,0.006,0.126,0.0,-0.126
+0,pair applications.py param_functions.py count,6.875,0,7.0,0.0,-7.0
+0,pair applications.py param_functions.py gap_ms,41.409,0,37.09,0.0,-37.09
+0,pair applications.py params.py count,1.188,0.062,0.0,0.0,0.0
+0,pair applications.py params.py gap_ms,0.113,0.006,0.0,0.0,0.0
+0,pair applications.py routing.py count,11.438,5.406,12.0,5.0,-6.0
+0,pair applications.py routing.py gap_ms,41.657,14.959,36.451,15.697,-22.205
+0,pair applications.py telemetry/_asgi.py count,0,0.031,0.0,0.0,0.0
+0,pair applications.py telemetry/_asgi.py gap_ms,0,0.002,0.0,0.0,0.0
+0,pair dependencies/utils.py openapi/utils.py count,0.562,0.656,0.0,0.0,0.0
+0,pair dependencies/utils.py openapi/utils.py gap_ms,0.985,0.552,0.0,0.0,0.0
+0,pair dependencies/utils.py param_functions.py count,2.781,1.469,3.0,1.0,-1.5
+0,pair dependencies/utils.py param_functions.py gap_ms,24.795,0.748,23.806,0.456,-23.137
+0,pair dependencies/utils.py params.py count,0.188,0.031,0.0,0.0,0.0
+0,pair dependencies/utils.py params.py gap_ms,0.023,0.006,0.0,0.0,0.0
+0,pair dependencies/utils.py routing.py count,12.094,11.531,13.0,11.0,-1.5
+0,pair dependencies/utils.py routing.py gap_ms,10.549,22.533,10.448,22.108,10.737
+0,pair dependencies/utils.py telemetry/_asgi.py count,0,0.062,0.0,0.0,0.0
+0,pair dependencies/utils.py telemetry/_asgi.py gap_ms,0,0.009,0.0,0.0,0.0
+0,pair dependencies/utils.py telemetry/_runtime.py count,0,0.969,0.0,1.0,1.0
+0,pair dependencies/utils.py telemetry/_runtime.py gap_ms,0,10.154,0.0,7.188,7.188
+0,pair encoders.py routing.py count,0.219,0.062,0.0,0.0,0.0
+0,pair encoders.py routing.py gap_ms,0.04,0.005,0.0,0.0,0.0
+0,pair exceptions.py telemetry/_api.py count,0,0.062,0.0,0.0,0.0
+0,pair exceptions.py telemetry/_api.py gap_ms,0,0.005,0.0,0.0,0.0
+0,pair openapi/docs.py routing.py count,0,0.156,0.0,0.0,0.0
+0,pair openapi/docs.py routing.py gap_ms,0,0.042,0.0,0.0,0.0
+0,pair openapi/utils.py routing.py count,0.188,0.062,0.0,0.0,0.0
+0,pair openapi/utils.py routing.py gap_ms,0.017,0.004,0.0,0.0,0.0
+0,pair openapi/utils.py security/oauth2.py count,35.25,5.75,41.0,0.0,-40.0
+0,pair openapi/utils.py security/oauth2.py gap_ms,6.65,0.974,6.677,0.0,-5.921
+0,pair param_functions.py routing.py count,0.094,0.219,0.0,0.0,0.0
+0,pair param_functions.py routing.py gap_ms,0.011,0.012,0.0,0.0,0.0
+0,pair routing.py telemetry/_asgi.py count,0.344,1.5,0.0,2.0,2.0
+0,pair routing.py telemetry/_asgi.py gap_ms,0.06,0.672,0.0,0.774,0.7
+0,pair routing.py telemetry/_runtime.py count,0,0.094,0.0,0.0,0.0
+0,pair routing.py telemetry/_runtime.py gap_ms,0,0.332,0.0,0.0,0.0
+0,pair telemetry/_asgi.py telemetry/_runtime.py count,0,11.5,0.0,12.0,12.0
+0,pair telemetry/_asgi.py telemetry/_runtime.py gap_ms,0,14.284,0.0,11.171,11.171
+0,query ClassType count,0.125,0.188,0.0,0.0,0.0
+0,query ClassType gap_ms,0.076,0.031,0.0,0.0,0.0
+0,query FunctionType count,2.062,0.656,2.0,0.0,-2.0
+0,query FunctionType gap_ms,0.435,0.143,0.365,0.0,-0.335
+0,query PEP695TypeAliasType count,0.375,0.125,0.0,0.0,0.0
+0,query PEP695TypeAliasType gap_ms,0.04,0.015,0.0,0.0,0.0
+0,query Project::program_ count,1.625,1.812,1.0,1.5,0.0
+0,query Project::program_ gap_ms,1.336,1.464,0.439,0.536,0.036
+0,query RedundancyPair count,0.031,0.062,0.0,0.0,0.0
+0,query RedundancyPair gap_ms,0.005,0.009,0.0,0.0,0.0
+0,query StaticClassLiteral count,1.25,0.469,1.0,0.0,-1.0
+0,query StaticClassLiteral gap_ms,2.308,0.56,2.363,0.0,-2.269
+0,query TupleType count,0.156,0,0.0,0.0,0.0
+0,query TupleType gap_ms,0.009,0,0.0,0.0,0.0
+0,query Type count,0.062,0.031,0.0,0.0,0.0
+0,query Type gap_ms,0.005,0.001,0.0,0.0,0.0
+0,query TypeVarInstance count,0.031,0.031,0.0,0.0,0.0
+0,query TypeVarInstance gap_ms,0.001,0.005,0.0,0.0,0.0
+0,query analyze_non_terminal_call count,1,1.844,1.0,2.0,1.0
+0,query analyze_non_terminal_call gap_ms,12.566,11.353,10.472,11.457,1.187
+0,query cached count,0.031,0.094,0.0,0.0,0.0
+0,query cached gap_ms,0.005,0.006,0.0,0.0,0.0
+0,query class_based_items count,1,0,1.0,0.0,-1.0
+0,query class_based_items gap_ms,15.843,0,12.353,0.0,-12.353
+0,query code_generator_of_static_class count,0.031,0,0.0,0.0,0.0
+0,query code_generator_of_static_class gap_ms,0.004,0,0.0,0.0,0.0
+0,query directory_listing_query count,0.062,0,0.0,0.0,0.0
+0,query directory_listing_query gap_ms,0.005,0,0.0,0.0,0.0
+0,query dunder_all_names count,2,0.969,2.0,1.0,-1.0
+0,query dunder_all_names gap_ms,18.016,10.449,17.223,7.188,-10.163
+0,query enum_class_literal count,0,0.031,0.0,0.0,0.0
+0,query enum_class_literal gap_ms,0,0.001,0.0,0.0,0.0
+0,query enum_metadata count,0,0.031,0.0,0.0,0.0
+0,query enum_metadata gap_ms,0,0.003,0.0,0.0,0.0
+0,query file_settings count,0.25,0.094,0.0,0.0,0.0
+0,query file_settings gap_ms,0.014,0.005,0.0,0.0,0.0
+0,query for_constraint_pair_inner count,0.062,0,0.0,0.0,0.0
+0,query for_constraint_pair_inner gap_ms,0.013,0,0.0,0.0,0.0
+0,query global_scope count,12.719,11.25,13.0,11.0,-2.0
+0,query global_scope gap_ms,17.104,18.194,15.314,14.476,-1.56
+0,query infer_deferred_types count,0.656,0.531,0.0,0.0,0.0
+0,query infer_deferred_types gap_ms,0.267,0.419,0.0,0.0,0.0
+0,query infer_definition_types count,14.906,5.375,16.0,3.0,-10.5
+0,query infer_definition_types gap_ms,2.607,3.45,2.413,3.024,1.289
+0,query infer_expression_types_impl count,0,0.062,0.0,0.0,0.0
+0,query infer_expression_types_impl gap_ms,0,0.018,0.0,0.0,0.0
+0,query infer_generic_arguments count,0,0.062,0.0,0.0,0.0
+0,query infer_generic_arguments gap_ms,0,0.454,0.0,0.0,0.0
+0,query infer_legacy_type_alias count,0.062,0.094,0.0,0.0,0.0
+0,query infer_legacy_type_alias gap_ms,0.003,0.006,0.0,0.0,0.0
+0,query inference_relation_impl count,0,0.062,0.0,0.0,0.0
+0,query inference_relation_impl gap_ms,0,0.012,0.0,0.0,0.0
+0,query inferred_parameter_context count,0.094,0.031,0.0,0.0,0.0
+0,query inferred_parameter_context gap_ms,0.012,0.002,0.0,0.0,0.0
+0,query instance_flags_inner count,0.188,0.156,0.0,0.0,0.0
+0,query instance_flags_inner gap_ms,0.01,0.009,0.0,0.0,0.0
+0,query is_equivalent_to_object_inner count,0.406,0.031,0.0,0.0,0.0
+0,query is_equivalent_to_object_inner gap_ms,0.033,0.009,0.0,0.0,0.0
+0,query iteration_element_type count,0,0.031,0.0,0.0,0.0
+0,query iteration_element_type gap_ms,0,0.001,0.0,0.0,0.0
+0,query known_class_to_instance count,0,0.062,0.0,0.0,0.0
+0,query known_class_to_instance gap_ms,0,0.031,0.0,0.0,0.0
+0,query legacy_type_alias_parameters count,0,0.031,0.0,0.0,0.0
+0,query legacy_type_alias_parameters gap_ms,0,0.002,0.0,0.0,0.0
+0,query member_lookup_with_policy_inner count,0.5,0.562,0.0,0.0,0.0
+0,query member_lookup_with_policy_inner gap_ms,0.43,1.424,0.0,0.0,0.0
+0,query merged_specialization_inner count,0.031,0,0.0,0.0,0.0
+0,query merged_specialization_inner gap_ms,0.001,0,0.0,0.0,0.0
+0,query might_be_explicitly_abstract count,20.562,3.375,24.0,0.0,-24.0
+0,query might_be_explicitly_abstract gap_ms,1.929,0.248,2.175,0.0,-2.095
+0,query module_search_snapshot count,0.688,0.062,1.0,0.0,-1.0
+0,query module_search_snapshot gap_ms,0.031,0.002,0.035,0.0,-0.035
+0,query module_type_symbols_inner count,0.875,0.938,1.0,1.0,0.0
+0,query module_type_symbols_inner gap_ms,1.262,1.749,0.881,1.532,0.563
+0,query non_atomic_free_typevars count,0.031,0,0.0,0.0,0.0
+0,query non_atomic_free_typevars gap_ms,0.003,0,0.0,0.0,0.0
+0,query non_recursive_protocol_interface count,0.031,0,0.0,0.0,0.0
+0,query non_recursive_protocol_interface gap_ms,0.002,0,0.0,0.0,0.0
+0,query normalized count,0.062,0,0.0,0.0,0.0
+0,query normalized gap_ms,0.019,0,0.0,0.0,0.0
+0,query overloads_and_implementation_inner count,0.219,0.719,0.0,1.0,0.0
+0,query overloads_and_implementation_inner gap_ms,0.026,0.047,0.0,0.021,0.016
+0,query place_by_id count,9.031,8.5,9.0,8.5,-0.5
+0,query place_by_id gap_ms,57.281,16.593,49.814,16.291,-34.181
+0,query place_table count,0.125,0,0.0,0.0,0.0
+0,query place_table gap_ms,0.027,0,0.0,0.0,0.0
+0,query prepared_class_bindings count,1.094,1.781,1.0,2.0,0.5
+0,query prepared_class_bindings gap_ms,1.296,1.839,1.262,1.694,0.445
+0,query project_builtins_scope count,0.031,0,0.0,0.0,0.0
+0,query project_builtins_scope gap_ms,0.004,0,0.0,0.0,0.0
+0,query protocol_bind_self count,0.094,0,0.0,0.0,0.0
+0,query protocol_bind_self gap_ms,0.003,0,0.0,0.0,0.0
+0,query resolve_module_query count,1.969,1.969,2.0,2.0,0.0
+0,query resolve_module_query gap_ms,0.187,0.176,0.141,0.14,0.03
+0,query simplify_intersection_pair_impl count,0.031,0,0.0,0.0,0.0
+0,query simplify_intersection_pair_impl gap_ms,0.002,0,0.0,0.0,0.0
+0,query stub_package_index count,0,0.031,0.0,0.0,0.0
+0,query stub_package_index gap_ms,0,0.022,0.0,0.0,0.0
+0,query try_metaclass_inner count,0,0.062,0.0,0.0,0.0
+0,query try_metaclass_inner gap_ms,0,0.005,0.0,0.0,0.0
+0,query type_expression_assignment count,0,0.094,0.0,0.0,0.0
+0,query type_expression_assignment gap_ms,0,0.005,0.0,0.0,0.0
+0,query use_def_map count,0.031,0.031,0.0,0.0,0.0
+0,query use_def_map gap_ms,0.002,0.005,0.0,0.0,0.0
+0,query when_assignable_to_owned_impl count,0,0.094,0.0,0.0,0.0
+0,query when_assignable_to_owned_impl gap_ms,0,0.009,0.0,0.0,0.0
+0,query when_assignable_to_owned_with_inferable_impl count,0,0.062,0.0,0.0,0.0
+0,query when_assignable_to_owned_with_inferable_impl gap_ms,0,0.008,0.0,0.0,0.0
+0,total count,74.594,42.5,78.0,38.5,-40.0
+0,total gap_ms,133.223,68.786,118.742,61.779,-58.644
+1,active file - count,1.812,1.844,1.0,1.5,0.0
+1,active file - gap_ms,1.059,3.401,0.356,0.733,0.126
+1,active file _compat/shared.py count,0.094,0.156,0.0,0.0,0.0
+1,active file _compat/shared.py gap_ms,0.005,0.011,0.0,0.0,0.0
+1,active file _compat/v2.py count,0,0.281,0.0,0.0,0.0
+1,active file _compat/v2.py gap_ms,0,0.039,0.0,0.0,0.0
+1,active file applications.py count,9.781,4.562,10.0,4.0,-5.0
+1,active file applications.py gap_ms,19.507,15.155,18.304,14.305,-5.169
+1,active file dependencies/utils.py count,6.438,7.375,5.5,7.0,1.0
+1,active file dependencies/utils.py gap_ms,30.41,22.334,26.593,21.598,-6.412
+1,active file encoders.py count,0.031,0.281,0.0,0.0,0.0
+1,active file encoders.py gap_ms,0.004,0.11,0.0,0.0,0.0
+1,active file exceptions.py count,0.031,0,0.0,0.0,0.0
+1,active file exceptions.py gap_ms,0.001,0,0.0,0.0,0.0
+1,active file openapi/models.py count,0,0.062,0.0,0.0,0.0
+1,active file openapi/models.py gap_ms,0,0.007,0.0,0.0,0.0
+1,active file openapi/utils.py count,14.281,3.875,13.5,0.5,-6.0
+1,active file openapi/utils.py gap_ms,6.006,1.125,2.791,0.029,-2.361
+1,active file param_functions.py count,2.844,0.906,2.0,0.0,-2.0
+1,active file param_functions.py gap_ms,31.234,0.518,24.09,0.0,-23.839
+1,active file params.py count,0.062,0.094,0.0,0.0,0.0
+1,active file params.py gap_ms,0.007,0.008,0.0,0.0,0.0
+1,active file routing.py count,15.75,8.562,16.0,8.0,-8.0
+1,active file routing.py gap_ms,48.11,10.13,42.966,8.248,-33.291
+1,active file security/oauth2.py count,21.719,2.531,20.5,0.0,-19.0
+1,active file security/oauth2.py gap_ms,3.176,0.383,3.722,0.0,-3.722
+1,active file telemetry/_asgi.py count,0,10.281,0.0,12.0,12.0
+1,active file telemetry/_asgi.py gap_ms,0,10.435,0.0,9.97,9.97
+1,active file telemetry/_runtime.py count,0,2.625,0.0,2.0,2.0
+1,active file telemetry/_runtime.py gap_ms,0,1.973,0.0,1.455,1.455
+1,active file utils.py count,0,0.031,0.0,0.0,0.0
+1,active file utils.py gap_ms,0,0.015,0.0,0.0,0.0
+1,any_wait_ms,75.283,52.821,63.866,49.91,-16.847
+1,multiple_wait_ms,44.706,9.36,38.064,8.319,-29.151
+1,owner file - count,1.688,1.844,1.0,1.5,0.0
+1,owner file - gap_ms,0.766,2.597,0.292,0.524,0.12
+1,owner file _compat/shared.py count,0.25,0.188,0.0,0.0,0.0
+1,owner file _compat/shared.py gap_ms,0.331,1.032,0.0,0.0,0.0
+1,owner file _compat/v2.py count,0,0.406,0.0,0.0,0.0
+1,owner file _compat/v2.py gap_ms,0,0.134,0.0,0.0,0.0
+1,owner file applications.py count,9.781,0.781,10.0,0.0,-8.5
+1,owner file applications.py gap_ms,69.366,0.482,56.173,0.0,-55.943
+1,owner file dependencies/utils.py count,9.312,8.906,10.0,8.5,0.0
+1,owner file dependencies/utils.py gap_ms,10.527,9.141,9.463,8.199,-1.431
+1,owner file encoders.py count,0.031,0.156,0.0,0.0,0.0
+1,owner file encoders.py gap_ms,0.001,0.024,0.0,0.0,0.0
+1,owner file exceptions.py count,0.031,0,0.0,0.0,0.0
+1,owner file exceptions.py gap_ms,0.004,0,0.0,0.0,0.0
+1,owner file openapi/docs.py count,0.031,0,0.0,0.0,0.0
+1,owner file openapi/docs.py gap_ms,0.013,0,0.0,0.0,0.0
+1,owner file openapi/utils.py count,22.031,2.781,21.0,0.0,-18.5
+1,owner file openapi/utils.py gap_ms,3.269,0.418,3.722,0.0,-3.582
+1,owner file param_functions.py count,6.719,0.875,7.0,0.0,-6.0
+1,owner file param_functions.py gap_ms,40.337,0.448,36.698,0.0,-36.406
+1,owner file params.py count,0.219,0.062,0.0,0.0,0.0
+1,owner file params.py gap_ms,0.038,0.012,0.0,0.0,0.0
+1,owner file routing.py count,8.688,11.031,8.5,11.0,2.0
+1,owner file routing.py gap_ms,8.945,31.378,5.867,28.774,22.883
+1,owner file security/oauth2.py count,14.062,3.719,13.0,0.0,-6.5
+1,owner file security/oauth2.py gap_ms,5.924,1.106,2.65,0.0,-2.33
+1,owner file telemetry/_asgi.py count,0,2.844,0.0,2.0,2.0
+1,owner file telemetry/_asgi.py gap_ms,0,1.958,0.0,1.468,1.468
+1,owner file telemetry/_runtime.py count,0,9.812,0.0,11.0,11.0
+1,owner file telemetry/_runtime.py gap_ms,0,16.902,0.0,16.491,16.491
+1,owner file utils.py count,0,0.062,0.0,0.0,0.0
+1,owner file utils.py gap_ms,0,0.012,0.0,0.0,0.0
+1,pair - - count,1.594,1.688,1.0,1.0,0.0
+1,pair - - gap_ms,0.76,2.585,0.284,0.482,0.12
+1,pair - _compat/shared.py count,0.312,0.281,0.0,0.0,0.0
+1,pair - _compat/shared.py gap_ms,0.304,0.825,0.0,0.0,0.0
+1,pair - routing.py count,0,0.031,0.0,0.0,0.0
+1,pair - routing.py gap_ms,0,0.003,0.0,0.0,0.0
+1,pair _compat/shared.py routing.py count,0.031,0.062,0.0,0.0,0.0
+1,pair _compat/shared.py routing.py gap_ms,0.032,0.218,0.0,0.0,0.0
+1,pair _compat/v2.py dependencies/utils.py count,0,0.094,0.0,0.0,0.0
+1,pair _compat/v2.py dependencies/utils.py gap_ms,0,0.006,0.0,0.0,0.0
+1,pair _compat/v2.py encoders.py count,0,0.438,0.0,0.0,0.0
+1,pair _compat/v2.py encoders.py gap_ms,0,0.134,0.0,0.0,0.0
+1,pair _compat/v2.py openapi/models.py count,0,0.062,0.0,0.0,0.0
+1,pair _compat/v2.py openapi/models.py gap_ms,0,0.007,0.0,0.0,0.0
+1,pair _compat/v2.py utils.py count,0,0.094,0.0,0.0,0.0
+1,pair _compat/v2.py utils.py gap_ms,0,0.027,0.0,0.0,0.0
+1,pair applications.py dependencies/utils.py count,0.844,0.062,0.5,0.0,-0.5
+1,pair applications.py dependencies/utils.py gap_ms,2.278,0.088,0.025,0.0,-0.025
+1,pair applications.py openapi/utils.py count,0,0.062,0.0,0.0,0.0
+1,pair applications.py openapi/utils.py gap_ms,0,0.011,0.0,0.0,0.0
+1,pair applications.py param_functions.py count,6.594,0.062,7.0,0.0,-7.0
+1,pair applications.py param_functions.py gap_ms,43.371,0.033,38.236,0.0,-38.236
+1,pair applications.py params.py count,0.25,0.031,0.0,0.0,0.0
+1,pair applications.py params.py gap_ms,0.029,0.004,0.0,0.0,0.0
+1,pair applications.py routing.py count,11.875,5.125,11.0,5.0,-6.5
+1,pair applications.py routing.py gap_ms,43.196,15.501,37.454,14.507,-23.256
+1,pair dependencies/utils.py openapi/utils.py count,0.438,0.344,0.0,0.0,0.0
+1,pair dependencies/utils.py openapi/utils.py gap_ms,0.15,0.043,0.0,0.0,0.0
+1,pair dependencies/utils.py param_functions.py count,2.594,1.688,3.0,1.0,-1.0
+1,pair dependencies/utils.py param_functions.py gap_ms,26.472,0.771,23.189,0.512,-22.584
+1,pair dependencies/utils.py params.py count,0,0.031,0.0,0.0,0.0
+1,pair dependencies/utils.py params.py gap_ms,0,0.008,0.0,0.0,0.0
+1,pair dependencies/utils.py routing.py count,11.875,12.406,12.0,12.0,-1.0
+1,pair dependencies/utils.py routing.py gap_ms,12.038,23.807,10.246,21.279,11.431
+1,pair dependencies/utils.py telemetry/_asgi.py count,0,0.406,0.0,0.0,0.0
+1,pair dependencies/utils.py telemetry/_asgi.py gap_ms,0,0.35,0.0,0.0,0.0
+1,pair dependencies/utils.py telemetry/_runtime.py count,0,1.25,0.0,1.0,1.0
+1,pair dependencies/utils.py telemetry/_runtime.py gap_ms,0,6.401,0.0,6.906,6.906
+1,pair encoders.py exceptions.py count,0.062,0,0.0,0.0,0.0
+1,pair encoders.py exceptions.py gap_ms,0.005,0,0.0,0.0,0.0
+1,pair openapi/docs.py routing.py count,0.031,0,0.0,0.0,0.0
+1,pair openapi/docs.py routing.py gap_ms,0.013,0,0.0,0.0,0.0
+1,pair openapi/utils.py routing.py count,0.156,0,0.0,0.0,0.0
+1,pair openapi/utils.py routing.py gap_ms,0.029,0,0.0,0.0,0.0
+1,pair openapi/utils.py security/oauth2.py count,35.719,6.25,43.0,0.5,-41.0
+1,pair openapi/utils.py security/oauth2.py gap_ms,9.096,1.488,7.019,0.029,-6.56
+1,pair param_functions.py routing.py count,0.375,0.031,0.0,0.0,0.0
+1,pair param_functions.py routing.py gap_ms,1.728,0.162,0.0,0.0,0.0
+1,pair params.py routing.py count,0.031,0.094,0.0,0.0,0.0
+1,pair params.py routing.py gap_ms,0.015,0.008,0.0,0.0,0.0
+1,pair routing.py security/oauth2.py count,0.062,0,0.0,0.0,0.0
+1,pair routing.py security/oauth2.py gap_ms,0.004,0,0.0,0.0,0.0
+1,pair routing.py telemetry/_asgi.py count,0,1.688,0.0,2.0,2.0
+1,pair routing.py telemetry/_asgi.py gap_ms,0,0.69,0.0,0.656,0.656
+1,pair routing.py telemetry/_runtime.py count,0,0.156,0.0,0.0,0.0
+1,pair routing.py telemetry/_runtime.py gap_ms,0,1.12,0.0,0.0,0.0
+1,pair telemetry/_asgi.py telemetry/_runtime.py count,0,11.031,0.0,12.0,12.0
+1,pair telemetry/_asgi.py telemetry/_runtime.py gap_ms,0,11.354,0.0,10.947,10.947
+1,query BoundMethodType count,0.062,0,0.0,0.0,0.0
+1,query BoundMethodType gap_ms,0.004,0,0.0,0.0,0.0
+1,query ClassType count,0.031,0.375,0.0,0.0,0.0
+1,query ClassType gap_ms,0.008,0.022,0.0,0.0,0.0
+1,query FunctionType count,1.906,0.469,2.0,0.0,-1.0
+1,query FunctionType gap_ms,1.059,0.083,0.362,0.0,-0.314
+1,query GenericAlias count,0,0.031,0.0,0.0,0.0
+1,query GenericAlias gap_ms,0,0.002,0.0,0.0,0.0
+1,query PEP695TypeAliasType count,0.625,0.219,1.0,0.0,0.0
+1,query PEP695TypeAliasType gap_ms,0.064,0.014,0.061,0.0,-0.048
+1,query Project::program_ count,1.594,1.688,1.0,1.0,0.0
+1,query Project::program_ gap_ms,0.76,2.585,0.284,0.482,0.12
+1,query RedundancyPair count,0,0.031,0.0,0.0,0.0
+1,query RedundancyPair gap_ms,0,0.003,0.0,0.0,0.0
+1,query StaticClassLiteral count,1.156,0.844,1.0,1.0,0.0
+1,query StaticClassLiteral gap_ms,2.054,0.744,2.253,0.103,-2.072
+1,query Type count,0,0.062,0.0,0.0,0.0
+1,query Type gap_ms,0,0.007,0.0,0.0,0.0
+1,query TypeVarInstance count,0.031,0.125,0.0,0.0,0.0
+1,query TypeVarInstance gap_ms,0.001,0.052,0.0,0.0,0.0
+1,query analyze_non_terminal_call count,1,1.875,1.0,2.0,1.0
+1,query analyze_non_terminal_call gap_ms,12.509,12.123,10.203,11.583,1.222
+1,query assignable_solutions_impl count,0.062,0.031,0.0,0.0,0.0
+1,query assignable_solutions_impl gap_ms,0.004,0.006,0.0,0.0,0.0
+1,query cached count,0,0.062,0.0,0.0,0.0
+1,query cached gap_ms,0,0.002,0.0,0.0,0.0
+1,query call_rich_comparison count,0,0.031,0.0,0.0,0.0
+1,query call_rich_comparison gap_ms,0,0.004,0.0,0.0,0.0
+1,query class_based_items count,1,0.031,1.0,0.0,-1.0
+1,query class_based_items gap_ms,14.969,0.162,12.139,0.0,-12.139
+1,query code_generator_of_static_class count,0,0.031,0.0,0.0,0.0
+1,query code_generator_of_static_class gap_ms,0,0.003,0.0,0.0,0.0
+1,query directory_listing_query count,0.094,0,0.0,0.0,0.0
+1,query directory_listing_query gap_ms,0.01,0,0.0,0.0,0.0
+1,query dunder_all_names count,1.969,1,2.0,1.0,-1.0
+1,query dunder_all_names gap_ms,19.525,7.457,16.811,7.132,-9.843
+1,query enum_metadata count,0,0.031,0.0,0.0,0.0
+1,query enum_metadata gap_ms,0,0.001,0.0,0.0,0.0
+1,query file_settings count,0.219,0.156,0.0,0.0,0.0
+1,query file_settings gap_ms,0.018,0.014,0.0,0.0,0.0
+1,query file_to_module count,0.062,0.031,0.0,0.0,0.0
+1,query file_to_module gap_ms,0.006,0.002,0.0,0.0,0.0
+1,query global_scope count,12.469,11.312,13.0,11.0,-1.0
+1,query global_scope gap_ms,16.836,14.671,15.75,13.978,-1.361
+1,query infer_deferred_types count,0.625,0.375,0.0,0.0,0.0
+1,query infer_deferred_types gap_ms,0.348,0.258,0.0,0.0,0.0
+1,query infer_definition_types count,15.094,6.062,17.5,3.0,-13.5
+1,query infer_definition_types gap_ms,5.28,3.671,2.244,2.85,0.554
+1,query infer_generic_arguments count,0,0.125,0.0,0.0,0.0
+1,query infer_generic_arguments gap_ms,0,0.016,0.0,0.0,0.0
+1,query inference_relation_impl count,0.031,0.125,0.0,0.0,0.0
+1,query inference_relation_impl gap_ms,0.002,0.013,0.0,0.0,0.0
+1,query instance_flags_inner count,0.156,0.219,0.0,0.0,0.0
+1,query instance_flags_inner gap_ms,0.009,0.014,0.0,0.0,0.0
+1,query is_equivalent_to_object_inner count,0.094,0,0.0,0.0,0.0
+1,query is_equivalent_to_object_inner gap_ms,0.009,0,0.0,0.0,0.0
+1,query known_class_to_class_literal count,0.031,0,0.0,0.0,0.0
+1,query known_class_to_class_literal gap_ms,0.005,0,0.0,0.0,0.0
+1,query member_lookup_with_policy_inner count,0.5,0.5,0.0,0.0,0.0
+1,query member_lookup_with_policy_inner gap_ms,0.369,1.062,0.0,0.0,0.0
+1,query merged_specialization_inner count,0.031,0,0.0,0.0,0.0
+1,query merged_specialization_inner gap_ms,0.002,0,0.0,0.0,0.0
+1,query might_be_explicitly_abstract count,20.281,3.094,24.0,0.0,-23.0
+1,query might_be_explicitly_abstract gap_ms,1.769,0.316,2.128,0.0,-2.088
+1,query module_search_snapshot count,0.75,0,1.0,0.0,-1.0
+1,query module_search_snapshot gap_ms,0.032,0,0.038,0.0,-0.038
+1,query module_type_symbols_inner count,0.875,0.75,1.0,1.0,0.0
+1,query module_type_symbols_inner gap_ms,1.222,1.489,0.86,1.515,0.464
+1,query normalized count,0.031,0.031,0.0,0.0,0.0
+1,query normalized gap_ms,0.009,0.001,0.0,0.0,0.0
+1,query overloads_and_implementation_inner count,0.219,0.594,0.0,0.5,0.0
+1,query overloads_and_implementation_inner gap_ms,0.014,0.027,0.0,0.011,0.0
+1,query place_by_id count,8.781,9.062,8.5,9.0,0.0
+1,query place_by_id gap_ms,61.13,18.617,53.472,16.904,-34.249
+1,query place_table count,0.125,0.031,0.0,0.0,0.0
+1,query place_table gap_ms,0.009,0.002,0.0,0.0,0.0
+1,query prepared_class_bindings count,0.969,1.812,1.0,1.0,0.5
+1,query prepared_class_bindings gap_ms,1.269,2.016,1.211,1.664,0.477
+1,query protocol_bind_self count,0.031,0,0.0,0.0,0.0
+1,query protocol_bind_self gap_ms,0.003,0,0.0,0.0,0.0
+1,query resolve_module_query count,1.719,2.094,1.5,2.0,0.5
+1,query resolve_module_query gap_ms,0.194,0.168,0.099,0.118,0.028
+1,query simplify_intersection_pair_impl count,0.031,0,0.0,0.0,0.0
+1,query simplify_intersection_pair_impl gap_ms,0.004,0,0.0,0.0,0.0
+1,query try_call_bin_op_result_impl count,0,0.062,0.0,0.0,0.0
+1,query try_call_bin_op_result_impl gap_ms,0,0.004,0.0,0.0,0.0
+1,query try_metaclass_inner count,0.062,0.031,0.0,0.0,0.0
+1,query try_metaclass_inner gap_ms,0.002,0.002,0.0,0.0,0.0
+1,query type_expression_assignment count,0.062,0.031,0.0,0.0,0.0
+1,query type_expression_assignment gap_ms,0.008,0.002,0.0,0.0,0.0
+1,query use_def_map count,0.031,0,0.0,0.0,0.0
+1,query use_def_map gap_ms,0.002,0,0.0,0.0,0.0
+1,query when_assignable_to_owned_with_inferable_impl count,0,0.031,0.0,0.0,0.0
+1,query when_assignable_to_owned_with_inferable_impl gap_ms,0,0.005,0.0,0.0,0.0
+1,query when_constraint_set_equivalent_to_impl count,0.031,0,0.0,0.0,0.0
+1,query when_constraint_set_equivalent_to_impl gap_ms,0.002,0,0.0,0.0,0.0
+1,total count,72.844,43.469,79.0,38.5,-38.0
+1,total gap_ms,139.519,65.643,119.14,64.43,-59.245

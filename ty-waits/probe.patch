@@ -1,0 +1,130 @@
+diff --git a/crates/ty_project/src/db.rs b/crates/ty_project/src/db.rs
+index e01c653ec1..f96aeffa9a 100644
+--- a/crates/ty_project/src/db.rs
++++ b/crates/ty_project/src/db.rs
+@@ -178,14 +178,23 @@ impl ProjectDatabase {
+         let mut db = Self {
+             project: None,
+             has_completed_full_check: Arc::new(AtomicBool::new(false)),
+-            storage: salsa::Storage::new(if tracing::enabled!(tracing::Level::TRACE) {
++            storage: salsa::Storage::new(if true {
+                 Some(Box::new({
+                     move |event: Event| {
+-                        if matches!(event.kind, salsa::EventKind::WillCheckCancellation) {
+-                            return;
++                        thread_local! {
++                            static WAITING: std::cell::Cell<bool> =
++                                const { std::cell::Cell::new(false) };
++                        }
++                        if WAITING.get() {
++                            let ts = crate::probe_time();
++                            WAITING.set(false);
++                            eprintln!("{ts} . {:?}", event.thread_id);
++                        }
++                        if let salsa::EventKind::WillBlockOn { other_thread_id, database_key } = event.kind {
++                            let ts = crate::probe_time();
++                            eprintln!("{ts} W {:?} {other_thread_id:?} {database_key:?}",event.thread_id);
++                            WAITING.set(true);
+                         }
+-
+-                        tracing::trace!("Salsa event: {event:?}");
+                     }
+                 }))
+             } else {
+diff --git a/crates/ty_project/src/lib.rs b/crates/ty_project/src/lib.rs
+index 7d9dc80751..597c684431 100644
+--- a/crates/ty_project/src/lib.rs
++++ b/crates/ty_project/src/lib.rs
+@@ -566,7 +566,11 @@ impl Project {
+                 let _entered = check_file_span.entered();
+                 let program_file = db.program_file(file);
+ 
+-                match check_program_file(db, program_file) {
++                let name = file.path(db).to_string();
++                probe_file("+", &name);
++                let result = check_program_file(db, program_file);
++                probe_file("-", &name);
++                match result {
+                     Ok(diagnostics) => {
+                         reporter.report_checked_file(db, file, diagnostics);
+ 
+@@ -1167,6 +1171,29 @@ impl<'a> ProjectFiles<'a> {
+             std::cmp::Reverse(bytes)
+         });
+ 
++        // Await expressions can involve both call inference and checking the await
++        // protocol. Start await-heavy files alongside the largest file.
++        let workers = rayon::current_num_threads().min(8);
++        if files.len() > workers && std::env::var_os("SPREAD").is_some() {
++            let end = files.len().min(4 * workers);
++            let mut ranked: Vec<_> = (1..end)
++                .filter(|&i| !ruff_db::source::is_notebook(db, files[i]))
++                .map(|i| {
++                    let text = ruff_db::source::source_text(db, files[i]);
++                    let text = text.as_str();
++                    let end = text.floor_char_boundary(text.len().min(32 * 1024));
++                    (std::cmp::Reverse(text[..end].matches("await ").count()), i)
++                })
++                .collect();
++            ranked.sort_unstable();
++            ranked.truncate(workers - 1);
++            ranked.retain(|(std::cmp::Reverse(count), _)| *count > 0);
++            ranked.sort_unstable_by_key(|(_, i)| *i);
++            for (next, (_, i)) in ranked.into_iter().enumerate() {
++                files[next + 1..=i].rotate_right(1);
++            }
++        }
++
+         rayon::iter::Either::Right(parallel::schedule_in_order(files))
+     }
+ 
+@@ -1480,4 +1507,49 @@ mod tests {
+ 
+         Ok(())
+     }
++
++    #[test]
++    fn prioritize_await_heavy_files_without_losing_size_order() -> anyhow::Result<()> {
++        use rayon::iter::ParallelIterator;
++
++        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
++        let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
++        pool.install(|| {
++            let root = SystemPathBuf::from("/project");
++            let system = TestSystem::default();
++            let paths: Vec<_> = (0..6).map(|i| root.join(format!("m{i}.py"))).collect();
++            // Sizes decrease from left to right. Files 2 and 4 tie for the
++            // second highest count. The smaller file 3 has the most awaits.
++            for (i, count) in [0, 0, 1, 2, 1, 0].into_iter().enumerate() {
++                let source = format!(
++                    "#{}\nasync def f():\n    pass\n{}",
++                    "a".repeat(100 * (paths.len() - i)),
++                    "    await f()\n".repeat(count),
++                );
++                system
++                    .memory_file_system()
++                    .write_file_all(&paths[i], &source)?;
++            }
++            let metadata = ProjectMetadata::discover(&root, &system)?;
++            let db = ProjectDatabase::fallible(metadata, system)?;
++            let files = super::ProjectFiles::new(&db, db.project());
++            let scheduled = files.parallel_checks(&db, true);
++            // Drain on one worker to observe the assignment order deterministically.
++            let assigned: Vec<_> = serial.install(|| scheduled.collect());
++            let expected = [0, 2, 3, 1, 4, 5].map(|i| system_path_to_file(&db, &paths[i]).unwrap());
++            assert_eq!(assigned, expected);
++            Ok(())
++        })
++    }
++}
++
++fn probe_time() -> u64 {
++    static CLOCK: std::sync::LazyLock<std::time::Instant> =
++        std::sync::LazyLock::new(std::time::Instant::now);
++    CLOCK.elapsed().as_micros() as u64
++}
++
++fn probe_file(op: &str, name: &str) {
++    let ts = probe_time();
++    eprintln!("{ts} {op} {:?} {name}", std::thread::current().id());
+ }
