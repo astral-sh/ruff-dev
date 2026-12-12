@@ -1646,8 +1646,8 @@ impl<'db> Bindings<'db> {
     /// calls.
     ///
     /// For each overload we type-check, the binding records its return type, bound parameter
-    /// types, and errors. If another overload matches, an overload ruled out by a disjoint literal
-    /// can remain in [`CallableBinding::overloads`] with no bound parameter types and only
+    /// types, and errors. An overload ruled out by a disjoint literal or a preferred variadic
+    /// match can remain in [`CallableBinding::overloads`] with no bound parameter types and only
     /// [`BindingError::UnmatchedOverload`]. Call [`Self::check_types_impl`] with
     /// [`CheckTypesMode::SignatureDetails`] for inferred types from every arity-compatible overload.
     pub(crate) fn check_types(
@@ -1765,7 +1765,7 @@ impl<'db> Bindings<'db> {
                 .find_map(|(binding, candidates)| {
                     let arguments = arguments.with_self(binding.bound_type);
                     let mut candidates = candidates.iter().copied().peekable();
-                    binding.check_direct_overloads(check, &arguments, false, |index, _| {
+                    binding.check_direct_overloads(check, &arguments, false, false, |index, _| {
                         candidates.next_if_eq(&index).is_some()
                     })
                 })?;
@@ -4523,10 +4523,6 @@ impl<'db> CallableBinding<'db> {
         // Signature details and provisional inference need the types of losing candidates too.
         // An expandable `*args` can also change which parameters the arguments match.
         let can_defer = mode == CheckTypesMode::Finalize && !should_retry_after_provisional_arity;
-        // If a variadic match succeeds, step 4 discards the other overloads. Otherwise
-        // the pending check tries them before expanding arguments or reporting errors.
-        let prefer_variadic =
-            can_defer && self.overloads.len() > 1 && self.prefers_variadic_overloads();
         let check = OverloadCheckContext {
             db,
             env,
@@ -4537,9 +4533,9 @@ impl<'db> CallableBinding<'db> {
             check,
             &call_arguments,
             should_retry_after_provisional_arity,
+            can_defer,
             |_, overload| {
-                (!prefer_variadic || overload.variadic_argument_matched_to_variadic_parameter)
-                    && (!can_defer || !overload.has_disjoint_literal_argument(db, &call_arguments))
+                !can_defer || !overload.has_disjoint_literal_argument(db, &call_arguments)
             },
         ) {
             pending.finish_bound(&call_arguments, &argument_expansions);
@@ -4550,7 +4546,8 @@ impl<'db> CallableBinding<'db> {
     /// or expanding the arguments.
     ///
     /// `is_direct_candidate` may defer overloads that cannot be selected if any
-    /// direct candidate accepts the unexpanded arguments.
+    /// direct candidate accepts the unexpanded arguments. With `can_prefer_variadic`
+    /// enabled, the predicate may be called out of declaration order.
     ///
     /// Returns `None` if overload resolution is complete, even if the call
     /// failed. Otherwise, the caller must finish the pending check, which
@@ -4560,6 +4557,7 @@ impl<'db> CallableBinding<'db> {
         check: OverloadCheckContext<'a, 'db>,
         call_arguments: &CallArguments<'_, 'db>,
         should_retry_after_provisional_arity: bool,
+        can_prefer_variadic: bool,
         mut is_direct_candidate: impl FnMut(usize, &Binding<'db>) -> bool,
     ) -> Option<PendingOverloadCheck<'a, 'db>> {
         let OverloadCheckContext {
@@ -4607,15 +4605,34 @@ impl<'db> CallableBinding<'db> {
 
         // Step 2: Evaluate each remaining overload as a regular (non-overloaded) call to determine
         // whether it is compatible with the supplied argument list.
+        let prefer_variadic =
+            can_prefer_variadic && self.prefers_variadic_overloads(&overloads_for_expansion);
         let mut deferred = SmallVec::<[usize; 4]>::new();
         let mut found_match = false;
         for (index, overload) in self.matching_overloads_mut() {
-            if is_direct_candidate(index, overload) {
+            if (!prefer_variadic || overload.variadic_argument_matched_to_variadic_parameter)
+                && is_direct_candidate(index, overload)
+            {
                 overload.check_types(db, env, call_arguments, call_expression_tcx);
                 found_match = found_match || !overload.has_errors_affecting_overload_resolution();
             } else {
                 deferred.push(index);
             }
+        }
+        // If step 4 can't discard the other overloads, try them now. Keep literal
+        // mismatches deferred until we know that no direct candidate matches.
+        if prefer_variadic && !found_match {
+            deferred.retain(|index| {
+                let overload = &mut self.overloads[*index];
+                if overload.variadic_argument_matched_to_variadic_parameter
+                    || !is_direct_candidate(*index, overload)
+                {
+                    return true;
+                }
+                overload.check_types(db, env, call_arguments, call_expression_tcx);
+                found_match = found_match || !overload.has_errors_affecting_overload_resolution();
+                false
+            });
         }
         if found_match && !should_retry_after_provisional_arity {
             for index in deferred {
@@ -4888,7 +4905,7 @@ impl<'db> CallableBinding<'db> {
             return;
         }
 
-        if self.prefers_variadic_overloads() {
+        if self.prefers_variadic_overloads(indexes) {
             for &index in indexes {
                 let overload = &mut self.overloads[index];
                 if !overload.variadic_argument_matched_to_variadic_parameter {
@@ -4922,11 +4939,11 @@ impl<'db> CallableBinding<'db> {
     /// a variadic parameter. Partial applications keep all candidates for a later call.
     ///
     /// [Step 4]: https://typing.python.org/en/latest/spec/overload.html#overload-call-evaluation
-    fn prefers_variadic_overloads(&self) -> bool {
+    fn prefers_variadic_overloads(&self, indexes: &[usize]) -> bool {
         !self.is_partial_application()
-            && self
-                .matching_overloads()
-                .any(|(_, overload)| overload.variadic_argument_matched_to_variadic_parameter)
+            && indexes
+                .iter()
+                .any(|&index| self.overloads[index].variadic_argument_matched_to_variadic_parameter)
     }
 
     /// Filter overloads based on [`Any`] or [`Unknown`] argument types.
