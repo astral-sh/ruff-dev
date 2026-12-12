@@ -217,6 +217,49 @@ fn shared_paths_are_selected_independently_in_each_builder() {
 }
 
 #[test]
+fn shared_path_limit_preserves_the_full_local_solution() {
+    let db = &setup_db();
+    let env = db.program_environment();
+    let choices = [
+        known_instance(db, KnownClass::Int),
+        known_instance(db, KnownClass::Str),
+    ];
+    let t = create_typevar(db, "T").map_bound_or_constraints(db, |_| {
+        Some(TypeVarBoundOrConstraints::Constraints(
+            TypeVarConstraints::new(db, choices.as_slice()),
+        ))
+    });
+    let builder = ConstraintSetBuilder::new();
+    let build = builder.unlimited();
+    let variables = ["U", "V", "W", "X"].map(|name| create_typevar(db, name));
+    let typevars = std::iter::once(t).chain(variables);
+    let inferable = TypeVarSet::from_typevars(db, typevars.clone());
+    let set = typevars.when_all(db, build, |var| binary_choice(db, build, var, choices));
+
+    // Five independent choices exceed the shared search budget. A custom budget
+    // bypasses sharing and gives us the expected paths in source order.
+    let solve = |paths| {
+        set.solutions_with(
+            db,
+            &env,
+            inferable,
+            SolutionBudget {
+                paths,
+                ..SolutionBudget::default()
+            },
+            ReportDiagnostics::Yes,
+            |_, bound| CandidateSolutions::default_solve(db, &env, &builder, bound),
+        )
+    };
+    let result = solve(SolutionBudget::default().paths);
+    assert!(matches!(
+        &result,
+        Ok(Solutions::Constrained(SolutionPaths::Complete(paths))) if paths.len() == 32
+    ));
+    assert_eq!(result, solve(32));
+}
+
+#[test]
 fn invalid_paths_respect_projection_budgets() {
     let db = setup_db();
     let db = &db;

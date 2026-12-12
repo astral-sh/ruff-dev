@@ -81,14 +81,35 @@ fn shared_candidates<'db>(
     inferable: TypeVarSet<'db>,
     diagnostics: ReportDiagnostics,
 ) -> Option<CandidateSolutions<'db>> {
+    const MAX_SHARED_BYTES: usize = 4096;
+
     set.query(|builder, when| {
+        // A small diagram can have exponentially many paths. Estimate how many fit in
+        // the cache assuming one binding per typevar in the diagram. If this search
+        // runs out of paths, the caller collects locally with its full budget.
+        let typevars = builder
+            .storage
+            .borrow()
+            .node_support(set.node)?
+            .iter()
+            .count();
+        let bytes_per_path = size_of::<super::CandidateSolution>()
+            + typevars * size_of::<CandidateTypeVarSolution>();
+        let paths = MAX_SHARED_BYTES / bytes_per_path;
+        if paths == 0 {
+            return None;
+        }
+
         let candidates = when
             .collect_candidates(
                 db,
                 &ProgramEnvironment::from_program(program),
                 inferable,
                 SolutionContext::bounded(
-                    SolutionBudget::default(),
+                    SolutionBudget {
+                        paths,
+                        ..SolutionBudget::default()
+                    },
                     &ConstructionBudget::Unlimited,
                     &SolutionCache::default(),
                 ),
@@ -104,8 +125,8 @@ fn shared_candidates<'db>(
             return None;
         }
 
-        // A small input can still yield many paths. Keep large results local to the builder.
-        (get_size2::GetSize::get_heap_size(&candidates) <= 4096).then_some(candidates)
+        // Bounds and diagnostics can allocate additional storage beyond the estimate.
+        (get_size2::GetSize::get_heap_size(&candidates) <= MAX_SHARED_BYTES).then_some(candidates)
     })
 }
 

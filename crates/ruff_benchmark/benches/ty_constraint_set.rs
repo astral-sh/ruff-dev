@@ -600,6 +600,43 @@ def check(make: Callable[[], {union}]) -> None:
     }
 }
 
+/// Each pair independently contributes either `int` or `str` as a lower bound for its type
+/// variable. With a constrained `T`, trying to share the 4,096 candidate paths can make the
+/// solver collect them twice when they exceed the cache's size limit.
+fn benchmark_large_solution_paths(criterion: &mut Criterion) {
+    setup_rayon();
+
+    let code = r#"
+        def infer[T: (int, str), A, B, C, D, E, F, G, H, I, J, K, L](
+            x: T,
+            a: tuple[A, object] | tuple[object, A],
+            b: tuple[B, object] | tuple[object, B],
+            c: tuple[C, object] | tuple[object, C],
+            d: tuple[D, object] | tuple[object, D],
+            e: tuple[E, object] | tuple[object, E],
+            f: tuple[F, object] | tuple[object, F],
+            g: tuple[G, object] | tuple[object, G],
+            h: tuple[H, object] | tuple[object, H],
+            i: tuple[I, object] | tuple[object, I],
+            j: tuple[J, object] | tuple[object, J],
+            k: tuple[K, object] | tuple[object, K],
+            l: tuple[L, object] | tuple[object, L],
+        ) -> T:
+            return x
+
+        def check(pair: tuple[int, str]) -> None:
+            infer(1, pair, pair, pair, pair, pair, pair, pair, pair, pair, pair, pair, pair)
+    "#;
+
+    criterion.bench_function("ty_micro[large_solution_paths]", |b| {
+        b.iter_batched_ref(
+            || setup_micro_case(code),
+            |Case { db }| assert_eq!(db.check().len(), 0),
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/5088>.
 ///
 /// Each string can constrain `T` directly or through its characters. Putting the long string
@@ -1348,6 +1385,7 @@ criterion_group!(
     benchmark_counterexample_behind_implied_bound,
     benchmark_many_upper_bound_callbacks,
     benchmark_incompatible_lower_bound_alternatives,
+    benchmark_large_solution_paths,
     benchmark_string_or_sequence_inference,
     benchmark_long_valid_bound_prefix,
     benchmark_pandas_tdd,
