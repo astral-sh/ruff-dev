@@ -1717,9 +1717,33 @@ impl<'db> Bindings<'db> {
         required_return_ty: Option<Type<'db>>,
     ) -> ControlFlow<()> {
         debug_assert!(required_return_ty.is_none() || mode == CheckTypesMode::Finalize);
+        let required_return_ty = required_return_ty.filter(|_| self.elements.len() > 1);
         let target = required_return_ty
             .and_then(Type::as_nominal_instance)
-            .filter(|ty| self.elements.len() > 1 && !ty.is_definition_generic(db));
+            .filter(|ty| !ty.is_definition_generic(db));
+
+        // A mixed union can simplify away a structural mismatch. Limit tag
+        // rejection to methods with a TypedDict receiver and signature
+        // (self: Self) -> Self, so every result is itself a TypedDict.
+        let tagged_target = match required_return_ty {
+            Some(Type::TypedDict(target))
+                if call_arguments.is_empty()
+                    && self.elements.iter().all(|element| {
+                        let [CallableItem::Regular(binding)] = element.items.as_slice() else {
+                            return false;
+                        };
+                        let [overload] = binding.overloads.as_slice() else {
+                            return false;
+                        };
+                        let [receiver] = overload.signature.parameters().as_slice() else {
+                            return false;
+                        };
+                        matches!(binding.bound_type, Some(Type::TypedDict(_)))
+                            && receiver.annotated_type() == overload.return_ty
+                            && matches!(overload.return_ty, Type::TypeVar(tv) if tv.typevar(db).is_self(db))
+                    }) => Some(target),
+            _ => None,
+        };
 
         for element in &mut self.elements {
             element.check_types(
@@ -1733,6 +1757,16 @@ impl<'db> Bindings<'db> {
             );
 
             if target.is_some_and(|target| element.rules_out_target(db, env, target)) {
+                return ControlFlow::Break(());
+            }
+
+            // Distinct TypedDict results survive union simplification. A required
+            // literal tag that contradicts the target therefore rules out this
+            // narrowing attempt, regardless of the remaining results.
+            if let Some(target) = tagged_target
+                && let Type::TypedDict(result) = element.return_type(db, env)
+                && result.has_conflicting_tag(db, target)
+            {
                 return ControlFlow::Break(());
             }
         }
