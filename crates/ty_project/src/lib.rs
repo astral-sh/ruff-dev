@@ -1167,6 +1167,22 @@ impl<'a> ProjectFiles<'a> {
             std::cmp::Reverse(bytes)
         });
 
+        // Imports of names from the standard library can trigger cold binding
+        // queries even without a subsequent module member lookup. Start some
+        // of these importers alongside the largest file on small projects.
+        let workers = rayon::current_num_threads();
+        if files.len() > workers && files.len() <= 64 {
+            let window = files.len().min(4 * workers);
+            files[1..window].sort_by_cached_key(|&file| {
+                db.unwind_if_revision_cancelled();
+                if ruff_db::source::is_notebook(db, file) {
+                    return std::cmp::Reverse(0);
+                }
+                let text = ruff_db::source::source_text(db, file);
+                std::cmp::Reverse(bundled_import_count(text.as_str(), db.vendored()))
+            });
+        }
+
         rayon::iter::Either::Right(parallel::schedule_in_order(files))
     }
 
@@ -1286,6 +1302,28 @@ where
     }
 }
 
+/// Approximate how many bundled modules supply named imports. Only a scheduling hint:
+/// we inspect the import header without parsing or resolving names in the project.
+fn bundled_import_count(source: &str, fs: &ruff_db::vendored::VendoredFileSystem) -> usize {
+    use ruff_db::vendored::VendoredPath;
+
+    let header = &source[..source.floor_char_boundary(source.len().min(16 * 1024))];
+    let mut seen = FxHashSet::default();
+    header
+        .lines()
+        .take(128)
+        .filter_map(|line| line.strip_prefix("from ")?.split_once(" import "))
+        .filter(|&(module, _)| {
+            if module.starts_with('.') || !seen.insert(module) {
+                return false;
+            }
+            let path = format!("stdlib/{}", module.replace('.', "/"));
+            fs.exists(VendoredPath::new(&format!("{path}.pyi")))
+                || fs.exists(VendoredPath::new(&format!("{path}/__init__.pyi")))
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::check_file_impl;
@@ -1303,6 +1341,22 @@ mod tests {
     use ty_python_core::semantic_index;
     use ty_python_semantic::Db as _;
     use ty_python_semantic::types::check_types;
+
+    #[test]
+    fn bundled_imports_count_distinct_modules_in_header() {
+        let fs = ty_vendored::file_system();
+        let source = "from pathlib import Path
+from pathlib import PurePath
+from collections.abc import (
+    Iterable,
+)
+from .pathlib import Path
+from local_module import x
+import sys";
+        assert_eq!(super::bundled_import_count(source, fs), 2);
+        let long = format!("#{}🦀\nfrom pathlib import Path", "x".repeat(16 * 1024 - 2));
+        assert_eq!(super::bundled_import_count(&long, fs), 0);
+    }
 
     #[test]
     fn check_file_skips_type_checking_when_file_cant_be_read() -> ruff_db::system::Result<()> {
