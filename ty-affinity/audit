@@ -1,0 +1,6 @@
+53/53 project names and check paths verified for the full public freeze.
+Not timed locally: ['ComfyUI', 'aiohttp', 'airflow', 'ansible', 'black', 'boto3', 'botocore', 'celery', 'core', 'cryptography', 'dask', 'django', 'flask', 'gradio', 'httpcore', 'httpx', 'jinja', 'langchain', 'langflow', 'luigi', 'manim', 'markitdown', 'matplotlib', 'networkx', 'numpy', 'open-webui', 'openai-python', 'pandas', 'prefect', 'pydantic', 'pytest', 'ray', 'requests', 'rich', 'salt', 'scikit-learn', 'scipy', 'scrapy', 'sentry-python', 'setuptools', 'sqlalchemy', 'starlette', 'streamlit', 'sympy', 'tensorflow', 'transformers', 'trio', 'typer', 'urllib3', 'uvicorn', 'wheel', 'yt-dlp']
+1 threads, output differences []
+largest RSS increase {'project': 'uvicorn', 'threads': '1', 'files': '45', 'exit': '1', 'file_match': 'True', 'exit_match': 'True', 'output_match': 'True', 'base_peak_KiB': '63988', 'candidate_peak_KiB': '64776', 'delta_KiB': '788', 'delta_percent': '1.2315', 'predicted_first_four_zero_based_ranks': ''}
+4 threads, output differences ['django']
+largest RSS increase {'project': 'fastapi', 'threads': '4', 'files': '54', 'exit': '1', 'file_match': 'True', 'exit_match': 'True', 'output_match': 'True', 'base_peak_KiB': '101404', 'candidate_peak_KiB': '104864', 'delta_KiB': '3460', 'delta_percent': '3.4121', 'predicted_first_four_zero_based_ranks': '[0, 3, 8, 13]'}

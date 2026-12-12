@@ -1,0 +1,11 @@
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+-e file:///workspace/proj/fastapi
+idna==3.21
+opentelemetry-api==1.46.0
+pydantic==2.14.4
+pydantic-core==2.50.5
+starlette==1.10.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5

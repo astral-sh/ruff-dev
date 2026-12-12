@@ -1,0 +1,73 @@
+diff --git a/crates/ty_project/src/lib.rs b/crates/ty_project/src/lib.rs
+index 7d9dc80751..4eebf4092d 100644
+--- a/crates/ty_project/src/lib.rs
++++ b/crates/ty_project/src/lib.rs
+@@ -1167,6 +1167,29 @@ impl<'a> ProjectFiles<'a> {
+             std::cmp::Reverse(bytes)
+         });
+ 
++        // Await expressions can involve both call inference and checking the await
++        // protocol. Start await-heavy files alongside the largest file.
++        let workers = rayon::current_num_threads().min(8);
++        if files.len() > workers {
++            let end = files.len().min(4 * workers);
++            let mut ranked: Vec<_> = (1..end)
++                .filter(|&i| !ruff_db::source::is_notebook(db, files[i]))
++                .map(|i| {
++                    let text = ruff_db::source::source_text(db, files[i]);
++                    let text = text.as_str();
++                    let end = text.floor_char_boundary(text.len().min(32 * 1024));
++                    (std::cmp::Reverse(text[..end].matches("await ").count()), i)
++                })
++                .collect();
++            ranked.sort_unstable();
++            ranked.truncate(workers - 1);
++            ranked.retain(|(std::cmp::Reverse(count), _)| *count > 0);
++            ranked.sort_unstable_by_key(|(_, i)| *i);
++            for (next, (_, i)) in ranked.into_iter().enumerate() {
++                files[next + 1..=i].rotate_right(1);
++            }
++        }
++
+         rayon::iter::Either::Right(parallel::schedule_in_order(files))
+     }
+ 
+@@ -1480,4 +1503,38 @@ mod tests {
+ 
+         Ok(())
+     }
++
++    #[test]
++    fn prioritize_await_heavy_files_without_losing_size_order() -> anyhow::Result<()> {
++        use rayon::iter::ParallelIterator;
++
++        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
++        let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
++        pool.install(|| {
++            let root = SystemPathBuf::from("/project");
++            let system = TestSystem::default();
++            let paths: Vec<_> = (0..6).map(|i| root.join(format!("m{i}.py"))).collect();
++            // Sizes decrease from left to right. Files 2 and 4 tie for the
++            // second highest count. The smaller file 3 has the most awaits.
++            for (i, count) in [0, 0, 1, 2, 1, 0].into_iter().enumerate() {
++                let source = format!(
++                    "#{}\nasync def f():\n    pass\n{}",
++                    "a".repeat(100 * (paths.len() - i)),
++                    "    await f()\n".repeat(count),
++                );
++                system
++                    .memory_file_system()
++                    .write_file_all(&paths[i], &source)?;
++            }
++            let metadata = ProjectMetadata::discover(&root, &system)?;
++            let db = ProjectDatabase::fallible(metadata, system)?;
++            let files = super::ProjectFiles::new(&db, db.project());
++            let scheduled = files.parallel_checks(&db, true);
++            // Drain on one worker to observe the assignment order deterministically.
++            let assigned: Vec<_> = serial.install(|| scheduled.collect());
++            let expected = [0, 2, 3, 1, 4, 5].map(|i| system_path_to_file(&db, &paths[i]).unwrap());
++            assert_eq!(assigned, expected);
++            Ok(())
++        })
++    }
+ }

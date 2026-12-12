@@ -1,0 +1,5 @@
+Swapped arguments 395 847 486 883
+0 1d34fb6825c74f8ee89f4a5f6b62b98ec9636b84a4b68df8cb7b72d141344c9a []
+1 0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a [(615, '/workspace/proj/django/django/db/models/fields/related_lookups.py'), (790, '/workspace/proj/django/django/db/models/lookups.py')]
+2 79af53f963ed0581517d13e2cdf8ed940a353a90800f7aa7517e738b4a058988 [(30, '/workspace/proj/django/django/db/models/sql/query.py'), (476, '/workspace/proj/django/django/db/models/sql/where.py')]
+3 5452745f9a0e52f44ceae20821de2116c677852041f06a7f0a69a42173193b6e [(30, '/workspace/proj/django/django/db/models/sql/query.py'), (476, '/workspace/proj/django/django/db/models/sql/where.py'), (615, '/workspace/proj/django/django/db/models/fields/related_lookups.py'), (790, '/workspace/proj/django/django/db/models/lookups.py')]

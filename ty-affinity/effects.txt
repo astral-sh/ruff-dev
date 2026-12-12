@@ -1,0 +1,2 @@
+4 threads. Observed across-mask paired improvement range (pp), absolute latency spread (%): [ 1.24650004 20.85231189] randomization p [8.564e-01 1.000e-04]
+1 threads. Observed across-mask paired improvement range (pp), absolute latency spread (%): [ 7.77012255 12.29386391] randomization p [0.4887 0.0011]
