@@ -1,0 +1,72 @@
+1 black rows
+wall reduction % 4.472 0.129 10.201
+CPU reduction % 2.286 -0.757 8.29
+utilization pp 2.333 1.527 2.882
+vc switches -27.0 -32.0 -24.0
+invc switches -1.5 -3.0 0.0
+steal pp -0.477 -1.092 0.437
+base aggregate steal % 3.763089005235602 throttled processes 26
+candidate aggregate steal % 3.3071796169746057 throttled processes 17
+1 black aa
+wall reduction % 8.267 -12.81 10.453
+CPU reduction % 2.266 -16.915 17.678
+utilization pp 0.524 -0.986 2.966
+vc switches 6.0 -1.5 16.5
+invc switches 0.0 -3.0 3.0
+steal pp -0.178 -2.13 0.77
+base aggregate steal % 4.2292171105730425 throttled processes 4
+candidate aggregate steal % 2.973290777759113 throttled processes 5
+1 aiohttp rows
+wall reduction % 10.152 3.962 12.151
+CPU reduction % 2.093 -1.15 8.403
+utilization pp 3.265 1.793 5.101
+vc switches -33.5 -37.0 -28.0
+invc switches 3.0 -5.0 6.0
+steal pp -0.258 -0.699 0.178
+base aggregate steal % 3.711489193982789 throttled processes 33
+candidate aggregate steal % 3.2172885831422415 throttled processes 14
+1 aiohttp aa
+wall reduction % 2.617 -8.127 10.638
+CPU reduction % 1.686 -4.774 12.918
+utilization pp -0.55 -1.987 0.393
+vc switches 2.5 -3.5 7.0
+invc switches 0.5 -2.0 5.0
+steal pp 0.017 -1.05 0.9
+base aggregate steal % 3.089474388123579 throttled processes 12
+candidate aggregate steal % 3.033557046979866 throttled processes 18
+2 black rows
+wall reduction % 10.454 1.323 17.199
+CPU reduction % 8.838 2.309 15.897
+utilization pp 0.692 -0.085 2.518
+vc switches -36.0 -41.0 -30.0
+invc switches -1.0 -2.0 2.0
+steal pp -0.432 -0.99 0.023
+base aggregate steal % 3.614169459071326 throttled processes 14
+candidate aggregate steal % 2.5026159748866412 throttled processes 13
+2 black aa
+wall reduction % 4.47 -11.952 15.883
+CPU reduction % 8.428 -2.444 21.038
+utilization pp -2.375 -3.048 0.468
+vc switches 0.5 -5.0 11.0
+invc switches -0.5 -7.0 4.0
+steal pp -0.208 -1.153 0.59
+base aggregate steal % 3.5493324649951155 throttled processes 11
+candidate aggregate steal % 2.9503360104900835 throttled processes 7
+2 aiohttp rows
+wall reduction % 6.192 -2.288 9.509
+CPU reduction % 3.099 -3.188 4.99
+utilization pp 3.672 2.618 4.397
+vc switches -32.0 -35.5 -28.0
+invc switches -4.0 -6.0 0.0
+steal pp -0.073 -0.683 0.473
+base aggregate steal % 3.228950103950104 throttled processes 29
+candidate aggregate steal % 3.6169338265515822 throttled processes 23
+2 aiohttp aa
+wall reduction % 4.569 -8.169 12.401
+CPU reduction % 2.934 -7.703 8.144
+utilization pp 0.71 -0.731 2.475
+vc switches -5.0 -7.0 8.0
+invc switches 0.0 -3.5 5.0
+steal pp 0.533 -1.945 0.774
+base aggregate steal % 3.4794799898037216 throttled processes 19
+candidate aggregate steal % 3.4139213602550478 throttled processes 12

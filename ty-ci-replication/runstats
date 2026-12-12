@@ -1,0 +1,11 @@
+set -eu
+cd /tmp/pop
+cand=$1
+n=$2
+shift 2
+python stats.py verify $cand "$@" >$cand.verify
+for i in 1 2; do
+ head -1 /proc/stat >> $cand.stat
+ python stats.py $n $cand "$@" >$cand.$i
+ head -1 /proc/stat >> $cand.stat
+done

@@ -1,0 +1,2 @@
+export VALGRIND_LIB=/tmp/vg/usr/libexec/valgrind
+exec /tmp/vg/usr/bin/valgrind --tool=cachegrind --cache-sim=no --branch-sim=no --cachegrind-out-file=/tmp/pop/cache$OUTNAME --log-file=/tmp/pop/cachelog$OUTNAME "$@"

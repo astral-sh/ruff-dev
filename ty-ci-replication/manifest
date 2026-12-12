@@ -1,0 +1,1 @@
+{"packages": [{"github_url": "https://github.com/aio-libs/aiohttp", "check_paths": ["aiohttp"]}, {"github_url": "https://github.com/psf/black", "check_paths": ["src"]}]}
