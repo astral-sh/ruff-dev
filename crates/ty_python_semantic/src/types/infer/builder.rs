@@ -26,6 +26,7 @@ use smallvec::SmallVec;
 use strum::IntoEnumIterator;
 use ty_module_resolver::{ModuleName, resolve_module};
 use ty_python_core::ast_ids::HasScopedUseId;
+use ty_python_core::predicate::StatementCall;
 use ty_python_core::statement::StatementInner;
 
 use super::{
@@ -33,7 +34,8 @@ use super::{
     DefinitionInferenceExtra, DefinitionTypes, ExpressionInference, ExpressionInferenceExtra,
     FrozenMap, FrozenSet, FrozenValueMap, FunctionDecoratorInference, InferenceRegion,
     OtherDefinitionInferenceExtra, ScopeInference, ScopeInferenceExtra, infer_deferred_types,
-    infer_definition_types, infer_expression_types, infer_unpack_types,
+    infer_definition_types, infer_expression_types, infer_statement_callee_types,
+    infer_unpack_types,
 };
 use crate::diagnostic::format_enumeration;
 use crate::place::{
@@ -640,6 +642,36 @@ impl<'a> MethodCall<'a> {
             }
             Self::GetWithDefault => TypedDictGetOverloads::WithDefault,
         })
+    }
+}
+
+/// Checks whether reachability can cheaply classify a direct call from its callee alone.
+///
+/// This only decides whether to cache the full call. Leave overload resolution and
+/// traversal of nested return types to reachability, which might never be queried.
+fn can_inline_statement_call<'db>(db: &'db dyn Db, callee: Type<'db>) -> bool {
+    let signatures = match callee {
+        Type::Dynamic(_) | Type::Never => return true,
+        Type::FunctionLiteral(function) => function.signature(db),
+        Type::Callable(callable) => callable.signatures(db),
+        Type::BoundMethod(method) => {
+            let Some(signatures) = method.unbound_signatures(db) else {
+                return false;
+            };
+            signatures
+        }
+        _ => return false,
+    };
+    let return_ty = match signatures.overloads.as_slice() {
+        [signature] => signature.return_ty,
+        // Common builtins like `print` have two overloads with the same return type.
+        [first, second] if first.return_ty == second.return_ty => first.return_ty,
+        _ => return false,
+    };
+    match return_ty {
+        Type::Dynamic(_) | Type::Never | Type::LiteralValue(_) | Type::ClassLiteral(_) => true,
+        Type::NominalInstance(instance) => !instance.is_definition_generic(db),
+        _ => false,
     }
 }
 
@@ -1712,9 +1744,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.setup_dataclass_field_specifiers();
 
         match expression.kind(self.db()) {
-            ExpressionKind::Callee => {
-                self.context.inference_flags |= InferenceFlags::CHECK_UNBOUND_TYPEVARS;
-                self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
+            ExpressionKind::StatementCall => {
+                self.infer_statement_call(
+                    expression.node_ref(self.db()).node(self.module()),
+                    infer_statement_callee_types(self.db(), expression),
+                );
             }
             ExpressionKind::Normal | ExpressionKind::Predicate { .. } => {
                 self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
@@ -2413,9 +2447,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 node_index: _,
                 value,
             }) => {
-                // If this is a call expression, we would have added an `IsNonTerminalCall`
-                // constraint, meaning this will be a standalone expression.
-                self.infer_maybe_standalone_expression(value, TypeContext::default());
+                self.infer_expression_statement(value);
             }
             ast::Stmt::If(if_statement) => self.infer_if_statement(if_statement),
             ast::Stmt::Try(try_statement) => self.infer_try_statement(try_statement),
@@ -2485,6 +2517,36 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             definition,
             &DeclaredAndInferredType::are_the_same_type(type_alias_ty),
         );
+    }
+
+    fn infer_expression_statement(&mut self, value: &ast::Expr) {
+        let tcx = TypeContext::default();
+        let Some(expression) = self.index.try_expression(value) else {
+            self.infer_expression(value, tcx);
+            return;
+        };
+
+        // Cache calls independently in open files so an edit to an unrelated
+        // import can invalidate the scope without rechecking the arguments.
+        // Class bodies need the expression region's dataclass field specifiers.
+        let db = self.db();
+        if let ast::Expr::Call(call) = value
+            && expression.kind(db) == ExpressionKind::StatementCall
+            && !self
+                .index
+                .scope(self.scope().file_scope_id(db))
+                .kind()
+                .is_class()
+            && !db.is_open_file(self.file())
+        {
+            let callee = infer_statement_callee_types(db, expression);
+            if can_inline_statement_call(db, callee.expression_type(&call.func)) {
+                self.infer_statement_call(value, callee);
+                return;
+            }
+        }
+
+        self.infer_standalone_expression_impl(value, expression, tcx);
     }
 
     fn infer_if_statement(&mut self, if_statement: &ast::StmtIf) {
@@ -10065,6 +10127,28 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         callable_type
     }
 
+    pub(super) fn finish_statement_callee(mut self, value: &ast::Expr) -> ExpressionInference<'db> {
+        self.setup_dataclass_field_specifiers();
+        let StatementCall { call, .. } =
+            StatementCall::from_expression(value).expect("expected a call statement");
+        self.infer_callee(&call.func);
+        self.into_expression_inference()
+    }
+
+    fn infer_statement_call(&mut self, value: &ast::Expr, callee: &ExpressionInference<'db>) {
+        let StatementCall { call, .. } =
+            StatementCall::from_expression(value).expect("expected a call statement");
+        self.extend_expression(callee);
+        let callable_type = callee.expression_type(&call.func);
+        let tcx = TypeContext::default();
+        let mut ty = self.infer_call_expression_impl(call, callable_type, tcx);
+        if let ast::Expr::Await(await_expr) = value {
+            self.finish_expression_type(&await_expr.value, ty, tcx);
+            ty = self.await_result_type(&await_expr.value, ty);
+        }
+        self.finish_expression_type(value, ty, tcx);
+    }
+
     fn infer_empty_list_or_set_constructor(
         &mut self,
         collection_class: KnownClass,
@@ -13267,11 +13351,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             typevar_binding_context,
             ref expression_cache,
             ref reachability_cache,
-            ref return_types_and_ranges,
             ref dataclass_field_specifiers,
 
             // These fields are type inference results, but do not affect the inference of a given
             // expression.
+            return_types_and_ranges: _,
             legacy_aliases: _,
             context: _,
             collection_use_constraints: _,
@@ -13308,9 +13392,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
         builder.expression_cache.clone_from(expression_cache);
         builder.reachability_cache.clone_from(reachability_cache);
-        builder
-            .return_types_and_ranges
-            .clone_from(return_types_and_ranges);
         builder
             .dataclass_field_specifiers
             .clone_from(dataclass_field_specifiers);
@@ -14296,5 +14377,41 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
                         .zip(safe_mutable_class.generic_origin(db, env))
                         .is_some_and(|(l, r)| l == r)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_db::files::system_path_to_file;
+    use ruff_db::parsed::parsed_module;
+    use ruff_db::system::DbWithWritableSystem as _;
+    use ruff_text_size::TextRange;
+    use ty_python_core::{ProgramFile, global_scope, semantic_index};
+
+    use super::{InferenceRegion, Type, TypeContext, TypeInferenceBuilder};
+    use crate::db::tests::setup_db;
+
+    #[test]
+    fn speculative_expression_inference_does_not_copy_prior_returns() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        db.write_file("/src/main.py", "")?;
+        let file = system_path_to_file(&db, "/src/main.py")?;
+        let env = db.program_environment();
+        let file = ProgramFile::new(&db, file, env.program(&db));
+        let module = parsed_module(&db, file.python_file(&db)).load(&db);
+        let mut builder = TypeInferenceBuilder::new(
+            &db,
+            &env,
+            InferenceRegion::Scope(global_scope(&db, file), TypeContext::default()),
+            semantic_index(&db, file),
+            &module,
+        );
+
+        // Nested overloads can keep several speculative builders alive at once.
+        builder.record_return_type(Type::Never, TextRange::default());
+        let speculative = builder.speculate();
+        let _ = builder.context.finish();
+        assert!(speculative.return_types_and_ranges.is_empty());
+        Ok(())
     }
 }

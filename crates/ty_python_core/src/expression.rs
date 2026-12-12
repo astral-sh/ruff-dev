@@ -96,19 +96,9 @@ pub enum ExpressionKind {
         context: ExpressionContext,
         in_loop: bool,
     },
-    /// The callable part of a call, such as `list[T]` in `list[T]()`.
-    ///
-    /// Type variables used to specialize the callable must already be bound. A constructor call
-    /// cannot introduce type variable bindings as a generic alias definition can:
-    ///
-    /// ```python
-    /// from typing import TypeVar
-    ///
-    /// T = TypeVar("T")
-    /// Items = list[T]  # Valid: defines a generic alias.
-    /// list[T]()  # Error: no generic context binds T.
-    /// ```
-    Callee,
+    /// A direct or awaited call statement whose callee is inferred independently
+    /// to determine whether control can continue past the statement.
+    StatementCall,
     /// An expression interpreted as a type, such as `int` in `self.x: int = 1`.
     TypeExpression,
 }

@@ -1474,6 +1474,323 @@ def _() -> NoReturn:
     C().die()
 ```
 
+### Calling a handler selected in a loop
+
+After `TypeIs` narrows the receiver, the handler it returns is known to terminate. Only the other
+branch can reach the next assignment.
+
+```py
+from typing import Callable
+from typing_extensions import Never, TypeIs
+
+class Error:
+    def handler(self) -> Callable[[], Never]:
+        return self.stop
+
+    def stop(self) -> Never:
+        raise RuntimeError
+
+def failed(value: Error | None) -> TypeIs[Error]:
+    return value is not None
+
+def run(value: Error | None, enabled: bool):
+    while enabled:
+        if failed(value):
+            value.handler()()
+        reveal_type(value)  # revealed: None
+        value = Error()
+```
+
+### Reassigning a callback after a terminal call
+
+If the loop runs, the first call to `stop` prevents the reassignment. Only the original callback can
+reach the final call, so that call must also be terminal.
+
+```py
+from typing import Callable, Never
+
+def run(stop: Callable[[], Never], flag: bool) -> Never:
+    while flag:
+        stop()
+        stop = stop()
+    reveal_type(stop)  # revealed: () -> Never
+    stop()
+```
+
+A generator expression can capture the callback from the enclosing loop.
+
+```py
+from typing import Callable, Never
+
+def run_generator(stop: Callable[[], Never], flag: bool) -> Never:
+    while flag:
+        next(stop for _ in range(2))()
+        stop = stop()
+    reveal_type(stop)  # revealed: () -> Never
+    stop()
+```
+
+The same applies when the loop reassigns the receiver of an awaited method call.
+
+```py
+from typing import Never
+
+class Handler:
+    async def stop(self) -> Never:
+        raise RuntimeError
+
+async def run_async(handler: Handler, flag: bool) -> Never:
+    while flag:
+        await handler.stop()
+        handler = await handler.stop()
+    reveal_type(handler)  # revealed: Handler
+    await handler.stop()
+```
+
+### Reassigning a global callback after a terminal call
+
+The first call to `stop` exits, so no later call to `run` can see the replacement callback.
+
+```py
+from sys import exit as stop
+from typing import Never
+
+def run() -> Never:
+    global stop
+    stop()
+    stop = [stop].pop
+```
+
+### Reassigning a nonlocal callback after a terminal call
+
+The same holds when the callback is captured from an enclosing function.
+
+```py
+import sys
+from typing import Never
+
+def outer():
+    stop = sys.exit
+
+    def run() -> Never:
+        nonlocal stop
+        stop()
+        stop = [stop].pop
+
+    run()
+```
+
+### Capturing a callback before a global declaration
+
+The generator reads `stop` in its own scope, so the enclosing function can declare `stop` as global
+after the call. The call still prevents the reassignment.
+
+```py
+from sys import exit as stop
+from typing import Never
+
+def run() -> Never:
+    next(stop for _ in range(2))()
+    global stop
+    stop = [stop].pop
+```
+
+### Calling a global callback through its module
+
+`callbacks.stop` reads the same binding that `run` would replace if the call returned.
+
+`callbacks.py`:
+
+```py
+from sys import exit as stop
+from typing import Never
+
+def run() -> Never:
+    global stop
+    import callbacks
+
+    callbacks.stop()
+    stop = [callbacks.stop].pop
+```
+
+### Calling a callback through a circular re-export
+
+`plugin.action` re-exports `app.stop` under a different name. Calling it prevents the reassignment,
+so `run` always calls the original `sys.exit`.
+
+`app.py`:
+
+```py
+from sys import exit as stop
+from typing import Never
+import plugin
+
+if input():
+    plugin.action()
+    stop = [plugin.action].pop
+
+def run() -> Never:
+    stop()
+```
+
+`plugin.py`:
+
+```py
+from app import stop as action
+```
+
+### Storing a terminal callback on an instance
+
+The constructor captures `stop`. If the branch runs, calling the stored callback exits before the
+assignment. Otherwise the final call still invokes `sys.exit`.
+
+```py
+from typing import Never
+
+def run(flag: bool) -> Never:
+    from sys import exit as stop
+
+    class Handler:
+        def __init__(self):
+            self.callback = stop
+
+    handler = Handler()
+    if flag:
+        handler.callback()
+        stop = [handler.callback].pop
+    stop()
+```
+
+### Copying a callback after a terminal call
+
+The replacement would return a copy of the very callback the constructor reads from `stop`.
+Inference converges even though checking this unreachable assignment depends on the type of `stop`.
+
+```py
+from copy import copy
+from typing import Never
+
+def run() -> Never:
+    from sys import exit as stop
+
+    class Handler:
+        def __init__(self):
+            self.callback = stop
+
+    handler = Handler()
+    handler.callback()
+    stop = iter([copy(handler.callback)]).__next__
+```
+
+### Selecting an overload for a lambda that captures a callback
+
+The lambda calls `sys.exit`, so `invoke` selects the overload that returns `Never`. The later
+assignment to `stop` cannot change the lambda's return type.
+
+```py
+from typing import Callable, Never, overload
+
+@overload
+def invoke(f: Callable[[], Never]) -> Never: ...
+@overload
+def invoke(f: Callable[[], None]) -> None: ...
+def invoke(f: Callable[[], None]) -> None:
+    f()
+
+def run() -> Never:
+    from sys import exit as stop
+
+    invoke(lambda: stop())
+    stop = lambda: 1
+```
+
+### Copying a captured callback in a loop
+
+The replacement depends on the type of `stop` and would change the lambda's return type on the next
+iteration. The first call to `invoke` exits before the copy, so only `sys.exit` reaches the final
+call.
+
+```py
+from copy import copy
+from typing import Callable, Never, overload
+
+@overload
+def invoke(f: Callable[[], Never]) -> Never: ...
+@overload
+def invoke(f: Callable[[], None]) -> None: ...
+def invoke(f: Callable[[], None]) -> None:
+    f()
+
+def run(flag: bool) -> Never:
+    from sys import exit as stop
+
+    while flag:
+        invoke(lambda: stop())
+        stop = iter([copy(stop)]).__next__
+    stop()
+```
+
+### Passing a captured boolean to an overloaded function
+
+The lambda returns `True`, so `stop_if` prevents the assignment of `False`. On every path that
+reaches the return statement, `x` is still true and `result` is unbound.
+
+```py
+from typing import Callable, Literal, Never, TypeVar, overload
+
+@overload
+def stop_if(x: Literal[True]) -> Never: ...
+@overload
+def stop_if(x: Literal[False]) -> None: ...
+def stop_if(x: bool) -> None:
+    if x:
+        raise ValueError
+
+T = TypeVar("T")
+
+def inner(fn: Callable[[], T]) -> T:
+    return fn()
+
+def run(flag: bool) -> int:
+    x = True
+    if flag:
+        stop_if(inner(lambda: x))
+        x = False
+    if not x:
+        result = 1
+    return result  # error: [unresolved-reference]
+```
+
+### Overload selection when `list` is shadowed
+
+Here `list()` constructs a `Wrapper`. The generator yields `True` on the first iteration, so
+`handler.test` exits before the assignment and the final call to `stop_if` is also terminal.
+
+```py
+from typing import Literal, Never, overload
+
+@overload
+def stop_if(x: Literal[True]) -> Never: ...
+@overload
+def stop_if(x: Literal[False]) -> None: ...
+def stop_if(x: bool) -> None:
+    if x:
+        raise ValueError
+
+class Wrapper:
+    test = staticmethod(stop_if)
+
+list = Wrapper
+
+def run(flag: bool) -> Never:
+    x = True
+    handler = list()
+    while flag:
+        handler.test(next(x for _ in [1]))
+        x = False
+    stop_if(x)
+```
+
 ### Awaiting async `NoReturn` functions
 
 Awaiting an async function annotated as returning `NoReturn` should be treated as terminal, just

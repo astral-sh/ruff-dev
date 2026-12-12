@@ -50,11 +50,10 @@ use crate::place::{
 };
 use crate::platform::PythonPlatform;
 use crate::predicate::{
-    CallableAndCallExpr, ClassPatternKeywordPredicateKind, ClassPatternPredicateKind,
-    MappingPatternEntryPredicateKind, MappingPatternPredicateKind, PatternPredicate,
-    PatternPredicateKind, Predicate, PredicateNode, PredicateOrLiteral, ScopedPredicateId,
-    SequencePatternPredicateKind, StarImportContext, StarImportPlaceholderPredicate, StatementCall,
-    SubjectElementPatternPredicate,
+    ClassPatternKeywordPredicateKind, ClassPatternPredicateKind, MappingPatternEntryPredicateKind,
+    MappingPatternPredicateKind, PatternPredicate, PatternPredicateKind, Predicate, PredicateNode,
+    PredicateOrLiteral, ScopedPredicateId, SequencePatternPredicateKind, StarImportContext,
+    StarImportPlaceholderPredicate, StatementCall, SubjectElementPatternPredicate,
 };
 use crate::re_exports::exported_names;
 use crate::reachability_constraints::{
@@ -2963,6 +2962,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.add_standalone_expression_impl(expression_node, ExpressionKind::Normal, None)
     }
 
+    fn get_or_add_standalone_expression(&mut self, node: &ast::Expr) -> Expression<'db> {
+        self.expressions_by_node
+            .get(&ExpressionNodeKey::from(node))
+            .copied()
+            .unwrap_or_else(|| self.add_standalone_expression(node))
+    }
+
     /// Record a predicate in the context in which Python tests it.
     fn add_predicate_expression(
         &mut self,
@@ -3029,7 +3035,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 Some(Statement::Definition(self.expect_single_definition(class)))
             }
             ast::Stmt::Expr(ast::StmtExpr { value, .. }) => {
-                Some(Statement::Expression(self.add_standalone_expression(value)))
+                // A call containing a lambda or collection use can already have a
+                // standalone expression for reachability. Share it with statement inference.
+                Some(Statement::Expression(
+                    self.get_or_add_standalone_expression(value),
+                ))
             }
             ast::Stmt::Assign(assign) => {
                 if let [ast::Expr::Name(name)] = &assign.targets[..] {
@@ -4805,12 +4815,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                             self.exception_context_stack_manager
                                 .record_deferred_terminal_context_manager_exit();
                         }
-                        let context_expr = &item.context_expr;
-                        let expression = self
-                            .expressions_by_node
-                            .get(&ExpressionNodeKey::from(context_expr))
-                            .copied()
-                            .unwrap_or_else(|| self.add_standalone_expression(context_expr));
+                        let expression = self.get_or_add_standalone_expression(&item.context_expr);
                         let predicate = PredicateOrLiteral::Predicate(Predicate {
                             node: PredicateNode::ContextManagerSuppresses {
                                 expression,
@@ -5509,9 +5514,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 // it significantly degrades performance. We thus cut scope here and add these
                 // constraints only at statement-level function calls, like `sys.exit()`, and not
                 // within sub-expressions like `3 + sys.exit()` etc.
-                if let Some(StatementCall { call, is_await }) =
-                    StatementCall::from_expression(value)
-                {
+                if let Some(StatementCall { call, .. }) = StatementCall::from_expression(value) {
                     let func = call.func.as_ref();
                     // Avoid creating reachability nodes for calls on unannotated collection
                     // literals. Without this short-circuit, performing reachability analysis
@@ -5533,14 +5536,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                             })
                             .is_none()
                     {
-                        let callable =
-                            self.add_standalone_expression_impl(func, ExpressionKind::Callee, None);
-                        let call_expr = self.add_standalone_expression(value);
+                        let call_expr = self.add_standalone_expression_impl(
+                            value,
+                            ExpressionKind::StatementCall,
+                            None,
+                        );
 
                         let predicate = Predicate {
-                            node: PredicateNode::IsNonTerminalCall(CallableAndCallExpr::new(
-                                self.db, callable, call_expr, is_await,
-                            )),
+                            node: PredicateNode::IsNonTerminalCall(call_expr),
                             is_positive: true,
                         };
 

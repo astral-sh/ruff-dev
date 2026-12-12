@@ -1227,11 +1227,35 @@ fn benchmark_typed_dict_get_many_groups(criterion: &mut Criterion) {
     for i in 0..200 {
         writeln!(code, "    a{i}: Literal[{i}]\n    b{i}: Literal[{i}]").ok();
     }
+    let mut final_calls = code.clone();
     code.push_str("\ndef check(data: Fields):\n");
     for i in 0..200 {
         writeln!(code, "    data.get(\"a{i}\", None)").ok();
     }
     benchmark_micro_case(criterion, "ty_micro[typed_dict_get_many_groups]", &code);
+
+    // Each call ends its function, so no later statement needs to know whether it returns.
+    // Looking up one key should avoid scanning the return types of all the other overloads.
+    for i in 0..200 {
+        writeln!(
+            final_calls,
+            "\ndef check_{i}(data: Fields) -> None:\n    data.get(\"a0\")"
+        )
+        .unwrap();
+    }
+    criterion.bench_function("ty_micro[typed_dict_get_final_calls]", |b| {
+        b.iter_batched_ref(
+            || {
+                // Check a closed file as the CLI does. Open files retain every call for edits.
+                let Case { mut db } = setup_micro_case(&final_calls);
+                db.set_check_mode(CheckMode::AllFiles);
+                db.freeze_open_files();
+                db
+            },
+            |db| assert!(db.check().is_empty()),
+            BatchSize::SmallInput,
+        );
+    });
 }
 
 /// Each variant gives `tag` and `kind` a distinct literal type. Using all those types as
