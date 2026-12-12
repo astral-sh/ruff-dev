@@ -16,8 +16,7 @@ timing. Both candidates passed 91 tests of ty_project. Each measurement
 checked the same 54 files, exit status and entire stdout and stderr.
 See audit13.jsonl for additional 1- and 4-thread native peak RSS and
 diagnostic checks for 483 files across all 13 projects where the bounded
-import rule could trigger at four threads. The timing claim is only for
-FastAPI. No corpus-wide effect is inferred.
+import rule could trigger at four threads. This page covers FastAPI. [Additional screens](peers.md) report timings and regressions on all twelve other projects affected at four threads. No corpus-wide effect is inferred.
 
 Use the [Python environment, source and dependencies freeze](https://github.com/astral-sh/ruff-dev/blob/ba2446ce4dfd29149e4e7ec93e59d1920f212226/ty-ci/README.md).
 Python 3.12.14, uv 0.12.19 and Rust 1.98.0 88d9e12ae. The Python helper
@@ -137,10 +136,10 @@ BA main loaded from slot 1 n 80 5.6
 
 An additional binary using LTO off reads a switch to control the import heuristic. Both arms here use the identical binary and relative code placement. The arm with the hint disabled is modified from main, so this check is excluded from the grader. Build switch.diff with the LTO-off profile as above. Save it as /workspace/switch and run python switch.py switch 16 128 fastapi.
 
-Batch 1 at 1 threads changed median paired time by +0.27% with MAD 10.678 pp.
+Batch 1 at 1 thread changed median paired time by +0.27% with MAD 10.678 pp.
 
 Batch 1 at 4 threads changed median paired time by -3.67% with MAD 3.148 pp.
 
 Batch 2 at 4 threads changed median paired time by -2.74% with MAD 3.563 pp.
 
-Batch 2 at 1 threads changed median paired time by -1.02% with MAD 6.856 pp.
+Batch 2 at 1 thread changed median paired time by -1.02% with MAD 6.856 pp.
