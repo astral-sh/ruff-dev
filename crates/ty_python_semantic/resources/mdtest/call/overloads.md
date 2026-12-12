@@ -3168,3 +3168,37 @@ def takes_str_or_float(x: float | str): ...
 
 takes_str_or_float(round(1.0))
 ```
+
+## Unpacked tuples in a nested call
+
+The second argument to `f` is an `int` in the first overload and a `TypeForm[int]` in the second.
+Passing the result to `identity` should preserve the first overload's interpretation of that
+argument.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from typing import overload
+from typing_extensions import TypeForm
+
+type Args = tuple[TypeForm[int], *tuple[int, ...]]
+
+@overload
+def f(*args: *Args) -> int: ...
+@overload
+def f(prefix: int, /, *args: *Args) -> int: ...
+def f(*args) -> int:
+    return 1
+
+def identity[T: int](x: T) -> T:
+    return x
+
+def check(n: int):
+    reveal_type(identity(f(int, 1)))  # revealed: int
+    reveal_type(identity(f(int, n)))  # revealed: int
+    reveal_type(identity(f(*(int, 1))))  # revealed: int
+    reveal_type(identity(f(*(int, n))))  # revealed: int
+```
