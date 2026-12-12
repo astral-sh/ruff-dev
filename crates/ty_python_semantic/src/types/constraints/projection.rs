@@ -25,6 +25,81 @@ pub(super) struct ProjectionKey<'db> {
     diagnostics: ReportDiagnostics,
 }
 
+impl<'db> ProjectionKey<'db> {
+    /// Reuse paths across builders when the diagram is cheap to freeze and may contain a
+    /// constrained type variable. A declared choice requires a search even for a simple
+    /// conjunction of bounds. Checking the builder's variable registry is a cost heuristic.
+    fn shared_candidates(
+        &self,
+        db: &'db dyn Db,
+        builder: &super::ConstraintSetBuilder<'db>,
+        construction: &ConstructionBudget,
+    ) -> Option<&'db CandidateSolutions<'db>> {
+        const MAX_ARENA: usize = 256;
+        // A shared solve must not bypass a caller's construction or traversal limits.
+        if !matches!(construction, ConstructionBudget::Unlimited)
+            || self.budget != SolutionBudget::default()
+        {
+            return None;
+        }
+        let super::Node::Interior(root) = self.node.node() else {
+            return None;
+        };
+        let storage = builder.storage.borrow();
+        if storage.compacted.is_some()
+            || storage.constraints.local.len() > MAX_ARENA
+            || storage.nodes.local.len() > MAX_ARENA
+            || storage.source_orders.local.len() > MAX_ARENA
+            || storage.typevars.len() > MAX_ARENA
+            || !storage
+                .typevars
+                .iter()
+                .any(|v| v.typevar(db).is_constrained(db))
+        {
+            return None;
+        }
+        // Local node IDs alone cannot identify the same solve across builders. Freezing
+        // retains the reachable constraints, their source order and the typevar registry.
+        let set = super::OwnedConstraintSetBuilder::build(&storage, root, self.source_order?);
+        drop(storage);
+        shared_candidates(db, self.program, set, self.inferable, self.diagnostics).as_ref()
+    }
+}
+
+/// Collect raw paths in isolation so callers with the same owned diagram can reuse them.
+/// Solution selection and the resulting type-term charges still belong to each caller.
+#[salsa::tracked(
+    returns(ref),
+    cycle_result=|_, _, _, _, _, _| None,
+    heap_size=ruff_memory_usage::heap_size,
+)]
+#[allow(clippy::needless_pass_by_value, reason = "Salsa owns the query key")]
+fn shared_candidates<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    set: super::OwnedConstraintSet<'db>,
+    inferable: TypeVarSet<'db>,
+    diagnostics: ReportDiagnostics,
+) -> Option<CandidateSolutions<'db>> {
+    let candidates = set
+        .query(|_, when| {
+            when.collect_candidates(
+                db,
+                &ProgramEnvironment::from_program(program),
+                inferable,
+                SolutionContext::bounded(
+                    SolutionBudget::default(),
+                    &ConstructionBudget::Unlimited,
+                    &SolutionCache::default(),
+                ),
+                diagnostics,
+            )
+        })
+        .ok()?;
+    // A small input can still yield many paths. Keep large results local to the builder.
+    (get_size2::GetSize::get_heap_size(&candidates) <= 4096).then_some(candidates)
+}
+
 /// Limits for one projection, including preprocessing, path collection, and its result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SolutionBudget {
@@ -226,6 +301,25 @@ impl<'db> ConstraintSet<'db, '_> {
         )
     }
 
+    fn collect_candidates(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inferable: TypeVarSet<'db>,
+        context: SolutionContext<'_, 'db>,
+        diagnostics: ReportDiagnostics,
+    ) -> Result<CandidateSolutions<'db>, ProjectionError> {
+        CandidateSolutions::compute(
+            db,
+            env,
+            self,
+            inferable,
+            context,
+            UnspecializedTypeVarPolicy::Ignore,
+            CandidateSearch::All(diagnostics),
+        )
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn try_solutions_with(
         self,
@@ -243,14 +337,12 @@ impl<'db> ConstraintSet<'db, '_> {
     ) -> Result<Solutions<'db>, ProjectionError> {
         let diagram = self.diagram()?;
         let collect = || {
-            CandidateSolutions::compute(
+            self.collect_candidates(
                 db,
                 env,
-                self,
                 inferable,
                 SolutionContext::bounded(budget, construction, cache),
-                UnspecializedTypeVarPolicy::Ignore,
-                CandidateSearch::All(report_diagnostics),
+                report_diagnostics,
             )
         };
         if diagram.node.is_terminal() {
@@ -271,7 +363,13 @@ impl<'db> ConstraintSet<'db, '_> {
         let last = diagram.builder.storage.borrow_mut().last_projection.take();
         let projection = match last {
             Some(previous) if previous.0 == key => previous,
-            _ => Box::new((key, collect()?)),
+            _ => {
+                let candidates = match key.shared_candidates(db, diagram.builder, construction) {
+                    Some(paths) => paths.clone(),
+                    None => collect()?,
+                };
+                Box::new((key, candidates))
+            }
         };
         let result = projection.1.solve_with_budget(db, budget, choose);
         diagram.builder.storage.borrow_mut().last_projection = Some(projection);
