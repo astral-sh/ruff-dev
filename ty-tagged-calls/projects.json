@@ -1,0 +1,113 @@
+{
+  "uvicorn": {
+    "sha": "e6a0beeff64f1ebb94f68d98069b1e8d37045827",
+    "freeze": "types-click==7.1.8\ntypes-pyyaml==6.0.12.20261122\n",
+    "github_url": "https://github.com/encode/uvicorn",
+    "check_paths": [
+      "uvicorn"
+    ],
+    "install": false,
+    "deps": [
+      "types-click",
+      "types-pyyaml"
+    ]
+  },
+  "fastapi": {
+    "sha": "a11076c7e22a1d756f3641e7e4a8d8b4b886b229",
+    "freeze": "annotated-doc==0.0.7\nannotated-types==0.8.0\nanyio==4.16.0\nfastapi @ file:///tmp/fastapi\nidna==3.21\nopentelemetry-api==1.46.1\npydantic==2.14.4\npydantic-core==2.50.5\nstarlette==1.10.0\ntyping-extensions==4.16.0\ntyping-inspection==0.4.5\n",
+    "github_url": "https://github.com/fastapi/fastapi",
+    "check_paths": [
+      "fastapi"
+    ],
+    "install": true
+  },
+  "requests": {
+    "sha": "76dfda3dbbe33933fa68700320ad889a3b97aa6a",
+    "freeze": "certifi==2026.11.20\ncharset-normalizer==3.5.3\nidna==3.21\nurllib3==2.8.0\n",
+    "github_url": "https://github.com/psf/requests",
+    "check_paths": [
+      "src/requests"
+    ],
+    "install": false,
+    "deps": [
+      "charset-normalizer",
+      "idna",
+      "urllib3",
+      "certifi"
+    ]
+  },
+  "wheel": {
+    "sha": "f5ccd6db79dd9f1de9497ddb72bc022583a5c51c",
+    "freeze": "packaging==26.4\n",
+    "github_url": "https://github.com/pypa/wheel",
+    "check_paths": [
+      "src/wheel"
+    ],
+    "install": false,
+    "deps": [
+      "packaging"
+    ]
+  },
+  "httpcore": {
+    "sha": "10a658221deb38a4c5b16db55ab554b0bf731707",
+    "freeze": "certifi==2026.11.20\nh11==0.16.0\n",
+    "github_url": "https://github.com/encode/httpcore",
+    "check_paths": [
+      "httpcore"
+    ],
+    "install": false,
+    "deps": [
+      "certifi",
+      "h11"
+    ]
+  },
+  "typer": {
+    "sha": "2af372f774cbd108a2c00a2511701beaa8101325",
+    "freeze": "annotated-doc==0.0.7\nannotated-types==0.8.0\nmarkdown-it-py==4.3.0\nmdurl==0.1.2\npydantic==2.14.4\npydantic-core==2.50.5\npygments==2.21.0\nrich==15.0.0\nshellingham==1.5.4\ntyper @ file:///tmp/typer\ntyping-extensions==4.16.0\ntyping-inspection==0.4.5\n",
+    "github_url": "https://github.com/tiangolo/typer",
+    "check_paths": [
+      "typer"
+    ],
+    "install": true
+  },
+  "pydantic": {
+    "sha": "fbe42e12864312cf95ffb1592f943d1778306e4d",
+    "freeze": "annotated-types==0.8.0\npydantic @ file:///tmp/pydantic\npydantic-core==2.50.0\ntyping-extensions==4.16.0\ntyping-inspection==0.4.5\n",
+    "github_url": "https://github.com/pydantic/pydantic",
+    "check_paths": [
+      "pydantic"
+    ],
+    "install": true,
+    "deps": [
+      "annotated-types",
+      "pydantic-core",
+      "typing-extensions",
+      "typing-inspection"
+    ]
+  },
+  "markitdown": {
+    "sha": "06dd724d5ea980f03a25de87a02f5d25c68addd3",
+    "freeze": "beautifulsoup4==4.15.0\ncertifi==2026.11.20\ncharset-normalizer==3.5.3\nidna==3.21\nmarkdownify==1.2.4\nrequests==2.34.2\nsoupsieve==4.1.4\ntyping-extensions==4.16.0\nurllib3==2.8.0\n",
+    "github_url": "https://github.com/microsoft/markitdown",
+    "check_paths": [
+      "packages/markitdown/src/markitdown"
+    ],
+    "install": false,
+    "deps": [
+      "beautifulsoup4",
+      "requests",
+      "markdownify",
+      "charset-normalizer"
+    ]
+  },
+  "openai-python": {
+    "sha": "36545fd1769e316cf140b31551c54b6e4629743c",
+    "freeze": "annotated-types==0.8.0\nanyio==4.16.0\nh11==0.16.0\nhttpcore2==2.18.0\nhttpx2==2.18.0\nidna==3.21\njiter==0.19.0\nopenai @ file:///tmp/openai-python\npydantic==2.14.4\npydantic-core==2.50.5\nsniffio==1.3.1\ntruststore==0.10.5\ntyping-extensions==4.16.0\ntyping-inspection==0.4.5\n",
+    "github_url": "https://github.com/openai/openai-python",
+    "name": "openai",
+    "check_paths": [
+      "src/openai"
+    ],
+    "install": true
+  }
+}
