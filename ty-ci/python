@@ -1,0 +1,9 @@
+ec88ac9a2edd5dddf1503f1f152229bc23a9b6fb
+Python 3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]
+hypothesis==6.170.28
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+pygments==2.21.0
+pytest==9.2.0
+sortedcontainers==2.4.0

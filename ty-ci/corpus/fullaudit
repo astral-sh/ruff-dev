@@ -1,0 +1,13 @@
+set -eu
+cd /workspace/tfaudit
+exec 198>/tmp/rix.lock; flock -s 198
+name=$1
+pids=()
+for i in 0 1 2 3; do
+ SHARD=$i SHARDS=4 CHECK_THREADS=1 taskset -c $((i+1)) python audit.py $name >$name.audit1.$i &
+ pids+=($!)
+done
+for pid in "${pids[@]}";do wait "$pid";done
+cat $name.audit1.[0-3] >$name.audit1
+CHECK_THREADS=4 taskset -c 1-4 python audit.py $name >$name.audit4
+date -u +%FT%TZ >$name.auditdone

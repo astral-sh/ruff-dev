@@ -1,0 +1,5 @@
+set -eu
+cd /workspace/tfaudit
+export CHECK_THREADS=4
+flock -s /tmp/rix.lock taskset -c 1-4 python basic.py p6 $(python -c 'import json;print(*json.load(open("audit-order.json"))[:48])') >p6.early
+date -u +%FT%TZ >p6.earlydone

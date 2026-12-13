@@ -1,0 +1,25 @@
+set -eu
+cd /workspace/tfaudit
+until test -s sbase; do sleep 4; grep -q '^error:' baselinebuild && exit 1; done
+sleep 1
+echo '571761c62f43f532ba25f75239cdecc2382a6bb78387f39726aeb5767b32c93c  p6.patch' | sha256sum -c -
+source /workspace/ty-env.sh
+cd src
+git apply ../p6.patch
+export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo +1.98.0 --config ~/.cargo/config.toml build --offline --locked -p ty --release >../pb 2>&1
+cp target/release/ty ../p6
+cargo +1.98.0 --config ~/.cargo/config.toml test --offline --locked -p ty_python_semantic --lib --test mdtest >../pt 2>&1 || echo SEMANTIC_FAILED
+cargo +1.98.0 --config ~/.cargo/config.toml test --offline --locked -p ty_ide --lib >../pi 2>&1 || echo IDE_FAILED
+cd ..
+sha256sum sbase p6 p6.patch >p6hash
+grep -h 'test result:' pi pt >p6.summary || true
+bash fullaudit p6
+python summ.py p6 >p6view
+taskset -c 1-4 python rssrepeat.py p6 >p6.repeat
+cd construct
+for b in sbase p6;do
+ TY_MAX_PARALLELISM=1 ../$b check --python-version 3.12 >../probe.$b 2>&1 && echo 0 >../probe.$b.rc || echo $? >../probe.$b.rc
+done
+cd ..; sha256sum probe.sbase* probe.p6* >p6probehash
+date -u +%FT%TZ >p6.done

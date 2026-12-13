@@ -1,0 +1,4 @@
+export T=4
+taskset -c 0-3 python mrwall.py verify mrv6 numpy >ma6verify
+grep -q '"ok": true' ma6verify
+for i in a b;do taskset -c 0-3 python mrwall.py 10 mrv6 numpy >ma6.$i 2> ma6.$i.log;done

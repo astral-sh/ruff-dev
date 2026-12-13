@@ -1,0 +1,5 @@
+set -e
+cd /workspace/maprev
+source /workspace/ty-env.sh
+export CARGO_TARGET_DIR=/workspace/ruff/target CARGO_PROFILE_RELEASE_LTO=off CARGO_INCREMENTAL=1
+cargo +1.98.0 --config ~/.cargo/config.toml build --locked --offline -p ty --release && cp $CARGO_TARGET_DIR/release/ty /tmp/$1

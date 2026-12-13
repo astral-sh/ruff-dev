@@ -1,0 +1,38 @@
+--- 1 thread
++++ 4 threads
+@@ -56376,6 +56376,13 @@
+     |             |                                        |
+     |             |                                        Has type `int | None`
+     |             Has type `int`
++
++error[invalid-assignment]: Object of type `float` is not assignable to attribute `_output_splitter_overhead_time` of type `int`
++   --> python/ray/data/_internal/execution/operators/output_splitter.py:404:9
++    |
++404 |         self._output_splitter_overhead_time += time.perf_counter() - start_time
++    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++info: element `float*` of union `int | float*` is not assignable to `int`
+ 
+ error[unsupported-operator]: Unsupported `+` operation
+    --> python/ray/data/_internal/execution/operators/output_splitter.py:449:16
+@@ -171108,13 +171115,13 @@
+ 133 |             self.action_space.high * tf.ones_like(deterministic_actions),
+     |             ^^^^^^^^^^^^^^^^^^^^^^
+ 
+-error[missing-union-attribute]: Attribute `assign_add` is not defined on `int`, `ndarray[_AnyShape, dtype[Any]]`, `Tensor` in union `int | ndarray[_AnyShape, dtype[Any]] | Unknown | Tensor`
++error[missing-union-attribute]: Attribute `assign_add` is not defined on `int`, `ndarray[_AnyShape, dtype[Any]]`, `Tensor` in union `int | ndarray[_AnyShape, dtype[Any]] | Any | Tensor`
+    --> python/ray/rllib/utils/exploration/ornstein_uhlenbeck_noise.py:160:17
+     |
+ 160 |                 self.last_timestep.assign_add(1)
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ 
+-error[missing-union-attribute]: Attribute `assign` is not defined on `int`, `ndarray[_AnyShape, dtype[Any]]`, `Tensor` in union `int | ndarray[_AnyShape, dtype[Any]] | Unknown | Tensor`
++error[missing-union-attribute]: Attribute `assign` is not defined on `int`, `ndarray[_AnyShape, dtype[Any]]`, `Tensor` in union `int | ndarray[_AnyShape, dtype[Any]] | Any | Tensor`
+    --> python/ray/rllib/utils/exploration/ornstein_uhlenbeck_noise.py:162:17
+     |
+ 162 |                 self.last_timestep.assign(tf.cast(timestep, tf.int64))
+@@ -347025,4 +347032,4 @@
+ info:   5. /workspace/proj/ray/.venv/lib/python3.12/site-packages (site-packages)
+ info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
+ 
+-Found 34456 diagnostics
++Found 34457 diagnostics

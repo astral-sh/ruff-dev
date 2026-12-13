@@ -1,0 +1,6 @@
+cd /workspace/tfaudit/mixed
+exec 198>/tmp/rix.lock; flock -s 198
+for b in "$@";do
+ TY_MAX_PARALLELISM=1 ../$b check --python-version 3.12 >../mixed.$b 2>&1
+ echo $? >../mixed.$b.rc
+done
