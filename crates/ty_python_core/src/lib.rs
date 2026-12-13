@@ -1291,6 +1291,24 @@ mod tests {
         test_case_with_path("test.py", content)
     }
 
+    #[test]
+    fn dictionary_key_bindings_require_a_possible_use() {
+        for (body, bindings) in [
+            ("", 0),
+            ("def read(): return table[0]", 2),
+            ("table[0] = 42", 2),
+            ("func(**table)", 2),
+            ("x: 'Annotated[int, reveal_type(table[0])]'", 2),
+        ] {
+            let source = format!("table = {{0: 0, 1: 1}}\n{body}\n");
+            let TestCase { db, file } = test_case(&source);
+            let scope = global_scope(&db, program_file(&db, file));
+            let places = place_table(&db, scope);
+            assert_eq!(places.members().len(), bindings, "{body}");
+            assert!(places.symbol_id("table").is_some());
+        }
+    }
+
     fn test_case_with_path(path: &str, content: &str) -> TestCase {
         let db = TestDbBuilder::new()
             .with_file(path, content)

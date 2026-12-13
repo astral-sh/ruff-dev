@@ -279,6 +279,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     resolver_environment: ResolverEnvironment<'db>,
     python_version: PythonVersion,
     source_text: OnceCell<SourceText>,
+    may_use_dictionary_keys: OnceCell<bool>,
     /// Present when the file is checked for diagnostics.
     semantic_checker: Option<SemanticSyntaxChecker>,
     /// Whether the current statement is inside a `try` statement, including its `except`, `else`,
@@ -379,6 +380,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             resolver_environment: file.resolver_environment(db),
             python_version: file.python_version(db),
             source_text: OnceCell::new(),
+            may_use_dictionary_keys: OnceCell::new(),
             semantic_checker: db
                 .should_check_file(source_file)
                 .then(SemanticSyntaxChecker::default),
@@ -1763,6 +1765,19 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         }
     }
 
+    /// Synthetic dictionary key bindings refine subscript places within this file.
+    /// Other files see the type of the dictionary, never these bindings. A subscript
+    /// place requires an opening bracket, even inside a forward annotation: ty
+    /// only parses such annotations when their contents match the source text.
+    /// Keyword unpacking can also read key bindings without a subscript. Counting
+    /// either marker in comments and literals is deliberately conservative.
+    fn may_use_dictionary_keys(&self) -> bool {
+        *self.may_use_dictionary_keys.get_or_init(|| {
+            let source = self.source_text().as_str();
+            source.contains('[') || source.contains("**")
+        })
+    }
+
     // Creates a definition for each key-value assignment in the dictionary.
     //
     // If there are multiple targets, no definitions will be created.
@@ -1778,6 +1793,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let Ok(target) = targets.into_iter().exactly_one() else {
             return;
         };
+
+        if matches!(dict, ast::Expr::Dict(_)) && !self.may_use_dictionary_keys() {
+            return;
+        }
 
         if let Some(target) = MemberExprBuilder::visit_expr(target.into()) {
             self.add_dict_key_assignment_definitions_impl(&target, dict.into(), assignment);
