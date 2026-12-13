@@ -76,7 +76,7 @@ use crate::types::signatures::{
 };
 use crate::types::tuple::{TupleLength, TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::type_alias::walk_type_alias_arguments;
-use crate::types::typed_dict::TypedDictOpenness;
+use crate::types::typed_dict::{TypedDictOpenness, TypedDictType};
 use crate::types::typevar::{
     BoundTypeVarIdentity, TypeVarFreshening, TypeVarKind, TypeVarNonceGenerator, TypeVarSet,
 };
@@ -490,6 +490,50 @@ impl<'db> CallableItem<'db> {
     }
 }
 
+/// Receiver constraints shared by all speculative targets of a union of methods returning
+/// `Self`. Keep TypedDicts separate because a mixed union can absorb a conflicting variant.
+pub(in crate::types) enum SelfReturnConstraints<'db> {
+    Instances(Vec<NominalInstanceType<'db>>),
+    TypedDicts(Vec<TypedDictType<'db>>),
+}
+
+impl<'db> SelfReturnConstraints<'db> {
+    /// Reject a target only when a receiver's incompatibility survives union simplification.
+    /// This does not predict the exact specialization of `Self` for compatible targets.
+    pub(in crate::types) fn rules_out(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        target: Type<'db>,
+    ) -> bool {
+        match (self, target) {
+            (Self::Instances(receivers), Type::NominalInstance(target))
+                if !target.is_definition_generic(db) =>
+            {
+                receivers
+                    .iter()
+                    .any(|receiver| rules_out_nominal_target(db, env, *receiver, target))
+            }
+            (Self::TypedDicts(receivers), Type::TypedDict(target)) => receivers
+                .iter()
+                .any(|receiver| receiver.has_conflicting_tag(db, target)),
+            _ => false,
+        }
+    }
+}
+
+// Forming the union can remove a subtype that fails a structural check.
+// For a non-generic class target, an unrelated class rules out the entire call.
+fn rules_out_nominal_target<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    result: NominalInstanceType<'db>,
+    target: NominalInstanceType<'db>,
+) -> bool {
+    result.has_unrelated_class(db, target)
+        && !Type::NominalInstance(result).is_assignable_to(db, env, Type::NominalInstance(target))
+}
+
 /// A single element in a union of callables.
 /// This could be a single callable or an intersection of callables.
 /// If there are multiple items, they form an intersection.
@@ -544,22 +588,54 @@ impl<'db> BindingsElement<'db> {
         }
     }
 
-    /// Whether this element is a single bound `TypedDict` method with signature
-    /// `(self: Self) -> Self`. With no explicit arguments, only the receiver
-    /// contributes argument constraints on the return type.
-    fn is_typed_dict_method_returning_self(&self, db: &'db dyn Db) -> bool {
+    /// Find the receiver that constrains a bare `Self` return, if no other parameter
+    /// can contribute constraints on it. A class method binds `type[Self]`.
+    fn self_return_receiver(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Type<'db>> {
         let [CallableItem::Regular(binding)] = self.items.as_slice() else {
-            return false;
+            return None;
         };
         let [overload] = binding.overloads() else {
-            return false;
+            return None;
         };
-        let [receiver] = overload.signature.parameters().as_slice() else {
-            return false;
+        let Type::BoundMethod(method) = binding.callable_type else {
+            return None;
         };
-        matches!(binding.bound_type, Some(Type::TypedDict(_)))
-            && receiver.annotated_type() == overload.return_ty
-            && matches!(overload.return_ty, Type::TypeVar(tv) if tv.typevar(db).is_self(db))
+        let bound = binding.bound_type?;
+        let Type::TypeVar(var) = overload.return_ty else {
+            return None;
+        };
+        let context = overload.signature.generic_context?;
+        let [receiver, rest @ ..] = overload.signature.parameters().as_slice() else {
+            return None;
+        };
+        if !var.typevar(db).is_self(db)
+            || context.len(db) != 1
+            || !var.is_inferable(db, context.inferable_typevars(db))
+            || !receiver.is_positional()
+            || rest.iter().any(|parameter| {
+                parameter
+                    .annotated_type()
+                    .references_typevar_through_aliases(db, env, var.typevar(db).identity(db))
+            })
+        {
+            return None;
+        }
+
+        match receiver.annotated_type() {
+            Type::TypeVar(tv) if tv == var && !method.class_method(db) => Some(bound),
+            Type::SubclassOf(cls)
+                if cls.into_type_var() == Some(var)
+                    && method.class_method(db)
+                    && matches!(bound, Type::ClassLiteral(_) | Type::SubclassOf(_)) =>
+            {
+                bound.to_instance_approximation(db, env)
+            }
+            _ => None,
+        }
     }
 
     /// Whether this finalized element rules out narrowing the call to a non-generic class.
@@ -573,13 +649,9 @@ impl<'db> BindingsElement<'db> {
             return true;
         }
 
-        // Forming the union can remove a subtype that fails a structural check.
-        // For a non-generic class target, an unrelated class rules out the entire call.
-        let result = self.return_type(db, env);
-        result
+        self.return_type(db, env)
             .as_nominal_instance()
-            .is_some_and(|ty| ty.has_unrelated_class(db, target))
-            && !result.is_assignable_to(db, env, Type::NominalInstance(target))
+            .is_some_and(|result| rules_out_nominal_target(db, env, result, target))
     }
 
     /// Check types for all bindings in this element.
@@ -1441,6 +1513,37 @@ impl<'db> Bindings<'db> {
         ignored_declared_constraints
     }
 
+    /// Collect receiver constraints once, before cloning bindings for individual targets.
+    /// Fall back to full inference for unions with overloads or other sources of constraints.
+    pub(in crate::types) fn self_return_constraints(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<SelfReturnConstraints<'db>> {
+        if self.elements.len() < 2 {
+            return None;
+        }
+        let mut receivers = self
+            .elements
+            .iter()
+            .map(|element| element.self_return_receiver(db, env))
+            .peekable();
+        match receivers.peek()? {
+            Some(Type::NominalInstance(_)) => receivers
+                .map(|ty| {
+                    ty?.as_nominal_instance()
+                        .filter(|ty| !ty.is_definition_generic(db))
+                })
+                .collect::<Option<_>>()
+                .map(SelfReturnConstraints::Instances),
+            Some(Type::TypedDict(_)) => receivers
+                .map(|ty| ty?.as_typed_dict())
+                .collect::<Option<_>>()
+                .map(SelfReturnConstraints::TypedDicts),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if every element of the union contains an intersection element with a matching
     /// overload that satisfies the provided closure, or `false` otherwise.
     pub(crate) fn satisfies(&self, f: impl Fn(&Binding<'db>) -> bool) -> bool {
@@ -1740,18 +1843,6 @@ impl<'db> Bindings<'db> {
             .and_then(Type::as_nominal_instance)
             .filter(|ty| !ty.is_definition_generic(db));
 
-        // A mixed union can absorb a conflicting variant. Only reject a tag
-        // mismatch when every successful call returns a TypedDict.
-        let tagged_target = required_return_ty
-            .and_then(Type::as_typed_dict)
-            .filter(|_| {
-                call_arguments.is_empty()
-                    && self
-                        .elements
-                        .iter()
-                        .all(|element| element.is_typed_dict_method_returning_self(db))
-            });
-
         for element in &mut self.elements {
             element.check_types(
                 db,
@@ -1764,16 +1855,6 @@ impl<'db> Bindings<'db> {
             );
 
             if target.is_some_and(|target| element.rules_out_target(db, env, target)) {
-                return ControlFlow::Break(());
-            }
-
-            // Distinct TypedDict results survive union simplification. A required
-            // literal tag that contradicts the target therefore rules out this
-            // narrowing attempt, regardless of the remaining results.
-            if let Some(target) = tagged_target
-                && let Type::TypedDict(result) = element.return_type(db, env)
-                && result.has_conflicting_tag(db, target)
-            {
                 return ControlFlow::Break(());
             }
         }

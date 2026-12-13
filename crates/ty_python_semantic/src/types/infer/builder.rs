@@ -6309,7 +6309,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             None
         };
 
+        // The raw return type of a method returning `Self` doesn't include the
+        // constraints from its bound receiver. Apply those before speculating.
+        // Wider results can still be useful when we require only the full union.
+        let receiver_constraints = if !narrow_targets.is_empty()
+            && !should_retry_union
+            && !call_expression_tcx.is_inferred()
+        {
+            bindings.self_return_constraints(db, env)
+        } else {
+            None
+        };
+
         let is_compatible_target = |target| {
+            if receiver_constraints
+                .as_ref()
+                .is_some_and(|receivers| receivers.rules_out(db, env, target))
+            {
+                return false;
+            }
             bindings.satisfies(|overload| {
                 let inferable = overload
                     .signature

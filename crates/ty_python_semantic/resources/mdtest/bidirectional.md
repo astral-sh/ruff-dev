@@ -2516,6 +2516,48 @@ x2: tuple[list[str] | list[int]] = wrap_tuple((
 ))
 ```
 
+## Calling a method returning `Self` on a union of receivers
+
+An inherited class method returns an instance of the selected subclass. Neither subclass alone
+accounts for both possible results. The explicit argument still receives its declared parameter type
+as context.
+
+```py
+from typing import Self, TypedDict
+
+class Input(TypedDict):
+    value: int
+
+class Model:
+    @classmethod
+    def parse(cls, data: Input) -> Self:
+        return cls()
+
+class A(Model): ...
+class B(Model): ...
+
+def _(model: type[A | B]) -> A | None:
+    result: A | B
+    result = model.parse({"value": 1})
+    reveal_type(result)  # revealed: A | B
+    return model.parse({"value": 1})  # error: [invalid-explicit-return]
+```
+
+If one alternative returns an independent type variable, the expected type can specialize that
+alternative to the same type as the other receiver.
+
+```py
+class Factory:
+    @classmethod
+    def parse[T](cls, data: Input) -> T:
+        raise NotImplementedError
+
+def _(model: type[A | Factory]):
+    result: A | B
+    result = model.parse({"value": 1})
+    reveal_type(result)  # revealed: A
+```
+
 ## Copying a union of tagged dictionaries
 
 Each copy preserves the receiver's required tag. Trying either expected variant alone cannot narrow
