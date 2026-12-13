@@ -4676,14 +4676,15 @@ impl<'db> CallableBinding<'db> {
                 } else {
                     GenericRecovery::Required
                 };
-                if let Some(PendingRejection) = overload.check_types_with_recovery(
+                if let Some(pending) = overload.check_types_with_recovery(
                     db,
                     env,
                     call_arguments,
                     call_expression_tcx,
                     recovery,
+                    found_match,
                 ) {
-                    rejected.push(index);
+                    rejected.push((index, pending));
                     continue;
                 }
                 found_match = found_match || !overload.has_errors_affecting_overload_resolution();
@@ -4692,15 +4693,37 @@ impl<'db> CallableBinding<'db> {
             }
         }
         if found_match && !should_retry_after_provisional_arity {
-            for index in deferred.into_iter().chain(rejected) {
+            for index in
+                deferred
+                    .into_iter()
+                    .chain(rejected.into_iter().filter_map(|(index, pending)| {
+                        matches!(pending, PendingRejection::Inference).then_some(index)
+                    }))
+            {
                 self.overloads[index].mark_as_unmatched_overload();
             }
             self.resolve_direct_match(check, call_arguments);
             return None;
         }
         // Expansion and error selection need the complete binding of every direct candidate.
-        for index in rejected {
-            self.overloads[index].check_types(db, env, call_arguments, call_expression_tcx);
+        for (index, pending) in rejected {
+            let binding = &mut self.overloads[index];
+            match pending {
+                PendingRejection::Inference => {
+                    binding.check_types(db, env, call_arguments, call_expression_tcx);
+                }
+                PendingRejection::Arguments(progress) => {
+                    binding.validate_arguments(
+                        db,
+                        env,
+                        call_arguments,
+                        call_expression_tcx,
+                        &ConstraintSetBuilder::new(),
+                        progress,
+                        Validate::All,
+                    );
+                }
+            }
         }
         Some(PendingOverloadCheck {
             binding: self,
@@ -6612,55 +6635,27 @@ fn validate_keyword_unpack_key_type<'db>(
     }
 }
 
-impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
-    #[expect(clippy::too_many_arguments)]
-    fn new(
-        db: &'db dyn Db,
-        env: &'a ProgramEnvironment<'db>,
-        signature_type: Type<'db>,
-        constructor_kind: Option<ConstructorCallableKind>,
-        signature: &'a Signature<'db>,
-        arguments: &'a CallArguments<'a, 'db>,
-        argument_matches: &'a [MatchedArgument<'db>],
-        parameter_tys: &'a mut [Option<Type<'db>>],
-        call_expression_tcx: TypeContext<'db>,
-        errors: &'a mut Vec<BindingError<'db>>,
-        inferred: InferredCall<'db>,
-    ) -> Self {
-        let InferredCall {
-            inferable_typevars,
-            inference,
-            return_ty,
-            arguments_validated,
-            errors: inference_errors,
-            constraint_set_errors,
-            ignored_declared_constraints: _,
-        } = inferred;
-        errors.extend(inference_errors);
-        Self {
-            db,
-            env,
-            signature_type,
-            constructor_kind,
-            signature,
-            arguments,
-            argument_matches,
-            parameter_tys,
-            parameter_ty_builders: Vec::new(),
-            call_expression_tcx,
-            return_ty,
-            errors,
-            inferable_typevars,
-            inference,
-            arguments_validated,
-            constraint_set_errors,
-        }
-    }
+/// Work still needed to explain a definite overload rejection.
+enum PendingRejection<'db> {
+    /// No binding state was committed. Run location-aware inference.
+    Inference,
+    /// Inference and the argument prefix are committed. Resume validation only.
+    Arguments(ValidationProgress<'db>),
 }
 
-/// Generic inference rejected this candidate without committing binding state.
-/// Run call-site inference if we need the location of the error.
-struct PendingRejection;
+struct ValidationProgress<'db> {
+    next: usize,
+    parameter_ty_builders: Vec<Option<UnionBuilder<'db>>>,
+    arguments_validated: bool,
+    constraint_set_errors: Vec<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Validate {
+    All,
+    PauseOnRejection,
+    StopOnRejection,
+}
 
 fn enumerate_argument_types<'a, 'db>(
     arguments: &'a CallArguments<'a, 'db>,
@@ -9103,7 +9098,12 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                 })
     }
 
-    fn check_argument_types(&mut self, constraints: &ConstraintSetBuilder<'db>) {
+    fn check_argument_types(
+        &mut self,
+        constraints: &ConstraintSetBuilder<'db>,
+        start: usize,
+        mode: Validate,
+    ) -> Option<usize> {
         let paramspec = self.signature.parameters().as_paramspec_with_prefix();
         let paramspec_component_start = paramspec.and_then(|(prefix, paramspec)| {
             self.evaluate_paramspec_sub_call(constraints, prefix, paramspec)
@@ -9115,8 +9115,16 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
         };
 
         for (argument_index, adjusted_argument_index, argument, argument_types) in
-            enumerate_argument_types(self.arguments)
+            enumerate_argument_types(self.arguments).skip(start)
         {
+            if mode != Validate::All
+                && self
+                    .errors
+                    .last()
+                    .is_some_and(BindingError::affects_overload_resolution)
+            {
+                return (mode == Validate::PauseOnRejection).then_some(argument_index);
+            }
             let matched_parameters = &self.argument_matches[argument_index].parameters;
             if !matched_parameters.is_empty()
                 && matched_parameters
@@ -9165,6 +9173,7 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                 }
             }
         }
+        None
     }
 
     /// Invoke a sub-call for the given `ParamSpec` type variable, using the forwarded arguments.
@@ -10860,6 +10869,7 @@ impl<'db> Binding<'db> {
             arguments,
             call_expression_tcx,
             GenericRecovery::Required,
+            false,
         );
     }
 
@@ -10870,7 +10880,8 @@ impl<'db> Binding<'db> {
         arguments: &CallArguments<'_, 'db>,
         call_expression_tcx: TypeContext<'db>,
         recovery: GenericRecovery,
-    ) -> Option<PendingRejection> {
+        has_direct_match: bool,
+    ) -> Option<PendingRejection<'db>> {
         // Each overload is an independent inference problem. Two candidates can contain
         // typevars with the same identity but different specialized bounds, so sharing a
         // builder would make the second candidate reuse the first candidate's bounds.
@@ -10908,26 +10919,86 @@ impl<'db> Binding<'db> {
             .infer_structured(constraints)
             .or_else(|| call.infer(constraints, recovery))
         else {
-            return Some(PendingRejection);
+            return Some(PendingRejection::Inference);
         };
         self.ignored_declared_constraints = inferred.ignored_declared_constraints;
 
-        let mut checker = ArgumentTypeChecker::new(
+        self.return_ty = inferred.return_ty;
+        self.inferable_typevars = inferred.inferable_typevars;
+        self.inference = inferred.inference;
+        self.errors.extend(inferred.errors);
+        let mode = if recovery == GenericRecovery::Required {
+            Validate::All
+        } else if has_direct_match {
+            Validate::StopOnRejection
+        } else if arguments
+            .iter()
+            .any(|arg| matches!(arg, CallArgument::Keywords(_)))
+        {
+            // Validating **kwargs may use the inference builder. Keep its original storage.
+            Validate::All
+        } else {
+            Validate::PauseOnRejection
+        };
+        self.validate_arguments(
             db,
             env,
-            self.signature_type,
-            self.constructor_context.map(ConstructorContext::kind),
-            &self.signature,
             arguments,
-            &self.argument_matches,
-            &mut self.parameter_tys,
             call_expression_tcx,
-            &mut self.errors,
-            inferred,
-        );
-        checker.check_argument_types(constraints);
+            constraints,
+            ValidationProgress {
+                next: 0,
+                parameter_ty_builders: Vec::new(),
+                arguments_validated: inferred.arguments_validated,
+                constraint_set_errors: inferred.constraint_set_errors,
+            },
+            mode,
+        )
+        .map(PendingRejection::Arguments)
+    }
+
+    /// Only ordinary validation can be split. Forwarding a `ParamSpec` and validating
+    /// `**kwargs` require the original builder and always run in a single pass.
+    #[expect(clippy::too_many_arguments)]
+    fn validate_arguments(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        arguments: &CallArguments<'_, 'db>,
+        call_expression_tcx: TypeContext<'db>,
+        constraints: &ConstraintSetBuilder<'db>,
+        progress: ValidationProgress<'db>,
+        mode: Validate,
+    ) -> Option<ValidationProgress<'db>> {
+        let mut checker = ArgumentTypeChecker {
+            db,
+            env,
+            signature_type: self.signature_type,
+            constructor_kind: self.constructor_context.map(ConstructorContext::kind),
+            signature: &self.signature,
+            arguments,
+            argument_matches: &self.argument_matches,
+            parameter_tys: &mut self.parameter_tys,
+            call_expression_tcx,
+            errors: &mut self.errors,
+            return_ty: self.return_ty,
+            inferable_typevars: self.inferable_typevars,
+            inference: self.inference,
+            parameter_ty_builders: progress.parameter_ty_builders,
+            arguments_validated: progress.arguments_validated,
+            constraint_set_errors: progress.constraint_set_errors,
+        };
+
+        let pending = checker
+            .check_argument_types(constraints, progress.next, mode)
+            .map(|next| ValidationProgress {
+                next,
+                parameter_ty_builders: std::mem::take(&mut checker.parameter_ty_builders),
+                arguments_validated: checker.arguments_validated,
+                constraint_set_errors: std::mem::take(&mut checker.constraint_set_errors),
+            });
         (self.inferable_typevars, self.inference, self.return_ty) = checker.finish();
-        None
+        pending
     }
 
     fn check_keyword_unpack_key_types(

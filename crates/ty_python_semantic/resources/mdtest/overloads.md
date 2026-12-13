@@ -2297,3 +2297,18 @@ def test_context(text: str, number: int):
     reveal_type(convert(number))  # revealed: bytes
     reveal_type(convert([text]))  # revealed: list[str]
 ```
+
+A direct match makes later argument errors of a rejected overload irrelevant. An overload with no
+matching alternative still needs all its errors.
+
+```py
+@overload
+def choose_two(first: int, second: int) -> int: ...
+@overload
+def choose_two(first: bytes, second: bytes) -> bytes: ...
+def choose_two(first, second): ...
+
+reveal_type(choose_two(1, 2))  # revealed: int
+reveal_type(choose_two(b"first", b"second"))  # revealed: bytes
+choose_two(1j, 1j)  # error: [no-matching-overload]
+```
