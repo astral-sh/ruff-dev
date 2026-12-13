@@ -2516,6 +2516,116 @@ x2: tuple[list[str] | list[int]] = wrap_tuple((
 ))
 ```
 
+## Calling a method returning `Self` on a union of receivers
+
+Without a fallback, the inherited class method returns an instance of the selected subclass. Neither
+subclass alone accounts for both possible results. The dictionary literal still receives `Input` as
+context.
+
+```py
+from typing import Self, TypedDict
+
+class Input(TypedDict):
+    value: int
+
+class Model:
+    @classmethod
+    def parse(cls, data: Input, *, fallback: Self | None = None) -> Self:
+        return fallback or cls()
+
+class A(Model): ...
+class B(Model): ...
+
+def _(model: type[A | B]) -> A | None:
+    result: A | B
+    result = model.parse({"value": 1})
+    reveal_type(result)  # revealed: A | B
+    return model.parse({"value": 1})  # error: [invalid-explicit-return]
+```
+
+A supplied fallback can widen `Self` to the base class, even when passed through `**kwargs`.
+
+```py
+def _(model: type[A | B], fallback: Model):
+    result: Model | None
+    result = model.parse({"value": 1}, fallback=fallback)
+    reveal_type(result)  # revealed: Model
+    result = model.parse({"value": 1}, **{"fallback": fallback})
+    reveal_type(result)  # revealed: Model
+```
+
+If one alternative returns an independent type variable, the expected type can specialize that
+alternative to the same type as the other receiver.
+
+```py
+class Factory:
+    @classmethod
+    def parse[T](cls, data: Input) -> T:
+        raise NotImplementedError
+
+def _(model: type[A | Factory]):
+    result: A | B
+    result = model.parse({"value": 1})
+    reveal_type(result)  # revealed: A
+```
+
+## Copying a union of tagged dictionaries
+
+Each copy preserves the receiver's required tag. Trying either expected variant alone cannot narrow
+the return type of the whole call.
+
+```py
+from typing import Literal, TypedDict
+
+class First(TypedDict):
+    kind: Literal["a"]
+
+class Second(TypedDict):
+    kind: Literal["b"]
+
+def _(value: First | Second) -> First | Second:
+    return value.copy()
+
+def _(value: First | Second) -> First | None:
+    result: First | Second = value.copy()
+    reveal_type(result)  # revealed: First | Second
+    return value.copy()  # error: [invalid-explicit-return]
+```
+
+A mixed return may absorb a conflicting variant through an intersection. Here an intermediate
+gradual tag allows the subtype to declare a different tag.
+
+```py
+from typing import Any
+from ty_extensions import Intersection, Not
+
+class Extra(TypedDict):
+    kind: Literal["b"]
+    spare: int
+
+class Middle(First):
+    kind: Any
+
+class Derived(Middle):
+    kind: Literal["b"]
+
+class Other(TypedDict):
+    spare: str
+
+class Concrete:
+    def copy(self) -> Intersection[Derived, Not[Other]]:
+        raise NotImplementedError
+
+class Generic:
+    def copy[T](self) -> T:
+        raise NotImplementedError
+
+def _(value: Extra | Concrete | Generic):
+    result: First | str
+    result = value.copy()
+    reveal_type(result)  # revealed: First
+```
+
 ## Narrowing a call to a union of generic functions
 
 `pick` can return either argument. When they have unrelated types, each possible return rules out

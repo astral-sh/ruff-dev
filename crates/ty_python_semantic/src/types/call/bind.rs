@@ -76,7 +76,7 @@ use crate::types::signatures::{
 };
 use crate::types::tuple::{TupleLength, TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::type_alias::walk_type_alias_arguments;
-use crate::types::typed_dict::TypedDictOpenness;
+use crate::types::typed_dict::{TypedDictOpenness, TypedDictType};
 use crate::types::typevar::{
     BoundTypeVarIdentity, TypeVarFreshening, TypeVarKind, TypeVarNonceGenerator, TypeVarSet,
 };
@@ -490,6 +490,50 @@ impl<'db> CallableItem<'db> {
     }
 }
 
+/// Receiver constraints shared by all speculative targets of a union of methods returning
+/// `Self`. A conflicting `TypedDict` tag rules out a target only in a union of `TypedDict` results.
+pub(in crate::types) enum SelfReturnConstraints<'db> {
+    Instances(Vec<NominalInstanceType<'db>>),
+    TypedDicts(Vec<TypedDictType<'db>>),
+}
+
+impl<'db> SelfReturnConstraints<'db> {
+    /// Reject a target only when a receiver's incompatibility survives union simplification.
+    /// This does not predict the exact specialization of `Self` for compatible targets.
+    pub(in crate::types) fn rules_out(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        target: Type<'db>,
+    ) -> bool {
+        match (self, target) {
+            (Self::Instances(receivers), Type::NominalInstance(target))
+                if !target.is_definition_generic(db) =>
+            {
+                receivers
+                    .iter()
+                    .any(|receiver| rules_out_nominal_target(db, env, *receiver, target))
+            }
+            (Self::TypedDicts(receivers), Type::TypedDict(target)) => receivers
+                .iter()
+                .any(|receiver| receiver.has_conflicting_tag(db, target)),
+            _ => false,
+        }
+    }
+}
+
+// Forming the union can remove a subtype that fails a structural check.
+// For a non-generic class target, an unrelated class rules out the entire call.
+fn rules_out_nominal_target<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    result: NominalInstanceType<'db>,
+    target: NominalInstanceType<'db>,
+) -> bool {
+    result.has_unrelated_class(db, target)
+        && !Type::NominalInstance(result).is_assignable_to(db, env, Type::NominalInstance(target))
+}
+
 /// A single element in a union of callables.
 /// This could be a single callable or an intersection of callables.
 /// If there are multiple items, they form an intersection.
@@ -544,6 +588,42 @@ impl<'db> BindingsElement<'db> {
         }
     }
 
+    /// Find the receiver that constrains a bare `Self` return.
+    fn self_return_receiver(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Type<'db>> {
+        let [CallableItem::Regular(binding)] = self.items.as_slice() else {
+            return None;
+        };
+        let [overload] = binding.overloads() else {
+            return None;
+        };
+        let Type::BoundMethod(method) = binding.callable_type else {
+            return None;
+        };
+        let bound = binding.bound_type?;
+        let var = overload.return_ty.as_typevar()?;
+        let context = overload.signature.generic_context?;
+        if !var.typevar(db).is_self(db) || !context.variables(db).eq([var]) {
+            return None;
+        }
+
+        let receiver = overload.signature.parameters().get_positional(0)?;
+        match receiver.annotated_type() {
+            Type::TypeVar(tv) if tv == var && !method.class_method(db) => Some(bound),
+            Type::SubclassOf(cls)
+                if cls.into_type_var() == Some(var)
+                    && method.class_method(db)
+                    && matches!(bound, Type::ClassLiteral(_) | Type::SubclassOf(_)) =>
+            {
+                bound.to_instance_approximation(db, env)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this finalized element rules out narrowing the call to a non-generic class.
     fn rules_out_target(
         &self,
@@ -555,13 +635,9 @@ impl<'db> BindingsElement<'db> {
             return true;
         }
 
-        // Forming the union can remove a subtype that fails a structural check.
-        // For a non-generic class target, an unrelated class rules out the entire call.
-        let result = self.return_type(db, env);
-        result
+        self.return_type(db, env)
             .as_nominal_instance()
-            .is_some_and(|ty| ty.has_unrelated_class(db, target))
-            && !result.is_assignable_to(db, env, Type::NominalInstance(target))
+            .is_some_and(|result| rules_out_nominal_target(db, env, result, target))
     }
 
     /// Check types for all bindings in this element.
@@ -1423,6 +1499,37 @@ impl<'db> Bindings<'db> {
         ignored_declared_constraints
     }
 
+    /// Collect receiver constraints once, before cloning bindings for individual targets.
+    /// The caller must establish that no explicit argument constrains `Self`.
+    pub(in crate::types) fn self_return_constraints(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<SelfReturnConstraints<'db>> {
+        if self.elements.len() < 2 {
+            return None;
+        }
+        let mut receivers = self
+            .elements
+            .iter()
+            .map(|element| element.self_return_receiver(db, env))
+            .peekable();
+        match receivers.peek()? {
+            Some(Type::NominalInstance(_)) => receivers
+                .map(|ty| {
+                    ty?.as_nominal_instance()
+                        .filter(|ty| !ty.is_definition_generic(db))
+                })
+                .collect::<Option<_>>()
+                .map(SelfReturnConstraints::Instances),
+            Some(Type::TypedDict(_)) => receivers
+                .map(|ty| ty?.as_typed_dict())
+                .collect::<Option<_>>()
+                .map(SelfReturnConstraints::TypedDicts),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if every element of the union contains an intersection element with a matching
     /// overload that satisfies the provided closure, or `false` otherwise.
     pub(crate) fn satisfies(&self, f: impl Fn(&Binding<'db>) -> bool) -> bool {
@@ -1717,9 +1824,10 @@ impl<'db> Bindings<'db> {
         required_return_ty: Option<Type<'db>>,
     ) -> ControlFlow<()> {
         debug_assert!(required_return_ty.is_none() || mode == CheckTypesMode::Finalize);
+        let required_return_ty = required_return_ty.filter(|_| self.elements.len() > 1);
         let target = required_return_ty
             .and_then(Type::as_nominal_instance)
-            .filter(|ty| self.elements.len() > 1 && !ty.is_definition_generic(db));
+            .filter(|ty| !ty.is_definition_generic(db));
 
         for element in &mut self.elements {
             element.check_types(
