@@ -2246,15 +2246,18 @@ reveal_type(shaped.value)  # revealed: Unknown
 
 ## A rejected specialization does not prevent a direct or expanded match
 
+Neither overload accepts the whole union. Expanding it lets each overload match one member.
+
 ```py
 from typing import TypeVar, overload
 
 T = TypeVar("T", int, str)
+B = TypeVar("B", bound=bytes)
 
 @overload
 def choose(value: T) -> T: ...
 @overload
-def choose(value: bytes) -> bytes: ...
+def choose(value: B) -> B: ...
 def choose(value: object) -> object:
     return value
 
@@ -2263,6 +2266,19 @@ def test(i: int, b: bytes, both: int | bytes):
     reveal_type(choose(b))  # revealed: bytes
     reveal_type(choose(both))  # revealed: int | bytes
     choose(1j)  # error: [no-matching-overload]
+```
+
+The first overload can infer `T` from the list before the second argument rules it out. After
+expansion, the `int` branch still needs that specialization.
+
+```py
+@overload
+def combine(x: T | list[T], y: T) -> T: ...
+@overload
+def combine(x: list[int], y: B) -> B: ...
+def combine(x, y): ...
+def test_structured(xs: list[int], both: int | bytes):
+    reveal_type(combine(xs, both))  # revealed: int | bytes
 ```
 
 Partial application must discard the incompatible generic signature even if the remaining signature
@@ -2278,6 +2294,14 @@ def bind(value: object) -> bytes: ...
 def bind(value): ...
 
 reveal_type(partial(bind, 1j)())  # revealed: bytes
+```
+
+When only the expected return type conflicts, we retry the first overload using the argument alone.
+It returns `int`, even though the fallback would satisfy the assignment.
+
+```py
+def test_expected_type(i: int):
+    result: bytes = bind(i)  # error: [invalid-assignment]
 ```
 
 A bounded type variable always supplies its bound as an argument context. Losing overloads with a
