@@ -1,0 +1,5 @@
+project,threads,batch,base_ms,patch_ms,reduction_pct,ratio_MAD_pp,base_peak_KiB,patch_peak_KiB,peak_delta_KiB,peak_delta_pct,matches
+phone,1,repro/keyt1,7403.096,5816.588,20.633,4.422,498070.0,325028.0,-173042.0,-34.743,True
+phone,4,repro/keyt1,2936.153,2543.291,13.002,2.081,461260.0,279028.0,-182232.0,-39.507,True
+phone,1,repro/keyt2,7013.954,5923.712,15.329,2.672,498090.0,324088.0,-174002.0,-34.934,True
+phone,4,repro/keyt2,3032.418,2535.65,15.755,2.756,463256.0,278488.0,-184768.0,-39.885,True
