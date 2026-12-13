@@ -1,0 +1,8 @@
+set -eu
+export BASELINE=off PAIRS=12
+python probe112.py >safety112.txt
+python bench112.py audit guard112 phones >guard112-audit.csv
+for b in 1 2; do python bench112.py "$b" guard112 phones >"guard112-$b.csv"; done
+python summary.py guard112-{audit,1,2}.csv >guard112-summary.csv
+sha256sum off guard112 sr112/*.rs guard112.patch >guard112-digests
+python inspect112.py >guard112-results
