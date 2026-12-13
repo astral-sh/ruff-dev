@@ -919,6 +919,39 @@ value: list[Node] = [
     );
 }
 
+/// Only the non-generic overload accepts a string. Trying every alternative in
+/// `Rows` as a return context for the generic overload multiplies the work per call.
+fn benchmark_generic_overload_return_context(criterion: &mut Criterion) {
+    setup_rayon();
+
+    let rows = (0..32).map(|i| format!("list[Literal[{i}]]")).join(" | ");
+    let calls = (0..64)
+        .map(|i| format!(r#"row_{i}: Rows = read("int")"#))
+        .join("\n");
+    let code = format!(
+        r#"
+from typing import Any, Literal, overload
+
+@overload
+def read[T](target: type[T]) -> list[T]: ...
+@overload
+def read(target: str) -> list[Any]: ...
+def read(target): ...
+
+type Rows = {rows}
+{calls}
+"#
+    );
+
+    criterion.bench_function("ty_micro[generic_overload_return_context]", |b| {
+        b.iter_batched_ref(
+            || setup_micro_case(&code),
+            |Case { db }| assert_eq!(db.check().len(), 0),
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 fn benchmark_invariant_generic_return_union(criterion: &mut Criterion) {
     const NUM_VARIANTS: usize = 21;
 
@@ -1354,6 +1387,7 @@ criterion_group!(
     benchmark_mixed_typed_dict_union_copy,
     benchmark_missing_key_typed_dict_union_copy,
     benchmark_recursive_typed_dict_union_contextual_inference,
+    benchmark_generic_overload_return_context,
     benchmark_invariant_generic_return_union,
     benchmark_invariant_list_protocol,
     benchmark_sequence_literal_union_access,
