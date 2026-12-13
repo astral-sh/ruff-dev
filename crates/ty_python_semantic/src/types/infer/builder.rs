@@ -6767,6 +6767,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 next_bindings = bindings.clone();
             }
 
+            // Losing candidates supply argument context only while another round is possible.
+            let last_round = inferred_types_converged || iteration == fixpoint_iteration_limit;
             next_bindings.check_types_impl(
                 db,
                 self.program_environment(),
@@ -6774,13 +6776,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &next_argument_types,
                 call_expression_tcx,
                 &self.dataclass_field_specifiers,
-                CheckTypesMode::Provisional,
+                CheckTypesMode::Provisional { last_round },
             );
 
             // The number of occurrences of inferable typevars forms an upper bound for the number
             // of fixpoint iterations, and so if the types have converged, or we have reached the
             // upper bound, we are done.
-            if inferred_types_converged || iteration == fixpoint_iteration_limit {
+            if last_round {
                 break (speculative_builder, next_argument_types);
             }
 

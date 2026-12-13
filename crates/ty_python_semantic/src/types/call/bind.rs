@@ -920,12 +920,12 @@ pub(crate) enum CheckTypesMode {
     /// Generic call inference may perform fixpoint iteration in order to unify
     /// type context across call arguments, and so all callable bindings should
     /// remain candidates until the final round is finalized.
-    Provisional,
+    Provisional { last_round: bool },
 }
 
 impl CheckTypesMode {
     fn is_provisional(self) -> bool {
-        matches!(self, Self::Provisional)
+        matches!(self, Self::Provisional { .. })
     }
 }
 
@@ -1420,7 +1420,7 @@ impl<'db> Bindings<'db> {
             }
             for &index in indices {
                 let overload = &item.callable().overloads[index];
-                if !overload.can_defer_literal_mismatches() {
+                if !overload.can_discard_rejected_overload() {
                     return None;
                 }
             }
@@ -1807,9 +1807,13 @@ impl<'db> Bindings<'db> {
                 .find_map(|(binding, candidates)| {
                     let arguments = arguments.with_self(binding.bound_type);
                     let mut candidates = candidates.iter().copied().peekable();
-                    binding.check_direct_overloads(check, &arguments, false, |index, _| {
-                        candidates.next_if_eq(&index).is_some()
-                    })
+                    binding.check_direct_overloads(
+                        check,
+                        &arguments,
+                        false,
+                        GenericRecovery::Defer,
+                        |index, _| candidates.next_if_eq(&index).is_some(),
+                    )
                 })?;
         Some(PendingOverloadChecks {
             pending: Box::new(pending),
@@ -4576,6 +4580,20 @@ impl<'db> CallableBinding<'db> {
             check,
             &call_arguments,
             should_retry_after_provisional_arity,
+            if !should_retry_after_provisional_arity
+                && matches!(
+                    mode,
+                    CheckTypesMode::Finalize | CheckTypesMode::Provisional { last_round: true }
+                )
+            {
+                GenericRecovery::Defer
+            } else if mode.is_provisional() && !should_retry_after_provisional_arity {
+                GenericRecovery::ArgumentContext {
+                    bound_receiver: self.bound_type.is_some(),
+                }
+            } else {
+                GenericRecovery::Required
+            },
             |_, overload| {
                 !defer_mismatches || !overload.has_disjoint_literal_argument(db, &call_arguments)
             },
@@ -4600,6 +4618,7 @@ impl<'db> CallableBinding<'db> {
         check: OverloadCheckContext<'a, 'db>,
         call_arguments: &CallArguments<'_, 'db>,
         should_retry_after_provisional_arity: bool,
+        recovery: GenericRecovery,
         mut is_direct_candidate: impl FnMut(usize, &Binding<'db>) -> bool,
     ) -> Option<PendingOverloadCheck<'a, 'db>> {
         let OverloadCheckContext {
@@ -4649,20 +4668,39 @@ impl<'db> CallableBinding<'db> {
         // whether it is compatible with the supplied argument list.
         let mut deferred = SmallVec::<[usize; 4]>::new();
         let mut found_match = false;
+        let mut rejected = Vec::new();
         for (index, overload) in self.matching_overloads_mut() {
             if is_direct_candidate(index, overload) {
-                overload.check_types(db, env, call_arguments, call_expression_tcx);
+                let recovery = if overload.can_discard_rejected_overload() {
+                    recovery
+                } else {
+                    GenericRecovery::Required
+                };
+                if let Some(PendingRejection) = overload.check_types_with_recovery(
+                    db,
+                    env,
+                    call_arguments,
+                    call_expression_tcx,
+                    recovery,
+                ) {
+                    rejected.push(index);
+                    continue;
+                }
                 found_match = found_match || !overload.has_errors_affecting_overload_resolution();
             } else {
                 deferred.push(index);
             }
         }
         if found_match && !should_retry_after_provisional_arity {
-            for index in deferred {
+            for index in deferred.into_iter().chain(rejected) {
                 self.overloads[index].mark_as_unmatched_overload();
             }
             self.resolve_direct_match(check, call_arguments);
             return None;
+        }
+        // Expansion and error selection need the complete binding of every direct candidate.
+        for index in rejected {
+            self.overloads[index].check_types(db, env, call_arguments, call_expression_tcx);
         }
         Some(PendingOverloadCheck {
             binding: self,
@@ -6620,6 +6658,10 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
     }
 }
 
+/// Generic inference rejected this candidate without committing binding state.
+/// Run call-site inference if we need the location of the error.
+struct PendingRejection;
+
 fn enumerate_argument_types<'a, 'db>(
     arguments: &'a CallArguments<'a, 'db>,
 ) -> impl Iterator<
@@ -6905,10 +6947,38 @@ struct GenericArguments<'db> {
     relations: Box<[(Type<'db>, Type<'db>)]>,
 }
 
+fn bounded_argument_context<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    parameter_type: Type<'db>,
+) -> Option<TypeContext<'db>> {
+    if let Type::TypeVar(typevar) = parameter_type
+        && !typevar.is_paramspec(db)
+        && let Some(TypeVarBoundOrConstraints::UpperBound(bound)) =
+            typevar.typevar(db).bound_or_constraints(db, env)
+    {
+        return Some(TypeContext::new(Some(bound), TypeContextKind::Validity));
+    }
+    None
+}
+
+/// Whether a failed generic specialization is itself sufficient to reject a candidate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GenericRecovery {
+    /// Signature details and partial applications can inspect even losing candidates.
+    Required,
+    /// Another inference round can inspect losing candidates for argument context.
+    ArgumentContext { bound_receiver: bool },
+    /// The caller discards rejected candidates or recovers them if diagnostics are needed.
+    Defer,
+}
+
 /// What two calls with the same generic inference inputs can share.
 /// Argument validation and diagnostics still belong to each call site.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 enum GenericSolution<'db> {
+    /// Inference failed. Recovering an argument location cannot make the overload match.
+    Rejected,
     /// The expected return type was incompatible. Retry with just argument evidence.
     Retry,
     /// A single specialization determines the return type independently of the arguments.
@@ -6917,8 +6987,8 @@ enum GenericSolution<'db> {
     Alternatives(TypeVarInference<'db>, Option<(Type<'db>, Type<'db>)>),
 }
 
-/// Solve the location-independent part of a generic call. A cycle or an error that
-/// needs an argument location falls back to inference with the original arguments.
+/// Solve a generic call without argument locations. Cycles still require call-site inference.
+#[allow(clippy::unnecessary_wraps, reason = "Salsa returns None during cycles")]
 #[salsa::tracked(
     returns(copy),
     cycle_result=|_, _, _| None,
@@ -6934,7 +7004,9 @@ fn infer_generic_arguments<'db>(
     let mut builder = SpecializationBuilder::new(db, env, constraints, context);
     let relations = arguments.relations(db);
     for &(formal, actual) in relations {
-        builder.infer(formal, actual).ok()?;
+        if builder.infer(formal, actual).is_err() {
+            return Some(GenericSolution::Rejected);
+        }
     }
     let return_ty = arguments.return_ty(db);
     let tcx = arguments.tcx(db);
@@ -6976,7 +7048,7 @@ fn infer_generic_arguments<'db>(
         Err(errors) if errors.is_empty() => {
             builder.build_diagnostic_inference_with(relations.iter().copied(), choose)
         }
-        Err(_) => return None,
+        Err(_) => return Some(GenericSolution::Rejected),
     };
     if matches!(
         inference.solutions(db),
@@ -7789,7 +7861,7 @@ impl<'db> CallInference<'_, 'db> {
             argument_matches: restricted.as_deref()?,
             ..*self
         };
-        let result = call.infer(constraints);
+        let result = call.infer(constraints, GenericRecovery::Defer)?;
         let inference = result.inference?;
         // Prefer the restricted call only if inference completed without binding or
         // constraint errors or budget exhaustion, the merged specialization accepts
@@ -7832,11 +7904,44 @@ impl<'db> CallInference<'_, 'db> {
             == Some(false)
     }
 
-    fn infer(&self, constraints: &ConstraintSetBuilder<'db>) -> InferredCall<'db> {
+    fn can_defer_recovery(&self, recovery: GenericRecovery) -> bool {
+        match recovery {
+            GenericRecovery::Required => false,
+            GenericRecovery::Defer => true,
+            GenericRecovery::ArgumentContext { bound_receiver } => {
+                // No argument expression is inferred for the bound receiver. For other
+                // arguments, a bare bounded type variable always supplies its bound even
+                // if we have a specialization. Otherwise the next round may need inference.
+                self.argument_matches
+                    .iter()
+                    .skip(usize::from(bound_receiver))
+                    .all(|matched| {
+                        let [matched] = matched.parameters.as_slice() else {
+                            return false;
+                        };
+                        let parameter = &self.signature.parameters()[matched.index];
+                        !parameter.has_starred_annotation()
+                            && matched
+                                .expected_type
+                                .or_else(|| parameter.argument_context_type())
+                                .is_none_or(|ty| {
+                                    bounded_argument_context(self.db, self.env, ty).is_some()
+                                        || !ty.may_depend_on_specialization(self.db, self.env)
+                                })
+                    })
+            }
+        }
+    }
+
+    fn infer(
+        &self,
+        constraints: &ConstraintSetBuilder<'db>,
+        recovery: GenericRecovery,
+    ) -> Option<InferredCall<'db>> {
         let db = self.db;
         let mut constraint_set_errors = vec![false; self.arguments.len()];
         let Some(generic_context) = self.signature.generic_context else {
-            return InferredCall {
+            return Some(InferredCall {
                 inferable_typevars: self.inferable_typevars,
                 inference: None,
                 return_ty: self.return_ty,
@@ -7844,11 +7949,11 @@ impl<'db> CallInference<'_, 'db> {
                 ignored_declared_constraints: false,
                 errors: Vec::new(),
                 constraint_set_errors,
-            };
+            });
         };
 
         if uses_legacy_inference(db, generic_context) {
-            return self.infer_legacy(constraints, generic_context, constraint_set_errors);
+            return Some(self.infer_legacy(constraints, generic_context, constraint_set_errors));
         }
 
         // A starred parameter annotation depends on the complete argument list. Other calls
@@ -7902,7 +8007,10 @@ impl<'db> CallInference<'_, 'db> {
                 let (inference, return_ty, arguments_validated) =
                     match infer_generic_arguments(db, arguments) {
                         // Resolve cycles and errors requiring argument locations in the caller.
-                        None => break,
+                        Some(GenericSolution::Rejected) if self.can_defer_recovery(recovery) => {
+                            return None;
+                        }
+                        None | Some(GenericSolution::Rejected) => break,
                         Some(GenericSolution::Retry) => continue,
                         Some(GenericSolution::Merged(inference, selected)) => {
                             (inference, selected, false)
@@ -7914,7 +8022,7 @@ impl<'db> CallInference<'_, 'db> {
                             solution
                         }
                     };
-                return InferredCall {
+                return Some(InferredCall {
                     inferable_typevars: self.inferable_typevars,
                     inference: Some(inference),
                     return_ty,
@@ -7922,7 +8030,7 @@ impl<'db> CallInference<'_, 'db> {
                     ignored_declared_constraints: attempt > 0,
                     errors: Vec::new(),
                     constraint_set_errors,
-                };
+                });
             }
         }
 
@@ -7992,7 +8100,7 @@ impl<'db> CallInference<'_, 'db> {
             (inference, return_ty, arguments_validated)
         });
 
-        InferredCall {
+        Some(InferredCall {
             inferable_typevars: self.inferable_typevars,
             inference: Some(inference),
             return_ty,
@@ -8000,7 +8108,7 @@ impl<'db> CallInference<'_, 'db> {
             ignored_declared_constraints,
             errors: specialization_errors,
             constraint_set_errors,
-        }
+        })
     }
 
     // TODO: This method should go away once `ParamSpec` and `TypeVarTuple` are migrated to the constraint solver.
@@ -10157,14 +10265,10 @@ impl<'db> Binding<'db> {
         // e.g., `typing.Self`, use the upper bound as type context. ParamSpec components
         // need to reach generic call specialization below, where earlier arguments can
         // specialize the full `ParamSpec`.
-        if let Type::TypeVar(typevar) = parameter_type
-            && !typevar.is_paramspec(db)
-            && let Some(TypeVarBoundOrConstraints::UpperBound(bound)) =
-                typevar.typevar(db).bound_or_constraints(db, env)
-        {
+        if let Some(context) = bounded_argument_context(db, env, parameter_type) {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
-                TypeContext::new(Some(bound), TypeContextKind::Validity),
+                context,
             ));
         }
 
@@ -10425,7 +10529,9 @@ impl<'db> Binding<'db> {
             argument_matches: &siblings,
             ..call
         };
-        let inference = restricted.infer(constraints).inference?;
+        let inference = restricted
+            .infer(constraints, GenericRecovery::Required)?
+            .inference?;
         let valid = restricted.accepts_arguments(inference.merged_specialization(db));
         let initial = self
             .argument_type_context_specialization(db, env, generic, None, tcx)
@@ -10683,7 +10789,7 @@ impl<'db> Binding<'db> {
         db: &'db dyn Db,
         arguments: &CallArguments<'_, 'db>,
     ) -> bool {
-        self.can_defer_literal_mismatches()
+        self.can_discard_rejected_overload()
             && self
                 .argument_matches
                 .iter()
@@ -10691,7 +10797,8 @@ impl<'db> Binding<'db> {
                 .any(|(matched, argument)| self.is_disjoint_literal_argument(db, matched, argument))
     }
 
-    fn can_defer_literal_mismatches(&self) -> bool {
+    /// Partial application and `ParamSpec` forwarding can inspect unmatched overloads.
+    fn can_discard_rejected_overload(&self) -> bool {
         !self.is_partial_application
             && self
                 .signature
@@ -10747,6 +10854,23 @@ impl<'db> Binding<'db> {
         arguments: &CallArguments<'_, 'db>,
         call_expression_tcx: TypeContext<'db>,
     ) {
+        self.check_types_with_recovery(
+            db,
+            env,
+            arguments,
+            call_expression_tcx,
+            GenericRecovery::Required,
+        );
+    }
+
+    fn check_types_with_recovery(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        arguments: &CallArguments<'_, 'db>,
+        call_expression_tcx: TypeContext<'db>,
+        recovery: GenericRecovery,
+    ) -> Option<PendingRejection> {
         // Each overload is an independent inference problem. Two candidates can contain
         // typevars with the same identity but different specialized bounds, so sharing a
         // builder would make the second candidate reuse the first candidate's bounds.
@@ -10766,7 +10890,7 @@ impl<'db> Binding<'db> {
         if parameters.is_top() {
             self.errors
                 .push(BindingError::CalledTopCallable(self.signature_type));
-            return;
+            return None;
         }
 
         if matches!(parameters.kind(), ParametersKind::Gradual)
@@ -10776,13 +10900,16 @@ impl<'db> Binding<'db> {
                 .all(|parameter| parameter.is_variadic() || parameter.is_keyword_variadic())
         {
             self.check_keyword_unpack_key_types(db, env, constraints, arguments);
-            return;
+            return None;
         }
 
         let call = CallInference::new(db, env, self, arguments, call_expression_tcx);
-        let inferred = call
+        let Some(inferred) = call
             .infer_structured(constraints)
-            .unwrap_or_else(|| call.infer(constraints));
+            .or_else(|| call.infer(constraints, recovery))
+        else {
+            return Some(PendingRejection);
+        };
         self.ignored_declared_constraints = inferred.ignored_declared_constraints;
 
         let mut checker = ArgumentTypeChecker::new(
@@ -10800,6 +10927,7 @@ impl<'db> Binding<'db> {
         );
         checker.check_argument_types(constraints);
         (self.inferable_typevars, self.inference, self.return_ty) = checker.finish();
+        None
     }
 
     fn check_keyword_unpack_key_types(

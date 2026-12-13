@@ -2243,3 +2243,57 @@ assert_type(shaped.phantom(), list[Scalar])
 # TODO: The receiver constraint `Scalar <: T` should propagate through invariant `list[T]`.
 reveal_type(shaped.value)  # revealed: Unknown
 ```
+
+## A rejected specialization does not prevent a direct or expanded match
+
+```py
+from typing import TypeVar, overload
+
+T = TypeVar("T", int, str)
+
+@overload
+def choose(value: T) -> T: ...
+@overload
+def choose(value: bytes) -> bytes: ...
+def choose(value: object) -> object:
+    return value
+
+def test(i: int, b: bytes, both: int | bytes):
+    reveal_type(choose(i))  # revealed: int
+    reveal_type(choose(b))  # revealed: bytes
+    reveal_type(choose(both))  # revealed: int | bytes
+    choose(1j)  # error: [no-matching-overload]
+```
+
+Partial application must discard the incompatible generic signature even if the remaining signature
+accepts the argument.
+
+```py
+from functools import partial
+
+@overload
+def bind(value: T) -> T: ...
+@overload
+def bind(value: object) -> bytes: ...
+def bind(value): ...
+
+reveal_type(partial(bind, 1j)())  # revealed: bytes
+```
+
+A bounded type variable always supplies its bound as an argument context. Losing overloads with a
+nested type variable may still supply a specialized context.
+
+```py
+S = TypeVar("S", bound=str)
+
+@overload
+def convert(value: S) -> S: ...
+@overload
+def convert(value: list[S]) -> list[S]: ...
+@overload
+def convert(value: int) -> bytes: ...
+def convert(value): ...
+def test_context(text: str, number: int):
+    reveal_type(convert(number))  # revealed: bytes
+    reveal_type(convert([text]))  # revealed: list[str]
+```

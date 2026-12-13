@@ -5509,6 +5509,29 @@ def use(value: str):
     }
 
     #[test]
+    fn call_keyword_argument_specialized_after_failed_generic_inference() {
+        let builder = completion_test_builder(
+            r#"
+from typing import overload
+
+@overload
+def select[K: (int, str), T](key: K, value: T, *, fallback: T | None = None) -> T: ...
+@overload
+def select(key: bytes, value: str) -> str: ...
+def select(key, value, *, fallback=None): return value
+
+def use(value: str):
+    select(b"text", value, <CURSOR>)
+"#,
+        );
+
+        assert_snapshot!(
+            builder.filter(|c| c.name == "fallback").type_signatures().build().snapshot(),
+            @"fallback= :: str | None"
+        );
+    }
+
+    #[test]
     fn call_multiple_keyword_arguments_some_set() {
         let builder = completion_test_builder(
             "\
