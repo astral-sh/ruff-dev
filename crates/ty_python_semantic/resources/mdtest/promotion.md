@@ -1059,8 +1059,8 @@ my_modules[0].flibbertigibbet  # error: [missing-attribute]
 
 ## Collections with the same promoted bounds
 
-Sharing the specialization should preserve the individual element types, the
-collection class, and the separate effect of a later write.
+Sharing the specialization should preserve the individual element types, the collection class, and
+the separate effect of a later write.
 
 ```py
 first = [1, 2]
