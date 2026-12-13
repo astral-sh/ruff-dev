@@ -1295,6 +1295,8 @@ mod tests {
     fn dictionary_key_bindings_require_a_possible_use() {
         for (body, bindings) in [
             ("", 0),
+            ("for x in table: pass", 2),
+            ("p and (table := 1)", 2),
             ("def read(): return table[0]", 2),
             ("table[0] = 42", 2),
             ("func(**table)", 2),
@@ -1306,6 +1308,20 @@ mod tests {
             let places = place_table(&db, scope);
             assert_eq!(places.members().len(), bindings, "{body}");
             assert!(places.symbol_id("table").is_some());
+        }
+    }
+
+    #[test]
+    fn terminal_dictionaries_can_have_deferred_readers() {
+        for (value, expected) in [
+            ("'data'", 0),
+            ("lambda: table['key']", 1),
+            ("lambda: print(**table)", 1),
+        ] {
+            let source = format!("'module'\nimport typing\ntable = {{'key': {value}}}");
+            let TestCase { db, file } = test_case(&source);
+            let scope = global_scope(&db, program_file(&db, file));
+            assert_eq!(place_table(&db, scope).members().len(), expected);
         }
     }
 
