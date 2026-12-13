@@ -6309,12 +6309,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             None
         };
 
-        // The raw return type of a method returning `Self` doesn't include the
-        // constraints from its bound receiver. Apply those before speculating.
-        // Wider results can still be useful when we require only the full union.
+        // When narrowing to a single member, a bound receiver alone can rule out
+        // a `Self` return. The fixpoint analysis identifies other arguments that
+        // could constrain `Self`, but skips unpacked arguments.
         let receiver_constraints = if !narrow_targets.is_empty()
             && !should_retry_union
             && !call_expression_tcx.is_inferred()
+            && generic_arguments.is_empty()
+            && !(0..argument_types.len()).any(|index| argument_types.is_variadic(index))
         {
             bindings.self_return_constraints(db, env)
         } else {

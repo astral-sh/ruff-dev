@@ -491,7 +491,7 @@ impl<'db> CallableItem<'db> {
 }
 
 /// Receiver constraints shared by all speculative targets of a union of methods returning
-/// `Self`. Keep TypedDicts separate because a mixed union can absorb a conflicting variant.
+/// `Self`. A conflicting `TypedDict` tag rules out a target only in a union of `TypedDict` results.
 pub(in crate::types) enum SelfReturnConstraints<'db> {
     Instances(Vec<NominalInstanceType<'db>>),
     TypedDicts(Vec<TypedDictType<'db>>),
@@ -588,8 +588,7 @@ impl<'db> BindingsElement<'db> {
         }
     }
 
-    /// Find the receiver that constrains a bare `Self` return, if no other parameter
-    /// can contribute constraints on it. A class method binds `type[Self]`.
+    /// Find the receiver that constrains a bare `Self` return.
     fn self_return_receiver(
         &self,
         db: &'db dyn Db,
@@ -605,26 +604,13 @@ impl<'db> BindingsElement<'db> {
             return None;
         };
         let bound = binding.bound_type?;
-        let Type::TypeVar(var) = overload.return_ty else {
-            return None;
-        };
+        let var = overload.return_ty.as_typevar()?;
         let context = overload.signature.generic_context?;
-        let [receiver, rest @ ..] = overload.signature.parameters().as_slice() else {
-            return None;
-        };
-        if !var.typevar(db).is_self(db)
-            || context.len(db) != 1
-            || !var.is_inferable(db, context.inferable_typevars(db))
-            || !receiver.is_positional()
-            || rest.iter().any(|parameter| {
-                parameter
-                    .annotated_type()
-                    .references_typevar_through_aliases(db, env, var.typevar(db).identity(db))
-            })
-        {
+        if !var.typevar(db).is_self(db) || !context.variables(db).eq([var]) {
             return None;
         }
 
+        let receiver = overload.signature.parameters().get_positional(0)?;
         match receiver.annotated_type() {
             Type::TypeVar(tv) if tv == var && !method.class_method(db) => Some(bound),
             Type::SubclassOf(cls)
@@ -1514,7 +1500,7 @@ impl<'db> Bindings<'db> {
     }
 
     /// Collect receiver constraints once, before cloning bindings for individual targets.
-    /// Fall back to full inference for unions with overloads or other sources of constraints.
+    /// The caller must establish that no explicit argument constrains `Self`.
     pub(in crate::types) fn self_return_constraints(
         &self,
         db: &'db dyn Db,

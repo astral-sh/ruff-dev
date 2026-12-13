@@ -2518,9 +2518,9 @@ x2: tuple[list[str] | list[int]] = wrap_tuple((
 
 ## Calling a method returning `Self` on a union of receivers
 
-An inherited class method returns an instance of the selected subclass. Neither subclass alone
-accounts for both possible results. The explicit argument still receives its declared parameter type
-as context.
+Without a fallback, the inherited class method returns an instance of the selected subclass. Neither
+subclass alone accounts for both possible results. The dictionary literal still receives `Input` as
+context.
 
 ```py
 from typing import Self, TypedDict
@@ -2530,8 +2530,8 @@ class Input(TypedDict):
 
 class Model:
     @classmethod
-    def parse(cls, data: Input) -> Self:
-        return cls()
+    def parse(cls, data: Input, *, fallback: Self | None = None) -> Self:
+        return fallback or cls()
 
 class A(Model): ...
 class B(Model): ...
@@ -2541,6 +2541,17 @@ def _(model: type[A | B]) -> A | None:
     result = model.parse({"value": 1})
     reveal_type(result)  # revealed: A | B
     return model.parse({"value": 1})  # error: [invalid-explicit-return]
+```
+
+A supplied fallback can widen `Self` to the base class, even when passed through `**kwargs`.
+
+```py
+def _(model: type[A | B], fallback: Model):
+    result: Model | None
+    result = model.parse({"value": 1}, fallback=fallback)
+    reveal_type(result)  # revealed: Model
+    result = model.parse({"value": 1}, **{"fallback": fallback})
+    reveal_type(result)  # revealed: Model
 ```
 
 If one alternative returns an independent type variable, the expected type can specialize that
