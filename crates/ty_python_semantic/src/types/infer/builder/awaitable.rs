@@ -32,10 +32,16 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             tcx.map(|tcx| KnownClass::Awaitable.to_specialized_instance(db, env, &[tcx])),
         );
 
-        expr_type.try_await(db, env).unwrap_or_else(|err| {
-            err.report_diagnostic(&self.context, expr_type, value.as_ref().into());
-            Type::unknown()
-        })
+        self.await_result_type(value, expr_type)
+    }
+
+    pub(super) fn await_result_type(&self, value: &ast::Expr, expr_type: Type<'db>) -> Type<'db> {
+        expr_type
+            .try_await(self.db(), self.program_environment())
+            .unwrap_or_else(|err| {
+                err.report_diagnostic(&self.context, expr_type, value.into());
+                Type::unknown()
+            })
     }
 
     pub(super) fn check_unused_coroutine(&self, expression: &ast::Expr) {

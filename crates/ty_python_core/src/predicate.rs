@@ -101,28 +101,6 @@ impl PredicateOrLiteral<'_> {
     }
 }
 
-/// A call-completion query key owned by the semantic index that creates its expressions.
-///
-/// Creating it while building predicates lets cached queries use its ID directly, without looking
-/// up its components in Salsa's intern table again.
-///
-/// Tracking the key keeps unrelated revisions from collecting it and invalidating that index.
-#[salsa::tracked(debug, heap_size=ruff_memory_usage::heap_size)]
-pub struct CallableAndCallExpr<'db> {
-    #[returns(copy)]
-    pub callable: Expression<'db>,
-    #[returns(copy)]
-    pub call_expr: Expression<'db>,
-    /// Whether the call is wrapped in an `await` expression. If `true`, `call_expr` refers to the
-    /// `await` expression rather than the call itself. This is used to detect terminal `await`s of
-    /// async functions that return `Never`.
-    #[returns(copy)]
-    pub is_await: bool,
-}
-
-// The Salsa heap is tracked separately.
-impl get_size2::GetSize for CallableAndCallExpr<'_> {}
-
 /// A call whose completion determines whether an expression statement can continue.
 #[derive(Debug)]
 pub struct StatementCall<'ast> {
@@ -182,9 +160,8 @@ pub enum PredicateNode<'db> {
         scope: ScopeId<'db>,
         continuation: ScopedReachabilityConstraintId,
     },
-    /// These predicates are recorded for statements with call expressions. As part of
-    /// reachability constraints, they are used to determine whether control flow can
-    /// continue past this statement or not.
+    /// Whether control flow can continue past a call statement. The expression is either
+    /// the call itself or the `await` expression wrapping it.
     ///
     /// The predicate evaluates to
     /// [`crate::Truthiness::AlwaysTrue`] in the common case where a call
@@ -199,7 +176,7 @@ pub enum PredicateNode<'db> {
     /// [`crate::Truthiness::Ambiguous`], even if the return type of the
     /// call is `Unknown`/`Any`, because that would result in too many false
     /// positives.
-    IsNonTerminalCall(CallableAndCallExpr<'db>),
+    IsNonTerminalCall(Expression<'db>),
     /// Whether an iterable is statically known to yield at least one item.
     ///
     /// Currently, this predicate is only emitted for direct `range(...)` calls. It is resolved

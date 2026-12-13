@@ -67,6 +67,7 @@ use builder::TypeInferenceBuilder;
 pub(super) use comparisons::{RichCompareOperator, UnsupportedComparisonError};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::{Expression, ExpressionKind};
+use ty_python_core::predicate::StatementCall;
 use ty_python_core::scope::ScopeId;
 use ty_python_core::statement::StatementInner;
 use ty_python_core::unpack::Unpack;
@@ -687,6 +688,49 @@ pub(crate) fn infer_same_file_expression_type<'db>(
     inference.expression_type(expression.node_ref(db))
 }
 
+/// Infer only the callee of a direct or awaited call statement. Reachability can
+/// depend on the very bindings it guards, even indirectly via attributes or imports.
+/// Share the cycle-normalized callee with statement checking before binding arguments.
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|db: &'db dyn Db, id, _, expression: Expression<'db>| {
+        ExpressionInference::cycle_initial(expression.scope(db), Type::divergent(id))
+    },
+    cycle_fn=|db: &'db dyn Db, cycle, previous: &ExpressionInference<'db>, inference: ExpressionInference<'db>, expression: Expression<'db>| {
+        let env = ProgramEnvironment::from_scope(expression.scope(db));
+        inference.cycle_normalized(db, &env, previous, cycle)
+    },
+    heap_size=ruff_memory_usage::heap_size
+)]
+fn infer_statement_callee_types<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> ExpressionInference<'db> {
+    let index = semantic_index(db, expression.program_file(db));
+    let module = parsed_module(db, index.python_file).load(db);
+    let env = ProgramEnvironment::from_program(index.program);
+    TypeInferenceBuilder::new(
+        db,
+        &env,
+        InferenceRegion::Expression(expression, TypeContext::default()),
+        index,
+        &module,
+    )
+    .finish_statement_callee(expression.node_ref(db).node(&module))
+}
+
+pub(crate) fn infer_statement_callee<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+) -> (Type<'db>, bool) {
+    let module = parsed_module(db, expression.python_file(db)).load(db);
+    let StatementCall { call, is_await } =
+        StatementCall::from_expression(expression.node_ref(db).node(&module))
+            .expect("expected a call statement");
+    let inference = infer_statement_callee_types(db, expression);
+    (inference.expression_type(&call.func), is_await)
+}
+
 /// Infers the type of an expression where the expression might come from another file.
 ///
 /// Use this over [`infer_expression_types`] if the expression might come from another file than the
@@ -730,9 +774,18 @@ pub(super) fn infer_statement_types<'db>(
     statement: Statement<'db>,
 ) -> StatementInference<'db> {
     match statement {
-        Statement::Expression(expression) => StatementInference::Expression(
-            infer_expression_types(db, expression, TypeContext::default()),
-        ),
+        Statement::Expression(expression) => {
+            // A lambda or inferred collection can need its enclosing statement's types
+            // while reachability is still selecting an overload. If the call guards a
+            // binding used by the argument, these two queries must recover independently.
+            // They can still share the callee, which doesn't depend on argument binding.
+            let input = if expression.kind(db) == ExpressionKind::StatementCall {
+                InferExpression::Statement(StatementExpression::new(db, expression))
+            } else {
+                InferExpression::Bare(expression)
+            };
+            StatementInference::Expression(infer_expression_types_impl(db, input))
+        }
         Statement::Definition(definition) => {
             StatementInference::Definition(definition, infer_definition_types(db, definition))
         }
@@ -788,6 +841,14 @@ fn infer_statement_types_impl<'db>(
 pub(super) enum InferExpression<'db> {
     Bare(Expression<'db>),
     WithContext(ExpressionWithContext<'db>),
+    Statement(StatementExpression<'db>),
+}
+
+/// A call whose enclosing statement is independently inferred for a lambda or collection use.
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+pub(super) struct StatementExpression<'db> {
+    #[returns(copy)]
+    expression: Expression<'db>,
 }
 
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
@@ -814,6 +875,9 @@ impl<'db> InferExpression<'db> {
     fn into_inner(self, db: &'db dyn Db) -> (Expression<'db>, TypeContext<'db>) {
         match self {
             InferExpression::Bare(expression) => (expression, TypeContext::default()),
+            InferExpression::Statement(statement) => {
+                (statement.expression(db), TypeContext::default())
+            }
             InferExpression::WithContext(expression_with_context) => (
                 expression_with_context.expression(db),
                 expression_with_context.tcx(db),
