@@ -1528,6 +1528,8 @@ struct ConstraintSetStorage<'db> {
 
     // Everything below are the memoization tables for the arenas and for our BDD operations.
     typevar_cache: FxHashMap<BoundTypeVarIdentity<'db>, TypeVarId>,
+    /// Ordered terminal results for small constraint IDs in the current scope.
+    terminal_pairs: paths::TerminalPairs<'db>,
     /// Pairs whose sequent maps are empty need no work on subsequent walks in the same
     /// inference scope. A different scope may allow the pair to imply new constraints.
     empty_sequent_pairs: FxHashSet<(

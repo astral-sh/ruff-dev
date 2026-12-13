@@ -95,6 +95,9 @@ struct SequentMapBuilder<'db> {
 #[derive(Clone, Debug, Eq, Hash, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) enum SequentGroup<'db> {
     Ungrouped(Box<[CachedSequent<'db>]>),
+    /// The sole rule of a pair query, contradicting exactly the two inputs.
+    /// Keep the original rule for walks using the ordinary sparse representation.
+    InputConflict(CachedSequent<'db>),
     // Grouped sequents are uncommon; keeping their extra metadata out of line makes the common
     // ungrouped entries smaller.
     Grouped(Box<GroupedSequents<'db>>),
@@ -255,6 +258,7 @@ impl<'db> SequentMap<'db> {
 
     fn all_sequents(&self) -> impl Iterator<Item = &CachedSequent<'db>> {
         self.sequents.iter().flat_map(|group| match group {
+            SequentGroup::InputConflict(rule) => Either::Left(std::slice::from_ref(rule).iter()),
             SequentGroup::Ungrouped(ungrouped) => Either::Left(ungrouped.iter()),
             SequentGroup::Grouped(grouped) => {
                 let GroupedSequents {
@@ -319,6 +323,27 @@ impl<'db> SequentMapBuilder<'db> {
         SequentMap {
             sequents: self.sequents.into_boxed_slice(),
         }
+    }
+
+    /// Summarize a result of the regular derivation. An impossibility rule
+    /// involving other atoms or accompanied by any other rule must still be
+    /// imported in full, including any replay consequences.
+    fn finish_pair(
+        mut self,
+        inputs: (
+            InternedSequentConstraint<'db>,
+            InternedSequentConstraint<'db>,
+        ),
+    ) -> SequentMap<'db> {
+        if self.sequents.is_empty()
+            && let [Sequent::PairImpossibility { ante1, ante2 }] = self.pending.as_slice()
+            && (inputs == (*ante1, *ante2) || inputs == (*ante2, *ante1))
+        {
+            return SequentMap {
+                sequents: Box::new([SequentGroup::InputConflict(self.pending.pop().unwrap())]),
+            };
+        }
+        self.finish()
     }
 
     fn add_single_tautology(&mut self, ante: AtomicConstraint<'db>) {
@@ -522,6 +547,7 @@ impl<'db> SequentMap<'db> {
             inferable: TypeVarSet<'db>,
         ) -> SequentMap<'db> {
             let env = &ProgramEnvironment::from_program(program);
+            let operands = (left, right);
             let left = left.constraint(db);
             let right = right.constraint(db);
             tracing::trace!(
@@ -532,7 +558,7 @@ impl<'db> SequentMap<'db> {
             );
             let mut map = SequentMapBuilder::new(db, inferable);
             left.add_sequents_with(db, env, &mut map, right);
-            map.finish()
+            map.finish_pair(operands)
         }
 
         Some(for_constraint_pair_inner(
