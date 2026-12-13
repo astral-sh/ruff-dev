@@ -2518,8 +2518,8 @@ x2: tuple[list[str] | list[int]] = wrap_tuple((
 
 ## Copying a union of tagged dictionaries
 
-Each copy preserves the receiver's required tag. Trying either expected variant
-alone cannot narrow the return type of the whole call.
+Each copy preserves the receiver's required tag. Trying either expected variant alone cannot narrow
+the return type of the whole call.
 
 ```py
 from typing import Literal, TypedDict
@@ -2539,8 +2539,8 @@ def _(value: First | Second) -> First | None:
     return value.copy()  # error: [invalid-explicit-return]
 ```
 
-A mixed return may absorb a conflicting variant through an intersection. Here
-an intermediate gradual tag allows the subtype to declare a different tag.
+A mixed return may absorb a conflicting variant through an intersection. Here an intermediate
+gradual tag allows the subtype to declare a different tag.
 
 ```py
 from typing import Any

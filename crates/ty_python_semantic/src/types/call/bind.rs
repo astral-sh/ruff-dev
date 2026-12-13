@@ -544,6 +544,24 @@ impl<'db> BindingsElement<'db> {
         }
     }
 
+    /// Whether this element is a single bound `TypedDict` method with signature
+    /// `(self: Self) -> Self`. With no explicit arguments, only the receiver
+    /// contributes argument constraints on the return type.
+    fn is_typed_dict_method_returning_self(&self, db: &'db dyn Db) -> bool {
+        let [CallableItem::Regular(binding)] = self.items.as_slice() else {
+            return false;
+        };
+        let [overload] = binding.overloads() else {
+            return false;
+        };
+        let [receiver] = overload.signature.parameters().as_slice() else {
+            return false;
+        };
+        matches!(binding.bound_type, Some(Type::TypedDict(_)))
+            && receiver.annotated_type() == overload.return_ty
+            && matches!(overload.return_ty, Type::TypeVar(tv) if tv.typevar(db).is_self(db))
+    }
+
     /// Whether this finalized element rules out narrowing the call to a non-generic class.
     fn rules_out_target(
         &self,
@@ -1722,28 +1740,17 @@ impl<'db> Bindings<'db> {
             .and_then(Type::as_nominal_instance)
             .filter(|ty| !ty.is_definition_generic(db));
 
-        // A mixed union can simplify away a structural mismatch. Limit tag
-        // rejection to methods with a TypedDict receiver and signature
-        // (self: Self) -> Self, so every result is itself a TypedDict.
-        let tagged_target = match required_return_ty {
-            Some(Type::TypedDict(target))
-                if call_arguments.is_empty()
-                    && self.elements.iter().all(|element| {
-                        let [CallableItem::Regular(binding)] = element.items.as_slice() else {
-                            return false;
-                        };
-                        let [overload] = binding.overloads.as_slice() else {
-                            return false;
-                        };
-                        let [receiver] = overload.signature.parameters().as_slice() else {
-                            return false;
-                        };
-                        matches!(binding.bound_type, Some(Type::TypedDict(_)))
-                            && receiver.annotated_type() == overload.return_ty
-                            && matches!(overload.return_ty, Type::TypeVar(tv) if tv.typevar(db).is_self(db))
-                    }) => Some(target),
-            _ => None,
-        };
+        // A mixed union can absorb a conflicting variant. Only reject a tag
+        // mismatch when every successful call returns a TypedDict.
+        let tagged_target = required_return_ty
+            .and_then(Type::as_typed_dict)
+            .filter(|_| {
+                call_arguments.is_empty()
+                    && self
+                        .elements
+                        .iter()
+                        .all(|element| element.is_typed_dict_method_returning_self(db))
+            });
 
         for element in &mut self.elements {
             element.check_types(
