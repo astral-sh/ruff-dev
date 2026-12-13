@@ -1,0 +1,6 @@
+cd /workspace/proj/$2
+bin=$1
+prefix=/tmp/drsingle-$1-$2-$3
+shift 3
+TY_MAX_PARALLELISM=1 RAYON_NUM_THREADS=1 /tmp/dr/bin64/drrun -c /tmp/ic.so -- /tmp/$bin check --python .venv "$@" >$prefix.out 2>$prefix.err
+echo $bin "$?" $(sha256sum <$prefix.out) $(tail -1 $prefix.err) >$prefix.result

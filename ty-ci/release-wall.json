@@ -1,0 +1,876 @@
+{
+  "reference": {
+    "project_version": "afcbc6d21a88a7b59c5bfe115198e24ed51b3dae",
+    "ruff": "91da9cefa4ea5c9582a03ee75846139db9425e34",
+    "patch": "105565fafabc743824c777273afc05c2beaa222cf221940664515172c35b45ab",
+    "python": "Python 3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+    "packages": "Pygments==2.21.0, hypothesis==6.170.28, iniconfig==2.3.1, packaging==26.4, pluggy==1.7.0, pytest==9.2.0, sortedcontainers==2.4.0",
+    "compiler": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+    "machine": "model name\t: INTEL(R) XEON(R) PLATINUM 8573C",
+    "build": "source /workspace/ty-env.sh; CARGO_PROFILE_RELEASE_LTO=off cargo +1.98.0 --config ~/.cargo/config.toml build --locked -p ty --release",
+    "bin_sha": {
+      "base": "cf94ce85b4b35005151a7102063ab9373d761dc22bf9aa1e76dc28cfe131800f",
+      "focus": "551ed63b11eb74458d29b3b940fc37699c3d9227dc0695d9180947715e3a39aa"
+    },
+    "check": "TY_MAX_PARALLELISM=t RAYON_NUM_THREADS=t ty check --python .venv numpy",
+    "counter": "Full user-space application basic-block instructions counted by DynamoRIO 11.92.20798, including app threads. Starts ABBA. Jobs overlapped, instruction comparison only.",
+    "lib_tests": "test result: ok. 588 passed; 0 failed; 35 ignored; 0 measured; 0 filtered out; finished in 9.49s",
+    "runs": [
+      {
+        "bin": "base",
+        "kind": "1",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "exit": 1,
+        "threads": [
+          "41456908",
+          "75370840446",
+          "33658",
+          "1064610473"
+        ],
+        "ir": 76476941485,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "2",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "exit": 1,
+        "threads": [
+          "41459778",
+          "75370719601",
+          "33652",
+          "1064610024"
+        ],
+        "ir": 76476823055,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "f1",
+        "peak_rss_kib": 650848,
+        "exit": 1,
+        "verbose_diagnostics": "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c",
+        "files": 700,
+        "paths_sha": "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      },
+      {
+        "bin": "base",
+        "kind": "f4",
+        "peak_rss_kib": 655816,
+        "exit": 1,
+        "verbose_diagnostics": "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c",
+        "files": 700,
+        "paths_sha": "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      },
+      {
+        "bin": "base",
+        "kind": "n1",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "peak_rss_kib": 649468,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "n4",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "peak_rss_kib": 654860,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "1",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "exit": 1,
+        "threads": [
+          "41460892",
+          "74323294775",
+          "33679",
+          "1064644069"
+        ],
+        "ir": 75429433415,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "2",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "exit": 1,
+        "threads": [
+          "41458586",
+          "74321798534",
+          "33679",
+          "1064654093"
+        ],
+        "ir": 75427944892,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "f1",
+        "peak_rss_kib": 650856,
+        "exit": 1,
+        "verbose_diagnostics": "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c",
+        "files": 700,
+        "paths_sha": "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      },
+      {
+        "bin": "focus",
+        "kind": "f4",
+        "peak_rss_kib": 656728,
+        "exit": 1,
+        "verbose_diagnostics": "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c",
+        "files": 700,
+        "paths_sha": "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      },
+      {
+        "bin": "focus",
+        "kind": "n1",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "peak_rss_kib": 650048,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "n4",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "peak_rss_kib": 654724,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "distinct_values": {
+      "exit": [
+        1
+      ],
+      "diagnostics": [
+        "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5"
+      ],
+      "verbose_diagnostics": [
+        "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c"
+      ],
+      "files": [
+        700
+      ],
+      "paths_sha": [
+        "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      ],
+      "stderr_sha": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    "1_delta": {
+      "metric": "ir",
+      "absolute": -1047508070,
+      "percent": -1.3697044490272314
+    },
+    "2_delta": {
+      "metric": "ir",
+      "absolute": -1048878163,
+      "percent": -1.3714980841263213
+    },
+    "n1_delta": {
+      "metric": "peak_rss_kib",
+      "absolute": 580,
+      "percent": 0.08930386100622911
+    },
+    "n4_delta": {
+      "metric": "peak_rss_kib",
+      "absolute": -136,
+      "percent": -0.020767797697218704
+    },
+    "cwd": "/tmp/release",
+    "calibration_totals": [
+      2000004,
+      4000004,
+      8142795,
+      16142760
+    ],
+    "calibration_expected_delta": [
+      2000000,
+      8000000
+    ],
+    "instruction_command": "TY_MAX_PARALLELISM=1 RAYON_NUM_THREADS=1 /tmp/dr/bin64/drrun -c /tmp/ic.so -- /tmp/{base,focus} check --python .venv numpy (one invocation per binary)",
+    "kind": "1/2 instrumented batch; f1/f4 separate native -vv 1/4 threads; n1/n4 native without logging. File list hash over sorted absolute paths from DEBUG Checking file, joined by newline without terminal newline. Verbose output adds rule enablement notes.",
+    "tests": "CARGO_PROFILE_RELEASE_LTO=off cargo +1.98.0 --config ~/.cargo/config.toml test --locked -p ty_python_semantic --release --lib"
+  },
+  "method": "Uninstrumented posix_spawn/wait4 wall monotonic, whole process; full diagnostics and exit equal to reference every time. One warmup per binary per batch. Fresh checks, alternating AB/BA 10 pairs per batch, reversed starting order second batch. RSS change computed from paired medians. CPU affinity and cgroup untouched.",
+  "start": "2026-12-13T10:37:49.444223+00:00",
+  "batches": {
+    "4T.1": {
+      "threads": 4,
+      "batch": 1,
+      "start": "2026-12-13T10:37:49.444236+00:00",
+      "pairs": [
+        {
+          "base": {
+            "seconds": 8.538453298,
+            "user_seconds": 31.587119,
+            "system_seconds": 1.502686,
+            "rss_kib": 655088
+          },
+          "focus": {
+            "seconds": 8.817131664,
+            "user_seconds": 32.801469,
+            "system_seconds": 1.417329,
+            "rss_kib": 654780
+          }
+        },
+        {
+          "focus": {
+            "seconds": 9.025518744,
+            "user_seconds": 33.357596,
+            "system_seconds": 1.6507459999999998,
+            "rss_kib": 654168
+          },
+          "base": {
+            "seconds": 10.264682553,
+            "user_seconds": 37.233108,
+            "system_seconds": 1.790423,
+            "rss_kib": 655088
+          }
+        },
+        {
+          "base": {
+            "seconds": 9.002331144,
+            "user_seconds": 33.335436,
+            "system_seconds": 1.505798,
+            "rss_kib": 655088
+          },
+          "focus": {
+            "seconds": 9.49768494,
+            "user_seconds": 34.455035,
+            "system_seconds": 1.949838,
+            "rss_kib": 654908
+          }
+        },
+        {
+          "focus": {
+            "seconds": 8.981881262,
+            "user_seconds": 33.28971,
+            "system_seconds": 1.544285,
+            "rss_kib": 654392
+          },
+          "base": {
+            "seconds": 8.496079668,
+            "user_seconds": 31.126718,
+            "system_seconds": 1.562385,
+            "rss_kib": 654572
+          }
+        },
+        {
+          "base": {
+            "seconds": 8.913990986,
+            "user_seconds": 32.652957,
+            "system_seconds": 1.7430029999999999,
+            "rss_kib": 654692
+          },
+          "focus": {
+            "seconds": 8.759901109,
+            "user_seconds": 32.132527,
+            "system_seconds": 1.784816,
+            "rss_kib": 655228
+          }
+        },
+        {
+          "focus": {
+            "seconds": 8.780442285,
+            "user_seconds": 32.308495,
+            "system_seconds": 1.613671,
+            "rss_kib": 654976
+          },
+          "base": {
+            "seconds": 8.628342271,
+            "user_seconds": 31.428102,
+            "system_seconds": 1.8695140000000001,
+            "rss_kib": 655100
+          }
+        },
+        {
+          "base": {
+            "seconds": 9.140453782,
+            "user_seconds": 33.635651,
+            "system_seconds": 1.6280999999999999,
+            "rss_kib": 655508
+          },
+          "focus": {
+            "seconds": 9.277130581,
+            "user_seconds": 34.046973,
+            "system_seconds": 1.836872,
+            "rss_kib": 654916
+          }
+        },
+        {
+          "focus": {
+            "seconds": 9.205196022,
+            "user_seconds": 33.658689,
+            "system_seconds": 1.987098,
+            "rss_kib": 654272
+          },
+          "base": {
+            "seconds": 9.417656742,
+            "user_seconds": 34.687066,
+            "system_seconds": 1.856557,
+            "rss_kib": 654624
+          }
+        },
+        {
+          "base": {
+            "seconds": 9.038652401,
+            "user_seconds": 33.362389,
+            "system_seconds": 1.6897579999999999,
+            "rss_kib": 654984
+          },
+          "focus": {
+            "seconds": 8.250045804,
+            "user_seconds": 30.386526,
+            "system_seconds": 1.5443470000000001,
+            "rss_kib": 654916
+          }
+        },
+        {
+          "focus": {
+            "seconds": 10.29217876,
+            "user_seconds": 37.137118,
+            "system_seconds": 2.083946,
+            "rss_kib": 655220
+          },
+          "base": {
+            "seconds": 9.036045355,
+            "user_seconds": 33.143848,
+            "system_seconds": 1.6566489999999998,
+            "rss_kib": 654976
+          }
+        }
+      ],
+      "warmup": {
+        "focus": {
+          "seconds": 10.08952058,
+          "user_seconds": 34.741821,
+          "system_seconds": 4.480846,
+          "rss_kib": 655024
+        },
+        "base": {
+          "seconds": 8.740425332,
+          "user_seconds": 32.25716,
+          "system_seconds": 1.6162269999999999,
+          "rss_kib": 654972
+        }
+      },
+      "end": "2026-12-13T10:41:09.858164+00:00",
+      "reduction": -1.6290454383707687,
+      "mad_pp": 3.8792443346510774,
+      "minimum": -13.901362328874667,
+      "maximum": 12.072110390182866,
+      "rss_delta_kib": -180.0,
+      "rss_delta_percent": -0.027488054600710576
+    },
+    "1T.1": {
+      "threads": 1,
+      "batch": 1,
+      "start": "2026-12-13T10:41:09.858990+00:00",
+      "pairs": [
+        {
+          "base": {
+            "seconds": 24.135699103,
+            "user_seconds": 22.470121,
+            "system_seconds": 1.563025,
+            "rss_kib": 649712
+          },
+          "focus": {
+            "seconds": 24.329846879,
+            "user_seconds": 22.603019,
+            "system_seconds": 1.637622,
+            "rss_kib": 649736
+          }
+        },
+        {
+          "focus": {
+            "seconds": 24.77494265,
+            "user_seconds": 23.057328,
+            "system_seconds": 1.587696,
+            "rss_kib": 649504
+          },
+          "base": {
+            "seconds": 23.673039025,
+            "user_seconds": 22.011016,
+            "system_seconds": 1.538729,
+            "rss_kib": 649528
+          }
+        },
+        {
+          "base": {
+            "seconds": 24.490902756,
+            "user_seconds": 22.72863,
+            "system_seconds": 1.697619,
+            "rss_kib": 649920
+          },
+          "focus": {
+            "seconds": 23.184456632,
+            "user_seconds": 21.725709,
+            "system_seconds": 1.383422,
+            "rss_kib": 649720
+          }
+        },
+        {
+          "focus": {
+            "seconds": 24.002651745,
+            "user_seconds": 22.278256,
+            "system_seconds": 1.614484,
+            "rss_kib": 649812
+          },
+          "base": {
+            "seconds": 23.35678388,
+            "user_seconds": 21.802305,
+            "system_seconds": 1.466129,
+            "rss_kib": 649976
+          }
+        },
+        {
+          "base": {
+            "seconds": 25.244609724,
+            "user_seconds": 23.458751,
+            "system_seconds": 1.685438,
+            "rss_kib": 649400
+          },
+          "focus": {
+            "seconds": 25.082384633,
+            "user_seconds": 23.324061,
+            "system_seconds": 1.644909,
+            "rss_kib": 649532
+          }
+        },
+        {
+          "focus": {
+            "seconds": 25.105374958,
+            "user_seconds": 23.543746,
+            "system_seconds": 1.47222,
+            "rss_kib": 649772
+          },
+          "base": {
+            "seconds": 24.782630902,
+            "user_seconds": 23.006004,
+            "system_seconds": 1.6908949999999998,
+            "rss_kib": 649908
+          }
+        },
+        {
+          "base": {
+            "seconds": 23.816182269,
+            "user_seconds": 22.0513,
+            "system_seconds": 1.641646,
+            "rss_kib": 649288
+          },
+          "focus": {
+            "seconds": 23.837511896,
+            "user_seconds": 22.059591,
+            "system_seconds": 1.653595,
+            "rss_kib": 650084
+          }
+        },
+        {
+          "focus": {
+            "seconds": 25.905454646,
+            "user_seconds": 24.249307,
+            "system_seconds": 1.567947,
+            "rss_kib": 649968
+          },
+          "base": {
+            "seconds": 24.302319369,
+            "user_seconds": 22.547016,
+            "system_seconds": 1.6549049999999998,
+            "rss_kib": 649712
+          }
+        },
+        {
+          "base": {
+            "seconds": 24.045037442,
+            "user_seconds": 22.3868,
+            "system_seconds": 1.581307,
+            "rss_kib": 649820
+          },
+          "focus": {
+            "seconds": 24.620167494,
+            "user_seconds": 22.828049,
+            "system_seconds": 1.68577,
+            "rss_kib": 649648
+          }
+        },
+        {
+          "focus": {
+            "seconds": 24.305373345,
+            "user_seconds": 22.460706,
+            "system_seconds": 1.7729119999999998,
+            "rss_kib": 649976
+          },
+          "base": {
+            "seconds": 25.394026405,
+            "user_seconds": 23.523059,
+            "system_seconds": 1.8139750000000001,
+            "rss_kib": 649568
+          }
+        }
+      ],
+      "warmup": {
+        "focus": {
+          "seconds": 24.005331828,
+          "user_seconds": 22.396476,
+          "system_seconds": 1.498138,
+          "rss_kib": 649728
+        },
+        "base": {
+          "seconds": 26.858642795,
+          "user_seconds": 24.929324,
+          "system_seconds": 1.804437,
+          "rss_kib": 649744
+        }
+      },
+      "end": "2026-12-13T10:50:09.337527+00:00",
+      "reduction": -1.0533501450053717,
+      "mad_pp": 1.7039194046435668,
+      "minimum": -6.596634883520447,
+      "maximum": 5.334413912855607,
+      "rss_delta_kib": 0.0,
+      "rss_delta_percent": -5.232151378820049e-07
+    },
+    "4T.2": {
+      "threads": 4,
+      "batch": 2,
+      "start": "2026-12-13T10:50:09.338921+00:00",
+      "pairs": [
+        {
+          "focus": {
+            "seconds": 9.04634426,
+            "user_seconds": 33.471179,
+            "system_seconds": 1.633496,
+            "rss_kib": 655096
+          },
+          "base": {
+            "seconds": 8.532258479,
+            "user_seconds": 31.247791,
+            "system_seconds": 1.7679070000000001,
+            "rss_kib": 655400
+          }
+        },
+        {
+          "base": {
+            "seconds": 8.823174719,
+            "user_seconds": 32.541831,
+            "system_seconds": 1.667189,
+            "rss_kib": 657064
+          },
+          "focus": {
+            "seconds": 9.114837265,
+            "user_seconds": 33.354589,
+            "system_seconds": 1.742938,
+            "rss_kib": 654936
+          }
+        },
+        {
+          "focus": {
+            "seconds": 9.244951404,
+            "user_seconds": 34.076596,
+            "system_seconds": 1.680384,
+            "rss_kib": 654284
+          },
+          "base": {
+            "seconds": 9.651535145,
+            "user_seconds": 35.088694,
+            "system_seconds": 1.744038,
+            "rss_kib": 654576
+          }
+        },
+        {
+          "base": {
+            "seconds": 8.679538361,
+            "user_seconds": 31.874223,
+            "system_seconds": 1.551018,
+            "rss_kib": 655064
+          },
+          "focus": {
+            "seconds": 8.717266807,
+            "user_seconds": 32.18184,
+            "system_seconds": 1.693451,
+            "rss_kib": 654824
+          }
+        },
+        {
+          "focus": {
+            "seconds": 8.515798901,
+            "user_seconds": 31.595382,
+            "system_seconds": 1.423945,
+            "rss_kib": 654100
+          },
+          "base": {
+            "seconds": 8.50414476,
+            "user_seconds": 31.345013,
+            "system_seconds": 1.629767,
+            "rss_kib": 654728
+          }
+        },
+        {
+          "base": {
+            "seconds": 8.772563907,
+            "user_seconds": 32.341144,
+            "system_seconds": 1.540426,
+            "rss_kib": 655040
+          },
+          "focus": {
+            "seconds": 9.148212578,
+            "user_seconds": 33.475357,
+            "system_seconds": 1.718589,
+            "rss_kib": 654100
+          }
+        },
+        {
+          "focus": {
+            "seconds": 7.919656949,
+            "user_seconds": 29.350914,
+            "system_seconds": 1.3074949999999999,
+            "rss_kib": 655020
+          },
+          "base": {
+            "seconds": 8.638225039,
+            "user_seconds": 32.061835,
+            "system_seconds": 1.5157319999999999,
+            "rss_kib": 655556
+          }
+        },
+        {
+          "base": {
+            "seconds": 8.742722284,
+            "user_seconds": 32.29896,
+            "system_seconds": 1.583564,
+            "rss_kib": 654904
+          },
+          "focus": {
+            "seconds": 9.138594846,
+            "user_seconds": 33.700242,
+            "system_seconds": 1.681895,
+            "rss_kib": 654932
+          }
+        },
+        {
+          "focus": {
+            "seconds": 8.943164265,
+            "user_seconds": 32.970774,
+            "system_seconds": 1.657426,
+            "rss_kib": 655096
+          },
+          "base": {
+            "seconds": 9.585385512,
+            "user_seconds": 35.01285,
+            "system_seconds": 1.941269,
+            "rss_kib": 654808
+          }
+        },
+        {
+          "base": {
+            "seconds": 9.348545679,
+            "user_seconds": 34.270035,
+            "system_seconds": 1.732421,
+            "rss_kib": 654508
+          },
+          "focus": {
+            "seconds": 8.539597012,
+            "user_seconds": 31.0725,
+            "system_seconds": 1.8841169999999998,
+            "rss_kib": 654788
+          }
+        }
+      ],
+      "warmup": {
+        "base": {
+          "seconds": 9.23748,
+          "user_seconds": 33.871596,
+          "system_seconds": 1.945333,
+          "rss_kib": 654572
+        },
+        "focus": {
+          "seconds": 8.857829749,
+          "user_seconds": 32.704107,
+          "system_seconds": 1.61988,
+          "rss_kib": 654744
+        }
+      },
+      "end": "2026-12-13T10:53:25.216026+00:00",
+      "reduction": -0.2858616759636945,
+      "mad_pp": 4.370328422654529,
+      "minimum": -6.025201677437364,
+      "maximum": 8.653203340677617,
+      "rss_delta_kib": -298.0,
+      "rss_delta_percent": -0.04549645852928719
+    },
+    "1T.2": {
+      "threads": 1,
+      "batch": 2,
+      "start": "2026-12-13T10:53:25.217149+00:00",
+      "pairs": [
+        {
+          "focus": {
+            "seconds": 24.456943274,
+            "user_seconds": 22.514086,
+            "system_seconds": 1.841253,
+            "rss_kib": 649844
+          },
+          "base": {
+            "seconds": 26.158967652,
+            "user_seconds": 24.108638,
+            "system_seconds": 1.910655,
+            "rss_kib": 649712
+          }
+        },
+        {
+          "base": {
+            "seconds": 24.934478467,
+            "user_seconds": 23.026871,
+            "system_seconds": 1.860179,
+            "rss_kib": 649160
+          },
+          "focus": {
+            "seconds": 24.513195641,
+            "user_seconds": 22.605144,
+            "system_seconds": 1.772176,
+            "rss_kib": 649836
+          }
+        },
+        {
+          "focus": {
+            "seconds": 30.583369796,
+            "user_seconds": 28.43853,
+            "system_seconds": 2.089574,
+            "rss_kib": 649500
+          },
+          "base": {
+            "seconds": 31.858505502,
+            "user_seconds": 29.58601,
+            "system_seconds": 2.173958,
+            "rss_kib": 649764
+          }
+        },
+        {
+          "base": {
+            "seconds": 26.159991404,
+            "user_seconds": 24.197032,
+            "system_seconds": 1.8546589999999998,
+            "rss_kib": 648892
+          },
+          "focus": {
+            "seconds": 24.049408634,
+            "user_seconds": 22.360819,
+            "system_seconds": 1.566168,
+            "rss_kib": 649356
+          }
+        },
+        {
+          "focus": {
+            "seconds": 24.447626576,
+            "user_seconds": 22.748488,
+            "system_seconds": 1.5944189999999998,
+            "rss_kib": 649460
+          },
+          "base": {
+            "seconds": 24.638273419,
+            "user_seconds": 22.423636,
+            "system_seconds": 2.145742,
+            "rss_kib": 649856
+          }
+        },
+        {
+          "base": {
+            "seconds": 24.619744617,
+            "user_seconds": 22.832831,
+            "system_seconds": 1.696211,
+            "rss_kib": 649396
+          },
+          "focus": {
+            "seconds": 25.925162042,
+            "user_seconds": 24.11176,
+            "system_seconds": 1.758286,
+            "rss_kib": 649872
+          }
+        },
+        {
+          "focus": {
+            "seconds": 26.148301521,
+            "user_seconds": 24.217664,
+            "system_seconds": 1.831694,
+            "rss_kib": 649472
+          },
+          "base": {
+            "seconds": 26.120120952,
+            "user_seconds": 24.222226,
+            "system_seconds": 1.7338930000000001,
+            "rss_kib": 649692
+          }
+        },
+        {
+          "base": {
+            "seconds": 25.785371663,
+            "user_seconds": 24.001864,
+            "system_seconds": 1.6486939999999999,
+            "rss_kib": 649256
+          },
+          "focus": {
+            "seconds": 24.728538102,
+            "user_seconds": 22.839626,
+            "system_seconds": 1.7628279999999998,
+            "rss_kib": 649812
+          }
+        },
+        {
+          "focus": {
+            "seconds": 24.531439852,
+            "user_seconds": 22.844469,
+            "system_seconds": 1.5840589999999999,
+            "rss_kib": 649948
+          },
+          "base": {
+            "seconds": 24.973407595,
+            "user_seconds": 23.252634,
+            "system_seconds": 1.622283,
+            "rss_kib": 649532
+          }
+        },
+        {
+          "base": {
+            "seconds": 27.225575884,
+            "user_seconds": 25.280025,
+            "system_seconds": 1.847842,
+            "rss_kib": 649416
+          },
+          "focus": {
+            "seconds": 25.303637327,
+            "user_seconds": 23.220241,
+            "system_seconds": 1.954151,
+            "rss_kib": 649624
+          }
+        }
+      ],
+      "warmup": {
+        "base": {
+          "seconds": 24.620271864,
+          "user_seconds": 22.854777,
+          "system_seconds": 1.6437680000000001,
+          "rss_kib": 648996
+        },
+        "focus": {
+          "seconds": 26.826388404,
+          "user_seconds": 25.122321,
+          "system_seconds": 1.6383519999999998,
+          "rss_kib": 649472
+        }
+      },
+      "end": "2026-12-13T11:02:54.047212+00:00",
+      "reduction": 2.8861251931117327,
+      "mad_pp": 2.5531777252694843,
+      "minimum": -5.302319115441212,
+      "maximum": 8.067979600625108,
+      "rss_delta_kib": 312.0,
+      "rss_delta_percent": 0.04803744491270745
+    }
+  },
+  "end": "2026-12-13T11:02:54.048730+00:00"
+}

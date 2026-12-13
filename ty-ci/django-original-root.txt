@@ -1,0 +1,4 @@
+[] [(1, '0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a'), (1, '0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a')]
+['django/db/models/lookups.py', 'django/db/models/fields/related_lookups.py', 'django/db/models/sql/query.py'] [(1, '1d34fb6825c74f8ee89f4a5f6b62b98ec9636b84a4b68df8cb7b72d141344c9a'), (1, '1d34fb6825c74f8ee89f4a5f6b62b98ec9636b84a4b68df8cb7b72d141344c9a')]
+['django/db/models/lookups.py'] [(1, '1d34fb6825c74f8ee89f4a5f6b62b98ec9636b84a4b68df8cb7b72d141344c9a'), (1, '1d34fb6825c74f8ee89f4a5f6b62b98ec9636b84a4b68df8cb7b72d141344c9a')]
+['django/db/models/sql/query.py'] [(1, '0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a'), (1, '0adaf3dbaec5f4dac9a680d6d2c855f06a9b1e993d4369db4f794adee131468a')]

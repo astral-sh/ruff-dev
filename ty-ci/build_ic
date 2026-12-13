@@ -1,0 +1,2 @@
+cd /tmp
+gcc -O2 -DLINUX -DX86_64 -I dr/include -shared -fPIC -nostdlib ic.c -o ic.so -L dr/lib64/release -ldynamorio

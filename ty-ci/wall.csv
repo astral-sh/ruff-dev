@@ -1,0 +1,5 @@
+threads,batch,base_median_ms,candidate_median_ms,median_paired_reduction_pct,MAD_pp,RSS_delta_KiB,RSS_delta_pct,identical
+1,1,77946.948,76257.563,2.517,3.16,-536.0,-0.036,True
+1,2,77869.388,75798.974,1.998,1.719,-290.0,-0.019,True
+4,1,25453.413,24224.862,4.105,1.056,-310.0,-0.021,True
+4,2,25781.386,25148.999,3.369,5.528,-594.0,-0.039,True

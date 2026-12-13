@@ -1,0 +1,13 @@
+set -eu
+cd /tmp
+read url hash <dr-artifact
+curl -fsSL "$url" -o dr.tar.gz
+echo "${hash#*:}  dr.tar.gz" | sha256sum -c -
+tar xzf dr.tar.gz
+ln -sf DynamoRIO-Linux-11.92.20798 dr
+bash build_ic
+gcc -nostdlib -static calibrate.s -o calib1
+gcc -nostdlib -static c2.s -o calib
+for x in calib1 calib; do dr/bin64/drrun -c /tmp/ic.so -- /tmp/$x; done
+gcc -pthread threaded.c -o threaded
+for n in 1000000 2000000;do dr/bin64/drrun -c /tmp/ic.so -- /tmp/threaded "$n";done

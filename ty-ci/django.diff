@@ -1,0 +1,18 @@
+--- django.base.4	2026-12-13 09:49:09.219141648 +0000
++++ django.focus.4	2026-12-13 09:49:13.644835643 +0000
+@@ -10025,13 +10025,13 @@
+ 1503 |         aupdate_or_create.alters_data = True
+      |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ 
+-error[missing-union-attribute]: Attribute `model` is not defined on `list[Unknown]`, `OrderedSet`, `list[Unknown | Divergent]` in union `list[Unknown] | OrderedSet | list[Unknown | Divergent] | Unknown`
++error[missing-union-attribute]: Attribute `model` is not defined on `list[Unknown]`, `OrderedSet`, `list[Divergent]` in union `list[Unknown] | OrderedSet | list[Divergent] | Unknown`
+   --> django/db/models/fields/related_lookups.py:75:56
+    |
+ 75 |                     and self.lhs.output_field.model == self.rhs.model
+    |                                                        ^^^^^^^^^^^^^^
+ 
+-error[missing-union-attribute]: Attribute `set_values` is not defined on `list[Unknown]`, `OrderedSet`, `list[Unknown | Divergent]` in union `list[Unknown] | OrderedSet | list[Unknown | Divergent] | Unknown`
++error[missing-union-attribute]: Attribute `set_values` is not defined on `list[Unknown]`, `OrderedSet`, `list[Divergent]` in union `list[Unknown] | OrderedSet | list[Divergent] | Unknown`
+   --> django/db/models/fields/related_lookups.py:84:17
+    |
+ 84 |                 self.rhs.set_values([target_field])

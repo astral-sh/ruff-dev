@@ -1,0 +1,414 @@
+{
+  "numpy": {
+    "project_version": "ec88ac9a2edd5dddf1503f1f152229bc23a9b6fb",
+    "ruff": "91da9cefa4ea5c9582a03ee75846139db9425e34",
+    "patch": "105565fafabc743824c777273afc05c2beaa222cf221940664515172c35b45ab",
+    "python": "Python 3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+    "packages": "Pygments==2.21.0, hypothesis==6.170.28, iniconfig==2.3.1, packaging==26.4, pluggy==1.7.0, pytest==9.2.0, sortedcontainers==2.4.0",
+    "compiler": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+    "machine": "model name\t: INTEL(R) XEON(R) PLATINUM 8573C",
+    "build": "source /workspace/ty-env.sh; CARGO_PROFILE_RELEASE_LTO=off cargo +1.98.0 --config ~/.cargo/config.toml build --locked -p ty --release",
+    "bin_sha": {
+      "base": "cf94ce85b4b35005151a7102063ab9373d761dc22bf9aa1e76dc28cfe131800f",
+      "focus": "551ed63b11eb74458d29b3b940fc37699c3d9227dc0695d9180947715e3a39aa"
+    },
+    "check": "TY_MAX_PARALLELISM=t RAYON_NUM_THREADS=t ty check --python .venv numpy",
+    "counter": "Full user-space application basic-block instructions counted by DynamoRIO 11.92.20798, including app threads. Starts ABBA. Jobs overlapped, instruction comparison only.",
+    "lib_tests": "test result: ok. 588 passed; 0 failed; 35 ignored; 0 measured; 0 filtered out; finished in 9.49s",
+    "runs": [
+      {
+        "bin": "base",
+        "kind": "1",
+        "diagnostics": "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e",
+        "exit": 1,
+        "threads": [
+          "44468381",
+          "315973246762",
+          "33679",
+          "1409352456"
+        ],
+        "ir": 317427101278,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "2",
+        "diagnostics": "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e",
+        "exit": 1,
+        "threads": [
+          "44473821",
+          "315977468897",
+          "33685",
+          "1409358163"
+        ],
+        "ir": 317431334566,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "f1",
+        "peak_rss_kib": 1501788,
+        "exit": 1,
+        "verbose_diagnostics": "4613ec65e70cbf02b3e4a3d0b72cb679d73c6d6e3ed281cb3a1fb477b6f67503",
+        "files": 709,
+        "paths_sha": "ce96a5143a31cc01a6717368ca05b923ff10f519ac642ee19a7f2064dd1fd8cf"
+      },
+      {
+        "bin": "base",
+        "kind": "f4",
+        "peak_rss_kib": 1508632,
+        "exit": 1,
+        "verbose_diagnostics": "4613ec65e70cbf02b3e4a3d0b72cb679d73c6d6e3ed281cb3a1fb477b6f67503",
+        "files": 709,
+        "paths_sha": "ce96a5143a31cc01a6717368ca05b923ff10f519ac642ee19a7f2064dd1fd8cf"
+      },
+      {
+        "bin": "base",
+        "kind": "n1",
+        "diagnostics": "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e",
+        "peak_rss_kib": 1500052,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "n4",
+        "diagnostics": "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e",
+        "peak_rss_kib": 1506756,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "1",
+        "diagnostics": "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e",
+        "exit": 1,
+        "threads": [
+          "44468573",
+          "296791019327",
+          "33652",
+          "1409344172"
+        ],
+        "ir": 298244865724,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "2",
+        "diagnostics": "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e",
+        "exit": 1,
+        "threads": [
+          "44472285",
+          "296788949611",
+          "33747",
+          "1409360452"
+        ],
+        "ir": 298242816095,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "f1",
+        "peak_rss_kib": 1501352,
+        "exit": 1,
+        "verbose_diagnostics": "4613ec65e70cbf02b3e4a3d0b72cb679d73c6d6e3ed281cb3a1fb477b6f67503",
+        "files": 709,
+        "paths_sha": "ce96a5143a31cc01a6717368ca05b923ff10f519ac642ee19a7f2064dd1fd8cf"
+      },
+      {
+        "bin": "focus",
+        "kind": "f4",
+        "peak_rss_kib": 1506952,
+        "exit": 1,
+        "verbose_diagnostics": "4613ec65e70cbf02b3e4a3d0b72cb679d73c6d6e3ed281cb3a1fb477b6f67503",
+        "files": 709,
+        "paths_sha": "ce96a5143a31cc01a6717368ca05b923ff10f519ac642ee19a7f2064dd1fd8cf"
+      },
+      {
+        "bin": "focus",
+        "kind": "n1",
+        "diagnostics": "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e",
+        "peak_rss_kib": 1499272,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "n4",
+        "diagnostics": "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e",
+        "peak_rss_kib": 1506084,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "distinct_values": {
+      "exit": [
+        1
+      ],
+      "diagnostics": [
+        "fc31d7560ab96894d46eb342e0801e76704c199a3d78c36442ad4bcdf109140e"
+      ],
+      "verbose_diagnostics": [
+        "4613ec65e70cbf02b3e4a3d0b72cb679d73c6d6e3ed281cb3a1fb477b6f67503"
+      ],
+      "files": [
+        709
+      ],
+      "paths_sha": [
+        "ce96a5143a31cc01a6717368ca05b923ff10f519ac642ee19a7f2064dd1fd8cf"
+      ],
+      "stderr_sha": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    "1_delta": {
+      "metric": "ir",
+      "absolute": -19182235554,
+      "percent": -6.043036488305498
+    },
+    "2_delta": {
+      "metric": "ir",
+      "absolute": -19188518471,
+      "percent": -6.0449351974766525
+    },
+    "n1_delta": {
+      "metric": "peak_rss_kib",
+      "absolute": -780,
+      "percent": -0.05199819739581946
+    },
+    "n4_delta": {
+      "metric": "peak_rss_kib",
+      "absolute": -672,
+      "percent": -0.04459912553856915
+    },
+    "cwd": "/tmp/numpy",
+    "calibration_totals": [
+      2000004,
+      4000004,
+      8142795,
+      16142760
+    ],
+    "calibration_expected_delta": [
+      2000000,
+      8000000
+    ],
+    "instruction_command": "TY_MAX_PARALLELISM=1 RAYON_NUM_THREADS=1 /tmp/dr/bin64/drrun -c /tmp/ic.so -- /tmp/{base,focus} check --python .venv numpy (one invocation per binary)",
+    "kind": "1/2 instrumented batch; f1/f4 separate native -vv 1/4 threads; n1/n4 native without logging. File list hash over sorted absolute paths from DEBUG Checking file, joined by newline without terminal newline. Verbose output adds rule enablement notes.",
+    "tests": "CARGO_PROFILE_RELEASE_LTO=off cargo +1.98.0 --config ~/.cargo/config.toml test --locked -p ty_python_semantic --release --lib",
+    "reference_cwd_sha256": "9c5cd8124fc6eb26c640430acaa92a690be9cd6ab66702804427ea8f53b93ee9 after replacing /tmp/numpy with /workspace/proj/numpy (262 lines). All direct same-CWD comparisons use raw bytes.",
+    "ablation": {
+      "extra_args": [
+        "--exclude",
+        "numpy/typing/tests/"
+      ],
+      "status": "unscored subset, 1T DR single pair",
+      "base": {
+        "ir": 233399295508,
+        "stdout_sha256": "f9dde70761f638d3e4d8eac72656ed7410481fe26c1a6f4ebcd77061b4dec17e",
+        "exit": 1
+      },
+      "focus": {
+        "ir": 226479938205,
+        "stdout_sha256": "f9dde70761f638d3e4d8eac72656ed7410481fe26c1a6f4ebcd77061b4dec17e",
+        "exit": 1
+      }
+    }
+  },
+  "release": {
+    "project_version": "afcbc6d21a88a7b59c5bfe115198e24ed51b3dae",
+    "ruff": "91da9cefa4ea5c9582a03ee75846139db9425e34",
+    "patch": "105565fafabc743824c777273afc05c2beaa222cf221940664515172c35b45ab",
+    "python": "Python 3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+    "packages": "Pygments==2.21.0, hypothesis==6.170.28, iniconfig==2.3.1, packaging==26.4, pluggy==1.7.0, pytest==9.2.0, sortedcontainers==2.4.0",
+    "compiler": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.0\nLLVM version: 22.1.8",
+    "machine": "model name\t: INTEL(R) XEON(R) PLATINUM 8573C",
+    "build": "source /workspace/ty-env.sh; CARGO_PROFILE_RELEASE_LTO=off cargo +1.98.0 --config ~/.cargo/config.toml build --locked -p ty --release",
+    "bin_sha": {
+      "base": "cf94ce85b4b35005151a7102063ab9373d761dc22bf9aa1e76dc28cfe131800f",
+      "focus": "551ed63b11eb74458d29b3b940fc37699c3d9227dc0695d9180947715e3a39aa"
+    },
+    "check": "TY_MAX_PARALLELISM=t RAYON_NUM_THREADS=t ty check --python .venv numpy",
+    "counter": "Full user-space application basic-block instructions counted by DynamoRIO 11.92.20798, including app threads. Starts ABBA. Jobs overlapped, instruction comparison only.",
+    "lib_tests": "test result: ok. 588 passed; 0 failed; 35 ignored; 0 measured; 0 filtered out; finished in 9.49s",
+    "runs": [
+      {
+        "bin": "base",
+        "kind": "1",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "exit": 1,
+        "threads": [
+          "41456908",
+          "75370840446",
+          "33658",
+          "1064610473"
+        ],
+        "ir": 76476941485,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "2",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "exit": 1,
+        "threads": [
+          "41459778",
+          "75370719601",
+          "33652",
+          "1064610024"
+        ],
+        "ir": 76476823055,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "f1",
+        "peak_rss_kib": 650848,
+        "exit": 1,
+        "verbose_diagnostics": "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c",
+        "files": 700,
+        "paths_sha": "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      },
+      {
+        "bin": "base",
+        "kind": "f4",
+        "peak_rss_kib": 655816,
+        "exit": 1,
+        "verbose_diagnostics": "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c",
+        "files": 700,
+        "paths_sha": "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      },
+      {
+        "bin": "base",
+        "kind": "n1",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "peak_rss_kib": 649468,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "base",
+        "kind": "n4",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "peak_rss_kib": 654860,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "1",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "exit": 1,
+        "threads": [
+          "41460892",
+          "74323294775",
+          "33679",
+          "1064644069"
+        ],
+        "ir": 75429433415,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "2",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "exit": 1,
+        "threads": [
+          "41458586",
+          "74321798534",
+          "33679",
+          "1064654093"
+        ],
+        "ir": 75427944892,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "f1",
+        "peak_rss_kib": 650856,
+        "exit": 1,
+        "verbose_diagnostics": "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c",
+        "files": 700,
+        "paths_sha": "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      },
+      {
+        "bin": "focus",
+        "kind": "f4",
+        "peak_rss_kib": 656728,
+        "exit": 1,
+        "verbose_diagnostics": "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c",
+        "files": 700,
+        "paths_sha": "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      },
+      {
+        "bin": "focus",
+        "kind": "n1",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "peak_rss_kib": 650048,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bin": "focus",
+        "kind": "n4",
+        "diagnostics": "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5",
+        "peak_rss_kib": 654724,
+        "exit": 1,
+        "stderr_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "distinct_values": {
+      "exit": [
+        1
+      ],
+      "diagnostics": [
+        "6b549073eaa2acb58b70ee36dce838ff9c5da7e9bd5ac5c6c783c68df97424a5"
+      ],
+      "verbose_diagnostics": [
+        "96652df1bb5de36c006032c7e593e5d480383da66e163a4d8eae75168461338c"
+      ],
+      "files": [
+        700
+      ],
+      "paths_sha": [
+        "8cd30a32e341ffc7fa7118884614e327f69523213506e1bbe1b527a65632336e"
+      ],
+      "stderr_sha": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    "1_delta": {
+      "metric": "ir",
+      "absolute": -1047508070,
+      "percent": -1.3697044490272314
+    },
+    "2_delta": {
+      "metric": "ir",
+      "absolute": -1048878163,
+      "percent": -1.3714980841263213
+    },
+    "n1_delta": {
+      "metric": "peak_rss_kib",
+      "absolute": 580,
+      "percent": 0.08930386100622911
+    },
+    "n4_delta": {
+      "metric": "peak_rss_kib",
+      "absolute": -136,
+      "percent": -0.020767797697218704
+    },
+    "cwd": "/tmp/release",
+    "calibration_totals": [
+      2000004,
+      4000004,
+      8142795,
+      16142760
+    ],
+    "calibration_expected_delta": [
+      2000000,
+      8000000
+    ],
+    "instruction_command": "TY_MAX_PARALLELISM=1 RAYON_NUM_THREADS=1 /tmp/dr/bin64/drrun -c /tmp/ic.so -- /tmp/{base,focus} check --python .venv numpy (one invocation per binary)",
+    "kind": "1/2 instrumented batch; f1/f4 separate native -vv 1/4 threads; n1/n4 native without logging. File list hash over sorted absolute paths from DEBUG Checking file, joined by newline without terminal newline. Verbose output adds rule enablement notes.",
+    "tests": "CARGO_PROFILE_RELEASE_LTO=off cargo +1.98.0 --config ~/.cargo/config.toml test --locked -p ty_python_semantic --release --lib"
+  }
+}

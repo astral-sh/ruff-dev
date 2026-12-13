@@ -1,0 +1,534 @@
+{
+  "wheel": {
+    "project": {
+      "name": "wheel",
+      "git": "f5ccd6db79dd9f1de9497ddb72bc022583a5c51c",
+      "cmd": [
+        "check",
+        "--python",
+        ".venv",
+        "src/wheel"
+      ],
+      "python": "Python 3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+      "packages": [
+        "packaging==26.4"
+      ]
+    },
+    "threads": {
+      "1": {
+        "debug": {
+          "exit": 1,
+          "stdout": "53257dabe24d4b4d768f627b156c757474766a3319727ff16d160984b79d19c8",
+          "files": 15,
+          "paths": "76229ad349eb7c3f585a04df8d726e6b4ea2d274a8d94083cfba8a45c46969aa"
+        },
+        "ordinary": {
+          "exit": 1,
+          "stdout": "b804b2f5d98708ec49aa0d222c603db0cf50b0f230477c50ed3aa118159743fb",
+          "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "peak_rss_kib": [
+          {
+            "base": 52724,
+            "focus": 52668
+          },
+          {
+            "focus": 52640,
+            "base": 52584
+          },
+          {
+            "base": 52536,
+            "focus": 52716
+          },
+          {
+            "focus": 52544,
+            "base": 52636
+          },
+          {
+            "base": 52264,
+            "focus": 52520
+          },
+          {
+            "focus": 52608,
+            "base": 52580
+          },
+          {
+            "base": 52612,
+            "focus": 52588
+          },
+          {
+            "focus": 52188,
+            "base": 51760
+          },
+          {
+            "base": 52428,
+            "focus": 52672
+          },
+          {
+            "focus": 52488,
+            "base": 52268
+          },
+          {
+            "base": 52428,
+            "focus": 52456
+          },
+          {
+            "focus": 52180,
+            "base": 52392
+          },
+          {
+            "base": 52336,
+            "focus": 52772
+          },
+          {
+            "focus": 52744,
+            "base": 52396
+          },
+          {
+            "base": 52528,
+            "focus": 52620
+          },
+          {
+            "focus": 52532,
+            "base": 52560
+          },
+          {
+            "base": 52472,
+            "focus": 52608
+          },
+          {
+            "focus": 52488,
+            "base": 52500
+          },
+          {
+            "base": 52372,
+            "focus": 52132
+          },
+          {
+            "focus": 52624,
+            "base": 52268
+          },
+          {
+            "base": 52296,
+            "focus": 52684
+          },
+          {
+            "focus": 52616,
+            "base": 51764
+          },
+          {
+            "base": 52544,
+            "focus": 52460
+          },
+          {
+            "focus": 52684,
+            "base": 52524
+          },
+          {
+            "base": 52628,
+            "focus": 52712
+          },
+          {
+            "focus": 52596,
+            "base": 52320
+          },
+          {
+            "base": 52560,
+            "focus": 52672
+          },
+          {
+            "focus": 52540,
+            "base": 52392
+          },
+          {
+            "base": 52356,
+            "focus": 52424
+          },
+          {
+            "focus": 52028,
+            "base": 52528
+          },
+          {
+            "base": 52380,
+            "focus": 52636
+          },
+          {
+            "focus": 52740,
+            "base": 51828
+          },
+          {
+            "base": 52468,
+            "focus": 52480
+          },
+          {
+            "focus": 52028,
+            "base": 52136
+          },
+          {
+            "base": 52396,
+            "focus": 52564
+          },
+          {
+            "focus": 52492,
+            "base": 52680
+          },
+          {
+            "base": 51828,
+            "focus": 52596
+          },
+          {
+            "focus": 52488,
+            "base": 52332
+          },
+          {
+            "base": 52388,
+            "focus": 52624
+          },
+          {
+            "focus": 52620,
+            "base": 52276
+          },
+          {
+            "base": 52568,
+            "focus": 52732
+          },
+          {
+            "focus": 52688,
+            "base": 52272
+          },
+          {
+            "base": 52388,
+            "focus": 52636
+          },
+          {
+            "focus": 52572,
+            "base": 52400
+          },
+          {
+            "base": 51760,
+            "focus": 52596
+          },
+          {
+            "focus": 52616,
+            "base": 52272
+          },
+          {
+            "base": 52596,
+            "focus": 52576
+          },
+          {
+            "focus": 52664,
+            "base": 52320
+          },
+          {
+            "base": 52272,
+            "focus": 52652
+          },
+          {
+            "focus": 52384,
+            "base": 52256
+          },
+          {
+            "base": 52604,
+            "focus": 52692
+          },
+          {
+            "focus": 52252,
+            "base": 52496
+          },
+          {
+            "base": 52424,
+            "focus": 52624
+          },
+          {
+            "focus": 52572,
+            "base": 52724
+          },
+          {
+            "base": 52324,
+            "focus": 52600
+          },
+          {
+            "focus": 52556,
+            "base": 52456
+          },
+          {
+            "base": 52272,
+            "focus": 52188
+          },
+          {
+            "focus": 52616,
+            "base": 52428
+          },
+          {
+            "base": 52472,
+            "focus": 52424
+          },
+          {
+            "focus": 52676,
+            "base": 52444
+          }
+        ],
+        "paired_delta_kib": 158.0,
+        "paired_delta_percent": 0.30135970774526344
+      },
+      "4": {
+        "debug": {
+          "exit": 1,
+          "stdout": "53257dabe24d4b4d768f627b156c757474766a3319727ff16d160984b79d19c8",
+          "files": 15,
+          "paths": "76229ad349eb7c3f585a04df8d726e6b4ea2d274a8d94083cfba8a45c46969aa"
+        },
+        "ordinary": {
+          "exit": 1,
+          "stdout": "b804b2f5d98708ec49aa0d222c603db0cf50b0f230477c50ed3aa118159743fb",
+          "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "peak_rss_kib": [
+          {
+            "base": 57256,
+            "focus": 57828
+          },
+          {
+            "focus": 57420,
+            "base": 57272
+          },
+          {
+            "base": 57680,
+            "focus": 57736
+          },
+          {
+            "focus": 57680,
+            "base": 57544
+          },
+          {
+            "base": 57532,
+            "focus": 57616
+          },
+          {
+            "focus": 57668,
+            "base": 57312
+          },
+          {
+            "base": 57788,
+            "focus": 58128
+          },
+          {
+            "focus": 57620,
+            "base": 57500
+          },
+          {
+            "base": 57512,
+            "focus": 57700
+          },
+          {
+            "focus": 57360,
+            "base": 57640
+          },
+          {
+            "base": 57464,
+            "focus": 57784
+          },
+          {
+            "focus": 57760,
+            "base": 57944
+          },
+          {
+            "base": 57684,
+            "focus": 57540
+          },
+          {
+            "focus": 57588,
+            "base": 57652
+          },
+          {
+            "base": 57564,
+            "focus": 57704
+          },
+          {
+            "focus": 57512,
+            "base": 57328
+          },
+          {
+            "base": 57372,
+            "focus": 57436
+          },
+          {
+            "focus": 57388,
+            "base": 57392
+          },
+          {
+            "base": 57456,
+            "focus": 57788
+          },
+          {
+            "focus": 57516,
+            "base": 57612
+          },
+          {
+            "base": 57640,
+            "focus": 57872
+          },
+          {
+            "focus": 58016,
+            "base": 57400
+          },
+          {
+            "base": 57156,
+            "focus": 57780
+          },
+          {
+            "focus": 57592,
+            "base": 57516
+          },
+          {
+            "base": 57112,
+            "focus": 58088
+          },
+          {
+            "focus": 57172,
+            "base": 57548
+          },
+          {
+            "base": 57400,
+            "focus": 57776
+          },
+          {
+            "focus": 57540,
+            "base": 57648
+          },
+          {
+            "base": 57368,
+            "focus": 58036
+          },
+          {
+            "focus": 57360,
+            "base": 57512
+          },
+          {
+            "base": 57648,
+            "focus": 57480
+          },
+          {
+            "focus": 57764,
+            "base": 57656
+          },
+          {
+            "base": 57276,
+            "focus": 57724
+          },
+          {
+            "focus": 57520,
+            "base": 57408
+          },
+          {
+            "base": 57228,
+            "focus": 57544
+          },
+          {
+            "focus": 57540,
+            "base": 57844
+          },
+          {
+            "base": 57680,
+            "focus": 57832
+          },
+          {
+            "focus": 57492,
+            "base": 57728
+          },
+          {
+            "base": 57604,
+            "focus": 57616
+          },
+          {
+            "focus": 57432,
+            "base": 57096
+          },
+          {
+            "base": 57284,
+            "focus": 57668
+          },
+          {
+            "focus": 57600,
+            "base": 56976
+          },
+          {
+            "base": 57548,
+            "focus": 57784
+          },
+          {
+            "focus": 57252,
+            "base": 57620
+          },
+          {
+            "base": 57468,
+            "focus": 57672
+          },
+          {
+            "focus": 58184,
+            "base": 57764
+          },
+          {
+            "base": 57668,
+            "focus": 57524
+          },
+          {
+            "focus": 57360,
+            "base": 57224
+          },
+          {
+            "base": 57520,
+            "focus": 57892
+          },
+          {
+            "focus": 57816,
+            "base": 57048
+          },
+          {
+            "base": 57388,
+            "focus": 57756
+          },
+          {
+            "focus": 57256,
+            "base": 57336
+          },
+          {
+            "base": 57756,
+            "focus": 57636
+          },
+          {
+            "focus": 57892,
+            "base": 57420
+          },
+          {
+            "base": 57660,
+            "focus": 57064
+          },
+          {
+            "focus": 57792,
+            "base": 57544
+          },
+          {
+            "base": 56968,
+            "focus": 57900
+          },
+          {
+            "focus": 57956,
+            "base": 57484
+          },
+          {
+            "base": 57032,
+            "focus": 57688
+          },
+          {
+            "focus": 57976,
+            "base": 57672
+          }
+        ],
+        "paired_delta_kib": 168.0,
+        "paired_delta_percent": 0.29224148709637854
+      }
+    }
+  }
+}

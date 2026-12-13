@@ -1,0 +1,24 @@
+cf94ce85b4b35005151a7102063ab9373d761dc22bf9aa1e76dc28cfe131800f  base
+d83eb6cd43f2b4c60142b571b741a87dc4d79832e8b757d9c35a5a7ad44330b0  focus
+686d8606fe22949ea93d0fdae2f2c80440dbd6de3257be58fa2491e37c11a069  stress/alternatives.py
+df2f884ab740cacbad5d99001686ec2d966b2fa8c06ab1807646ce0fd8ef2665  stress/test.py
+base 1 exit=1 reveals=902
+/tmp/stress/alternatives.py
+/tmp/stress/test.py
+24c2db0dd7c44d706c7cf9c28ab47de94c5c7ae3c6cf8b3593f8c934b2b42045  base1.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  base1.err
+focus 1 exit=1 reveals=902
+/tmp/stress/alternatives.py
+/tmp/stress/test.py
+24c2db0dd7c44d706c7cf9c28ab47de94c5c7ae3c6cf8b3593f8c934b2b42045  focus1.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  focus1.err
+base 4 exit=1 reveals=902
+/tmp/stress/alternatives.py
+/tmp/stress/test.py
+24c2db0dd7c44d706c7cf9c28ab47de94c5c7ae3c6cf8b3593f8c934b2b42045  base4.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  base4.err
+focus 4 exit=1 reveals=902
+/tmp/stress/alternatives.py
+/tmp/stress/test.py
+24c2db0dd7c44d706c7cf9c28ab47de94c5c7ae3c6cf8b3593f8c934b2b42045  focus4.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  focus4.err
