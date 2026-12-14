@@ -12,7 +12,7 @@ use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::source_text;
 use ruff_diagnostics::{Applicability, Edit, Fix};
-use ruff_python_ast::helpers::is_dotted_name;
+use ruff_python_ast::helpers::{any_over_expr, is_dotted_name};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{
     self as ast, AnyNodeRef, ArgOrKeyword, ArgumentsSourceOrder, ExprContext, HasNodeIndex,
@@ -142,6 +142,7 @@ use crate::types::unpacker::{
     UnpackResult, fixed_sequence_elements, sequence_from_literal_elements,
     tuple_literal_needs_promotion,
 };
+use crate::types::variance::VarianceInferable;
 use crate::types::visitor::any_over_type_expanding_aliases;
 use crate::types::{
     BindingContext, BoundMethodType, BoundTypeVarInstance, CallDunderError, CallableBinding,
@@ -647,6 +648,52 @@ impl<'a> MethodCall<'a> {
     }
 }
 
+/// A method bound to the identity specialization of a collection, e.g. `list[T]`.
+struct CollectionMethod<'db> {
+    receiver: Type<'db>,
+    generic_context: Option<GenericContext<'db>>,
+    bindings: Bindings<'db>,
+}
+
+impl<'db> CollectionMethod<'db> {
+    /// Can the receiver's element types widen without invalidating this call?
+    fn accepts_wider_receiver(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
+        let Some(context) = self.generic_context else {
+            return false;
+        };
+        for binding in self.bindings.iter_flat() {
+            for (_, overload) in binding.matching_overloads() {
+                // An explicit `self` annotation can restrict the receiver independently
+                // of the arguments, even for a call with no arguments.
+                if binding.bound_type.is_none()
+                    || !overload
+                        .signature
+                        .has_implicit_positional_receiver_annotation()
+                {
+                    return false;
+                }
+
+                // An argument accepted by `Iterable[T]` still fits when T widens.
+                // A sort key taking T or a mapping with invariant keys may no longer
+                // fit. Only the concrete call can tell us whether to use its bounds.
+                for argument in overload.argument_matches().iter().skip(1) {
+                    for parameter in &argument.parameters {
+                        let ty = overload.signature.parameters()[parameter.index].annotated_type();
+                        if !context.variables(db).all(|var| {
+                            ty.variance_of(db, env, var.identity(db))
+                                .evaluate(db)
+                                .is_covariant()
+                        }) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Infer a collection's constraints without reading its own element types.
 ///
 /// For `xs.append(x)` we bind the method on `list[T]` to learn about `T`.
@@ -662,7 +709,7 @@ fn independent_collection_constraints<'db>(
     let index = semantic_index(db, definition.program_file(db));
     let module = parsed_module(db, index.python_file).load(db);
     let env = ProgramEnvironment::from_program(index.program);
-    // Check every use before doing any of the argument inference.
+    // Reject unsupported syntax and receivers before inferring any arguments.
     let mut calls = SmallVec::<[_; 2]>::new();
     for (statement, _) in index.constraining_collection_uses(definition) {
         let Statement::Expression(expression) = statement else {
@@ -677,7 +724,7 @@ fn independent_collection_constraints<'db>(
         if call
             .arguments
             .iter_source_order()
-            .any(|arg| arg.is_variadic() || arg.value().is_lambda_expr())
+            .any(|arg| arg.is_variadic() || any_over_expr(arg.value(), ast::Expr::is_lambda_expr))
         {
             return None;
         }
@@ -724,14 +771,18 @@ fn independent_collection_constraints<'db>(
         builder.context.defuse();
         builder.context.suppress_diagnostics();
         let mut arguments = builder.prepare_call_arguments(args);
+        let method = builder.bind_collection_method(class, attribute, &arguments);
+        if !method.accepts_wider_receiver(db, &env) {
+            return None;
+        }
         constraints.extend(builder.infer_collection_method_constraints(
-            class,
-            attribute,
+            method,
             args,
             &mut arguments,
             tcx,
         ));
     }
+    constraints.shrink_to_fit();
     Some(constraints)
 }
 
@@ -10209,16 +10260,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         Some(constraint)
     }
 
-    /// Bind the method to the identity specialization (e.g., `list[T]`) to
-    /// infer constraints on the receiver from the call arguments.
-    fn infer_collection_method_constraints(
+    /// Match arguments against the generic receiver before inferring their types.
+    fn bind_collection_method(
         &mut self,
         collection_literal: StaticClassLiteral<'db>,
         attribute: &ast::ExprAttribute,
-        arguments: &ast::Arguments,
-        call_arguments: &mut CallArguments<'_, 'db>,
-        call_expression_tcx: TypeContext<'db>,
-    ) -> SmallVec<[Type<'db>; 1]> {
+        call_arguments: &CallArguments<'_, 'db>,
+    ) -> CollectionMethod<'db> {
         let db = self.db();
         let env = self.program_environment();
         let identity_instance =
@@ -10233,6 +10281,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // Perform inference against the type variables on the receiver's generic context.
             .with_generic_context(self.db(), collection_generic_context);
 
+        CollectionMethod {
+            receiver: identity_instance,
+            generic_context: collection_generic_context,
+            bindings: identity_bindings,
+        }
+    }
+
+    fn infer_collection_method_constraints(
+        &mut self,
+        method: CollectionMethod<'db>,
+        arguments: &ast::Arguments,
+        call_arguments: &mut CallArguments<'_, 'db>,
+        call_expression_tcx: TypeContext<'db>,
+    ) -> SmallVec<[Type<'db>; 1]> {
+        let db = self.db();
+        let env = self.program_environment();
         let call_result = self
             .speculate_without_diagnostics()
             .infer_and_check_argument_types(
@@ -10241,7 +10305,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // The generic receiver can give each argument a different type context
                 // than the one from checking the call against the concrete receiver.
                 &mut |builder, (_, expr, tcx)| builder.infer_expression(expr, tcx),
-                identity_bindings,
+                method.bindings,
                 call_expression_tcx,
             );
 
@@ -10254,8 +10318,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .flat_map(CallableBinding::matching_overloads)
             .filter_map(|(_, overload)| {
                 self.collection_use_constraint_from_specialization(
-                    identity_instance,
-                    collection_generic_context,
+                    method.receiver,
+                    method.generic_context,
                     overload.partial_specialization(db, env)?,
                 )
             })
@@ -11023,9 +11087,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // The initializer already has the constraints in the independent case.
                 && independent_collection_constraints(db, collection_def, collection_literal).is_none()
             {
+                let method =
+                    self.bind_collection_method(collection_literal, attribute, &call_arguments);
                 let constraints = self.infer_collection_method_constraints(
-                    collection_literal,
-                    attribute,
+                    method,
                     arguments,
                     &mut call_arguments,
                     call_expression_tcx,

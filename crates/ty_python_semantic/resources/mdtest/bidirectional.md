@@ -4337,6 +4337,39 @@ def sort_items(items: list[tuple[int]]):
     reveal_type(xs)  # revealed: list[tuple[int] | tuple[None]]
 ```
 
+The same holds when a conditional expression selects the key function. Both keys return integers
+when the sort runs.
+
+```py
+def sort_rows(by_first: bool):
+    rows = [(2, 1), (1, 2)]
+    rows.sort(key=(lambda row: row[0]) if by_first else (lambda row: row[1]))
+    rows.append((None, None))
+    reveal_type(rows)  # revealed: list[tuple[None, None] | tuple[int, int]]
+```
+
+A rejected sort key does not add its parameter type to the list's element type.
+
+```py
+def sort_numbers():
+    numbers = [1, 2]
+    numbers.sort(key=str.lower)  # error: [no-matching-overload]
+    reveal_type(numbers)  # revealed: list[int]
+    print(numbers[0] + 1)
+```
+
+A rejected mapping update must not change the types of the values on another branch.
+
+```py
+def update_counts(flag: bool, labels: dict[int, str]):
+    counts = {"a": 1}
+    if flag:
+        counts.update(labels)  # error: [no-matching-overload]
+    else:
+        reveal_type(counts)  # revealed: dict[str, int]
+        sum(counts.values())
+```
+
 Collection-use constraints must converge when multiple collection literals are used in a container
 literal. This is a regression test for <https://github.com/astral-sh/ty/issues/3778>:
 
