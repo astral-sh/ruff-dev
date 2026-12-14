@@ -1,15 +1,89 @@
 use std::cmp::Reverse;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::iter::ParallelIterator;
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::File;
-use ruff_db::source::source_text;
+use ruff_db::source::{is_notebook, source_text};
+use ty_module_resolver::{KnownModule, resolve_module_confident};
 use ty_python_core::{FileScopeId, ProgramFile, SemanticIndex, semantic_index};
 use ty_python_semantic::types::infer_complete_scope_types;
 
 use crate::parallel::{self, ParallelIteratorExt};
 use crate::{Db, catch, should_check_semantics};
+
+/// Start indexing the shared stubs while a one-shot check is still discovering files.
+/// Otherwise the first few workers can all block on the same cold Salsa query.
+#[derive(Default)]
+pub(super) struct StubPrefetch {
+    bytes: AtomicUsize,
+}
+
+impl StubPrefetch {
+    // Tiny checks may finish without needing most of these modules.
+    const MIN_BYTES: usize = 16 * 1024;
+
+    pub(super) fn new(db: &dyn Db) -> Option<Self> {
+        (db.files().is_frozen() && rayon::current_num_threads() > 1).then(Self::default)
+    }
+
+    /// Only the walker that crosses the threshold should submit the jobs.
+    fn crosses_threshold(&self, bytes: usize) -> bool {
+        // Even a very large file can just contain data. Require a contribution
+        // from multiple files before doing work intended to unblock their checks.
+        let bytes = bytes.min(Self::MIN_BYTES / 2);
+        let previous = self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        previous < Self::MIN_BYTES && previous + bytes >= Self::MIN_BYTES
+    }
+
+    pub(super) fn discovered(&self, db: &dyn Db, file: File) {
+        if self.bytes.load(Ordering::Relaxed) >= Self::MIN_BYTES || is_notebook(db, file) {
+            return;
+        }
+
+        // Discovery has already read ordinary Python files to look for script tags.
+        if !self.crosses_threshold(source_text(db, file).as_str().len()) {
+            return;
+        }
+
+        // Start the largest shared stubs first. These modules define built-in types
+        // and the types used by signatures and platform guards throughout typeshed.
+        for module in [
+            KnownModule::Builtins,
+            KnownModule::Os,
+            KnownModule::Types,
+            KnownModule::Typing,
+            KnownModule::TypingExtensions,
+            KnownModule::Sys,
+            KnownModule::Typeshed,
+            KnownModule::Enum,
+            KnownModule::Inspect,
+        ] {
+            let db = Db::dyn_clone(db);
+            rayon::spawn(move || {
+                let db = &*db;
+                // A detached Rayon job must not propagate a panic or cancellation.
+                // The regular check will retry any query that failed here.
+                if let Err(error) = ruff_db::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let program = db.project().program(db);
+                    if let Some(module) = resolve_module_confident(
+                        db,
+                        program.resolver_environment(db),
+                        &module.name(),
+                    ) && let Some(file) = module.file(db)
+                        && file.path(db).is_vendored_path()
+                    {
+                        // Leave overrides and all type inference to the regular check.
+                        semantic_index(db, ProgramFile::new(db, file, program));
+                    }
+                })) {
+                    tracing::debug!("Skipping prefetch of {module:?}: {error}");
+                }
+            });
+        }
+    }
+}
 
 /// The minimum number of independent scopes within the top-level module needed
 /// for a file to be eligible for prefetching.
@@ -87,4 +161,25 @@ fn prefetch_root(
             catch(db, file, AssertUnwindSafe(prefetch))?
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StubPrefetch;
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
+
+    #[test]
+    fn only_one_walker_starts_indexing_shared_stubs() {
+        let prefetch = StubPrefetch::default();
+        assert!(!prefetch.crosses_threshold(usize::MAX));
+        assert!(!prefetch.crosses_threshold(StubPrefetch::MIN_BYTES / 2 - 1));
+        assert!(!prefetch.crosses_threshold(0));
+
+        let crossings = (0..8)
+            .into_par_iter()
+            .filter(|_| prefetch.crosses_threshold(1))
+            .count();
+        assert_eq!(crossings, 1);
+        assert!(!prefetch.crosses_threshold(usize::MAX));
+    }
 }
