@@ -9,7 +9,7 @@ use compact_str::CompactString;
 use itertools::Itertools;
 use ruff_db::diagnostic::{Annotation, Span, SubDiagnostic, SubDiagnosticSeverity};
 use ruff_db::files::File;
-use ruff_db::parsed::ParsedModuleRef;
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::source_text;
 use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::is_dotted_name;
@@ -47,7 +47,8 @@ use crate::place_load::{
     ResolvedPlaceLoadSource,
 };
 use crate::reachability::{
-    ReachabilityEvaluationCache, evaluate_reachability_with_cache, is_end_of_scope_reachable,
+    ReachabilityEvaluationCache, evaluate_reachability, evaluate_reachability_with_cache,
+    is_end_of_scope_reachable,
 };
 use crate::types::abstract_methods::{AbstractMethods, decorator_preserves_concreteness};
 use crate::types::add_inferred_python_version_hint_to_diagnostic;
@@ -63,7 +64,7 @@ use crate::types::call::bind::{
 use crate::types::call::{Binding, Bindings, CallArguments, CallError, CallErrorKind};
 use crate::types::callable::CallableTypeKind;
 use crate::types::class::{
-    ClassLiteral, CodeGeneratorKind, FrozenDataclassDispatch, MethodDecorator,
+    ClassLiteral, CodeGeneratorKind, FrozenDataclassDispatch, MethodDecorator, StaticClassLiteral,
     TypedDictGetOverloads,
 };
 use crate::types::constraints::{CandidateSolutions, ConstraintSetBuilder, Solutions};
@@ -175,7 +176,9 @@ use ty_python_core::{
     ApplicableConstraints, EvaluationMode, ProgramFile, SemanticIndex, Truthiness, semantic_index,
     unpack::UnpackPosition,
 };
-use ty_python_core::{ExpressionNodeKey, Statement};
+use ty_python_core::{
+    BindingKind, ExpressionNodeKey, Statement, narrowing_constraints::ScopedNarrowingConstraint,
+};
 
 mod annotation_expression;
 mod attribute_assignment;
@@ -642,6 +645,94 @@ impl<'a> MethodCall<'a> {
             Self::GetWithDefault => TypedDictGetOverloads::WithDefault,
         })
     }
+}
+
+/// Infer a collection's constraints without reading its own element types.
+///
+/// For `xs.append(x)` we bind the method on `list[T]` to learn about `T`.
+/// The ordinary statement still checks the call on the inferred `xs`.
+/// If any use depends on the initializer, keep all the uses in the same
+/// inference cycle instead of mixing independent and provisional bounds.
+#[salsa::tracked(returns(as_deref), cycle_result = |_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+fn independent_collection_constraints<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    class: StaticClassLiteral<'db>,
+) -> Option<SmallVec<[Type<'db>; 1]>> {
+    let index = semantic_index(db, definition.program_file(db));
+    let module = parsed_module(db, index.python_file).load(db);
+    let env = ProgramEnvironment::from_program(index.program);
+    // Check every use before doing any of the argument inference.
+    let mut calls = SmallVec::<[_; 2]>::new();
+    for (statement, _) in index.constraining_collection_uses(definition) {
+        let Statement::Expression(expression) = statement else {
+            return None;
+        };
+        let call = expression.node_ref(db).node(&module).as_call_expr()?;
+        let attribute = call.func.as_attribute_expr()?;
+        let receiver = attribute.value.as_name_expr()?;
+
+        // Matching unpacked arguments needs their types. A lambda can ask
+        // the enclosing statement for the parameter types of the concrete method.
+        if call
+            .arguments
+            .iter_source_order()
+            .any(|arg| arg.is_variadic() || arg.value().is_lambda_expr())
+        {
+            return None;
+        }
+
+        // The initializer knows the class of the collection, including for calls like `set()`.
+        // Check that this name still denotes that collection at the call site.
+        let use_def = index.use_def_map(db, expression.scope(db).file_scope_id(db));
+        let binding = use_def
+            .bindings_at_use(receiver.scoped_use_id(db, expression.program_file(db)))
+            .as_single()?;
+        if binding.binding.definition() != Some(definition)
+            || binding.kind != BindingKind::Default
+            || evaluate_reachability(db, use_def, binding.reachability_constraint).is_always_false()
+        {
+            return None;
+        }
+
+        // A narrowed receiver may no longer have the initializer's class.
+        let narrowing = &binding.narrowing_constraint;
+        let can_narrow = match narrowing.constraint() {
+            ScopedNarrowingConstraint::ALWAYS_TRUE => false,
+            ScopedNarrowingConstraint::ALWAYS_FALSE => true,
+            _ => !narrowing
+                .predicate_narrowing_targets()
+                .for_place(definition.place(db))
+                .is_empty(),
+        };
+        if can_narrow {
+            return None;
+        }
+
+        calls.push((expression, attribute, &call.arguments));
+    }
+    let mut constraints = SmallVec::new();
+    for (expression, attribute, args) in calls {
+        let tcx = TypeContext::default();
+        let mut builder = TypeInferenceBuilder::new(
+            db,
+            &env,
+            InferenceRegion::Expression(expression, tcx),
+            index,
+            &module,
+        );
+        builder.context.defuse();
+        builder.context.suppress_diagnostics();
+        let mut arguments = builder.prepare_call_arguments(args);
+        constraints.extend(builder.infer_collection_method_constraints(
+            class,
+            attribute,
+            args,
+            &mut arguments,
+            tcx,
+        ));
+    }
+    Some(constraints)
 }
 
 /// Expected types for string completions are only read for files open in the editor.
@@ -8864,35 +8955,50 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         {
             // For unannotated collection literals, collect any constraints created by later uses
             // of this definition in the scope.
-            for (statement, use_expression) in
-                self.index.constraining_collection_uses(collection_def)
+            let mut uses = self
+                .index
+                .constraining_collection_uses(collection_def)
+                .peekable();
+            if matches!(uses.peek(), Some((Statement::Expression(_), _)))
+                && let Some(constraints) =
+                    independent_collection_constraints(db, collection_def, class)
             {
-                let statement_use_types = infer_statement_types(self.db(), statement);
+                for &constraint in constraints {
+                    if !constraint.has_unspecialized_type_var(db, env) {
+                        builder.infer(*identity_instance, constraint).ok()?;
+                    }
+                }
+            } else {
+                for (statement, use_expression) in uses {
+                    let statement_use_types = infer_statement_types(self.db(), statement);
 
-                if let Some(divergent) = statement_use_types
-                    .expression_type(use_expression)
-                    .as_divergent()
-                {
-                    // Infer `collection[Divergent]` for the initial cycle result.
-                    let divergent_instance = class.apply_specialization(db, |generic_context| {
-                        generic_context.repeat_specialization(self.db(), Type::Divergent(divergent))
-                    });
+                    if let Some(divergent) = statement_use_types
+                        .expression_type(use_expression)
+                        .as_divergent()
+                    {
+                        // Infer `collection[Divergent]` for the initial cycle result.
+                        let divergent_instance =
+                            class.apply_specialization(db, |generic_context| {
+                                generic_context
+                                    .repeat_specialization(self.db(), Type::Divergent(divergent))
+                            });
 
-                    builder
-                        .infer(
-                            *identity_instance,
-                            Type::instance(db, env, divergent_instance),
-                        )
-                        .ok()?;
-                } else if let Some(constraints) =
-                    statement_use_types.collection_use_constraints(collection_def)
-                {
-                    for constraint in constraints {
-                        if constraint.has_unspecialized_type_var(db, env) {
-                            continue;
+                        builder
+                            .infer(
+                                *identity_instance,
+                                Type::instance(db, env, divergent_instance),
+                            )
+                            .ok()?;
+                    } else if let Some(constraints) =
+                        statement_use_types.collection_use_constraints(collection_def)
+                    {
+                        for constraint in constraints {
+                            if constraint.has_unspecialized_type_var(db, env) {
+                                continue;
+                            }
+
+                            builder.infer(*identity_instance, *constraint).ok()?;
                         }
-
-                        builder.infer(*identity_instance, *constraint).ok()?;
                     }
                 }
             }
@@ -10103,6 +10209,59 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         Some(constraint)
     }
 
+    /// Bind the method to the identity specialization (e.g., `list[T]`) to
+    /// infer constraints on the receiver from the call arguments.
+    fn infer_collection_method_constraints(
+        &mut self,
+        collection_literal: StaticClassLiteral<'db>,
+        attribute: &ast::ExprAttribute,
+        arguments: &ast::Arguments,
+        call_arguments: &mut CallArguments<'_, 'db>,
+        call_expression_tcx: TypeContext<'db>,
+    ) -> SmallVec<[Type<'db>; 1]> {
+        let db = self.db();
+        let env = self.program_environment();
+        let identity_instance =
+            Type::instance(db, env, collection_literal.identity_specialization(db));
+        let collection_generic_context = collection_literal.generic_context(db);
+        let identity_bindings = self
+            .infer_attribute_load_impl(attribute, identity_instance)
+            .unwrap_or_else(|recovery_ty| recovery_ty)
+            .inner_type()
+            .bindings(db, env)
+            .match_parameters(db, env, call_arguments)
+            // Perform inference against the type variables on the receiver's generic context.
+            .with_generic_context(self.db(), collection_generic_context);
+
+        let call_result = self
+            .speculate_without_diagnostics()
+            .infer_and_check_argument_types(
+                ArgumentsIter::from_ast(arguments),
+                call_arguments,
+                // The generic receiver can give each argument a different type context
+                // than the one from checking the call against the concrete receiver.
+                &mut |builder, (_, expr, tcx)| builder.infer_expression(expr, tcx),
+                identity_bindings,
+                call_expression_tcx,
+            );
+
+        let Ok(inferred) = call_result else {
+            return SmallVec::new();
+        };
+        inferred
+            .into_bindings()
+            .iter_flat()
+            .flat_map(CallableBinding::matching_overloads)
+            .filter_map(|(_, overload)| {
+                self.collection_use_constraint_from_specialization(
+                    identity_instance,
+                    collection_generic_context,
+                    overload.partial_specialization(db, env)?,
+                )
+            })
+            .collect()
+    }
+
     fn infer_call_expression(
         &mut self,
         call_expression: &ast::ExprCall,
@@ -10861,60 +11020,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             if let Some(collection_def) = self.index.unannotated_collection_initializer(value)
                 && let Some((collection_literal, _)) = value_type.class_specialization(db, env)
+                // The initializer already has the constraints in the independent case.
+                && independent_collection_constraints(db, collection_def, collection_literal).is_none()
             {
-                let identity_instance =
-                    Type::instance(db, env, collection_literal.identity_specialization(db));
-                let collection_generic_context = collection_literal.generic_context(db);
-                let identity_bindings = self
-                    .infer_attribute_load_impl(attribute, identity_instance)
-                    .unwrap_or_else(|recovery_ty| recovery_ty)
-                    .inner_type()
-                    .bindings(db, env)
-                    .match_parameters(db, env, &call_arguments)
-                    // Perform inference against the type variables on the receiver's generic context.
-                    .with_generic_context(self.db(), collection_generic_context);
-
-                let call_result = self
-                    .speculate_without_diagnostics()
-                    .infer_and_check_argument_types(
-                        ArgumentsIter::from_ast(arguments),
-                        &mut call_arguments,
-                        // TODO: The argument types have already been inferred and stored in `call_arguments`.
-                        // However, `value` would have been inferred to a be a collection with `Divergent`
-                        // element types, meaning the type context for a given argument, by which the inferred
-                        // type is keyed, may not be the same as the type context we get here. It is not immediately
-                        // clear how to retrieve those types, and so we just re-infer the argument expressions
-                        // for simplicity.
-                        &mut |builder, (_, expr, tcx)| builder.infer_expression(expr, tcx),
-                        identity_bindings,
-                        call_expression_tcx,
-                    );
-
-                if let Ok(inferred) = call_result {
-                    let db = self.db();
-                    let identity_bindings = inferred.into_bindings();
-                    for call_specialization in identity_bindings
-                        .iter_flat()
-                        .flat_map(CallableBinding::matching_overloads)
-                        .filter_map(|(_, identity_overload)| {
-                            identity_overload.partial_specialization(db, env)
-                        })
-                    {
-                        // Record the constraints on the receiver's generic context formed by
-                        // the arguments to this bound method call.
-                        let Some(constraints) = self.collection_use_constraint_from_specialization(
-                            identity_instance,
-                            collection_generic_context,
-                            call_specialization,
-                        ) else {
-                            continue;
-                        };
-
-                        self.collection_use_constraints
-                            .entry(collection_def)
-                            .or_default()
-                            .insert(constraints);
-                    }
+                let constraints = self.infer_collection_method_constraints(
+                    collection_literal,
+                    attribute,
+                    arguments,
+                    &mut call_arguments,
+                    call_expression_tcx,
+                );
+                if !constraints.is_empty() {
+                    self.collection_use_constraints
+                        .entry(collection_def)
+                        .or_default()
+                        .extend(constraints);
                 }
             }
         }

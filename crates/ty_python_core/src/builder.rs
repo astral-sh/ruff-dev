@@ -5616,7 +5616,20 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
         self.push_statement(CurrentStatement::new(stmt));
         self.visit_stmt_impl(stmt);
-        let current_statement = self.pop_statement();
+        let mut current_statement = self.pop_statement();
+
+        // An unannotated return supplies no expected type to the returned value
+        // or to the elements of a container literal. A call like `return f(xs)`
+        // can still constrain `xs` through the parameter type.
+        if !current_statement.collection_uses.is_empty()
+            && let ast::Stmt::Return(ret) = stmt
+            && let Some(value) = ret.value.as_deref()
+            && let Some(function) = self.scopes[self.current_scope()].node().as_function()
+            && function.node(self.module).returns.is_none()
+            && current_statement.returns_collections_directly(value)
+        {
+            current_statement.collection_uses.clear();
+        }
 
         if current_statement.lambda_expressions.is_empty()
             && current_statement.collection_uses.is_empty()
@@ -6035,6 +6048,31 @@ impl<'ast> CurrentStatement<'ast, '_> {
             lambda_expressions: Vec::new(),
             collection_uses: Vec::new(),
         }
+    }
+
+    /// Are all the recorded reads either a name returned directly
+    /// or values passed through as elements of a literal?
+    fn returns_collections_directly(&self, value: &ast::Expr) -> bool {
+        // Check each read in order. Leave the statement intact if any read
+        // is nested in an expression that could supply its own type context.
+        let mut uses = self.collection_uses.iter().peekable();
+        let mut check = |elt: &ast::Expr| {
+            uses.next_if(|(_, key)| *key == ExpressionNodeKey::from(elt));
+        };
+        match value {
+            ast::Expr::Name(_) => return true,
+            ast::Expr::Tuple(tuple) => tuple.elts.iter().for_each(check),
+            ast::Expr::List(list) => list.elts.iter().for_each(check),
+            ast::Expr::Dict(dict) => {
+                for item in &dict.items {
+                    if item.key.is_some() {
+                        check(&item.value);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        uses.next().is_none()
     }
 
     /// Can this read constrain the type of an unannotated collection initializer?

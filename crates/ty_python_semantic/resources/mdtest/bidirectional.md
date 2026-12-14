@@ -4300,6 +4300,43 @@ reveal_type(x14)  # revealed: list[Divergent]
 reveal_type(x15)  # revealed: list[Divergent]
 ```
 
+Returning a collection inside a literal without a return annotation leaves its element types up to
+the method calls.
+
+```py
+def fill(items: list[int]):
+    xs = []
+    for item in items:
+        xs.insert(0, item)
+    xs.extend(["x"])
+    reveal_type(xs)  # revealed: list[int | str]
+    return {"items": xs}
+```
+
+When the return expression also needs the element type, mixing a provisional result from the
+return with a final result from the method call could leave `Divergent` in the inferred type.
+
+```py
+def collect(items):
+    xs = []
+    for item in iter(items):
+        xs.append((item,))
+    reveal_type(xs)  # revealed: list[tuple[Unknown]]
+    return tuple(xs)
+```
+
+A lambda passed to a method can get its parameter types from the same statement. Here the
+sentinel is only added after the sort.
+
+```py
+def sort_items(items: list[tuple[int]]):
+    xs = []
+    xs.extend(items)
+    xs.sort(key=lambda x: x[0])
+    xs.append((None,))
+    reveal_type(xs)  # revealed: list[tuple[int] | tuple[None]]
+```
+
 Collection-use constraints must converge when multiple collection literals are used in a container
 literal. This is a regression test for <https://github.com/astral-sh/ty/issues/3778>:
 
