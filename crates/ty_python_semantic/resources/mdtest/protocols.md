@@ -7804,6 +7804,31 @@ class Nominal:
 static_assert(not is_disjoint_from(Proto, Nominal))
 ```
 
+### Disjoint return types on a recursive protocol
+
+Both types return `Self` from `__add__`. The return types of `all` suffice to rule out overlap.
+
+```py
+from typing import Protocol
+from typing_extensions import Self
+from ty_extensions import static_assert
+from ty_extensions._internal import is_disjoint_from
+
+class Series(Protocol):
+    def __add__(self, other: Self) -> Self: ...
+    def all(self) -> bool: ...
+
+class Array:
+    def __add__(self, other: Self) -> Self:
+        return self
+
+    def all(self) -> str:
+        return ""
+
+static_assert(is_disjoint_from(Series, Array))
+static_assert(is_disjoint_from(Array, Series))
+```
+
 ### Regression test: recursive protocol through `dict.items()`
 
 ```py

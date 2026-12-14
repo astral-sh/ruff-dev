@@ -4755,9 +4755,12 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
             (Type::ProtocolInstance(protocol), other)
             | (other, Type::ProtocolInstance(protocol)) => nontrivial_check(self, || {
                 self.with_recursion_guard(db, left, right, || {
+                    // A single incompatible member proves disjointness. As in implementation
+                    // checks, try finite members before methods that return the protocol itself.
                     protocol
                         .interface(db)
                         .members(db)
+                        .sorted_by_cached_key(|member| member.structural_member_priority(db, env))
                         .when_any(db, self.constraints, |member| {
                             if let Some(context) = self.report_context() {
                                 context.take();
