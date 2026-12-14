@@ -7804,29 +7804,43 @@ class Nominal:
 static_assert(not is_disjoint_from(Proto, Nominal))
 ```
 
-### Disjoint return types on a recursive protocol
+### Disjoint method returns through a recursive protocol
 
-Both types return `Self` from `__add__`. The return types of `all` suffice to rule out overlap.
+`Series.__add__` returns `Self`, but `Array.__add__` returns `int`. An `int` cannot be a
+`Series` because its `__gt__` returns `bool`, whose `bit_length` returns `int` instead of
+the `str` required by `Node`. The overlapping return types of `all` do not change this.
+
+```toml
+[environment]
+python-version = "3.12"
+```
 
 ```py
-from typing import Protocol
-from typing_extensions import Self
-from ty_extensions import static_assert
-from ty_extensions._internal import is_disjoint_from
+from __future__ import annotations
+
+from typing import Protocol, Self
+
+class Node(Protocol):
+    def __add__(self, x: int) -> Series: ...
+    def bit_length(self) -> str: ...
 
 class Series(Protocol):
-    def __add__(self, other: Self) -> Self: ...
+    def __add__(self, x: Self) -> Self: ...
+    def __gt__(self, x: int) -> Node: ...
     def all(self) -> bool: ...
 
-class Array:
-    def __add__(self, other: Self) -> Self:
-        return self
+class Array[T]:
+    data: T
 
-    def all(self) -> str:
-        return ""
+    def __add__(self, x: int) -> int:
+        return 1
 
-static_assert(is_disjoint_from(Series, Array))
-static_assert(is_disjoint_from(Array, Series))
+    def all(self) -> Node | int:
+        return 1
+
+def check(series: Series):
+    if isinstance(series, Array):
+        reveal_type(series)  # revealed: Never
 ```
 
 ### Regression test: recursive protocol through `dict.items()`
