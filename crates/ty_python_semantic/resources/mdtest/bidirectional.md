@@ -4313,8 +4313,8 @@ def fill(items: list[int]):
     return {"items": xs}
 ```
 
-When the return expression also needs the element type, mixing a provisional result from the
-return with a final result from the method call could leave `Divergent` in the inferred type.
+When the return expression also needs the element type, mixing a provisional result from the return
+with a final result from the method call could leave `Divergent` in the inferred type.
 
 ```py
 def collect(items):
@@ -4325,8 +4325,8 @@ def collect(items):
     return tuple(xs)
 ```
 
-A lambda passed to a method can get its parameter types from the same statement. Here the
-sentinel is only added after the sort.
+A lambda passed to a method can get its parameter types from the same statement. Here the sentinel
+is only added after the sort.
 
 ```py
 def sort_items(items: list[tuple[int]]):
