@@ -163,27 +163,31 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
+    /// Returns the parsed module if its AST has not been cleared.
+    pub fn try_load(&self) -> Option<ParsedModuleRef> {
+        Some(ParsedModuleRef {
+            indexed: self.inner.load_full()?,
+            file: self.file,
+            python_version: self.python_version,
+        })
+    }
+
     /// Loads a reference to the parsed module.
     ///
     /// Note that holding on to the reference will prevent garbage collection
     /// of the AST. This method will reparse the module if it has been collected.
     pub fn load(&self, db: &dyn Db) -> ParsedModuleRef {
-        let parsed = match self.inner.load_full() {
-            Some(parsed) => parsed,
-            None => {
-                // Keep the tokens on reload so a call to `tokens` doesn't parse the file again.
-                let parsed =
-                    parse_and_index(db, self.file, self.python_version, TokenRetention::Keep);
-                tracing::debug!(
-                    "File `{}` was reparsed after being collected in the current Salsa revision",
-                    self.file.path(db)
-                );
+        if let Some(module) = self.try_load() {
+            return module;
+        }
+        // Keep the tokens on reload so a call to `tokens` doesn't parse the file again.
+        let parsed = parse_and_index(db, self.file, self.python_version, TokenRetention::Keep);
+        tracing::debug!(
+            "File `{}` was reparsed after being collected in the current Salsa revision",
+            self.file.path(db)
+        );
 
-                self.inner.store(Some(parsed.clone()));
-                parsed
-            }
-        };
-
+        self.inner.store(Some(parsed.clone()));
         ParsedModuleRef {
             indexed: parsed,
             file: self.file,
