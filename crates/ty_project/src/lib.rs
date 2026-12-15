@@ -821,8 +821,26 @@ impl Project {
             .any(|included| included.as_path() == path)
     }
 
+    /// Discover the files for a check. One-shot checks can start indexing shared
+    /// dependencies during the walk. Those jobs can outlive discovery.
+    pub fn index_for_check(self, db: &dyn Db, prefetch: bool) {
+        let prefetch = (prefetch
+            && rayon::current_num_threads() > 1
+            && self.program(db).custom_stdlib_search_path(db).is_none())
+        .then(prefetch::ClassPrefetch::default);
+        self.files_with_prefetch(db, prefetch.as_ref());
+    }
+
     /// Returns the files belonging to this project.
     pub fn files(self, db: &dyn Db) -> Indexed<'_> {
+        self.files_with_prefetch(db, None)
+    }
+
+    fn files_with_prefetch<'db>(
+        self,
+        db: &'db dyn Db,
+        prefetch: Option<&prefetch::ClassPrefetch>,
+    ) -> Indexed<'db> {
         let files = self.file_set(db);
 
         match files.get() {
@@ -833,7 +851,7 @@ impl Project {
                 let start = ruff_db::Instant::now();
 
                 let walker = ProjectFilesWalker::full();
-                let (files, diagnostics) = walker.collect_vec(db);
+                let (files, diagnostics) = walker.collect_vec(db, prefetch);
 
                 tracing::info!(
                     "Indexed {} file(s) in {:.3}s",

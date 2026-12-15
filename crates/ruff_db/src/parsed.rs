@@ -163,6 +163,11 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
+    /// Return the cached AST, if it hasn't been cleared.
+    pub fn load_if_present(&self) -> Option<ParsedModuleRef> {
+        self.inner.load_full().map(|parsed| self.module_ref(parsed))
+    }
+
     /// Loads a reference to the parsed module.
     ///
     /// Note that holding on to the reference will prevent garbage collection
@@ -184,6 +189,10 @@ impl ParsedModule {
             }
         };
 
+        self.module_ref(parsed)
+    }
+
+    fn module_ref(&self, parsed: Arc<indexed::IndexedModule>) -> ParsedModuleRef {
         ParsedModuleRef {
             indexed: parsed,
             file: self.file,

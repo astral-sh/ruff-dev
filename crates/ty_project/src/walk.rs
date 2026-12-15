@@ -1,5 +1,6 @@
 use crate::files::IndexedFile;
 use crate::glob::IncludeExcludeFilter;
+use crate::prefetch::ClassPrefetch;
 use crate::script::script_tag;
 use crate::{Db, GlobFilterCheckMode, IncludeResult, Project};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, Severity};
@@ -157,7 +158,11 @@ impl ProjectFilesWalker {
     /// [`Project::files`] instead depends on the project's `file_set` input, which
     /// [`crate::ProjectDatabase::apply_changes`] updates when file or script membership changes.
     /// Queries that read the collected files' contents record those dependencies themselves.
-    pub(crate) fn collect_vec(self, db: &dyn Db) -> (Vec<IndexedFile>, Vec<Diagnostic>) {
+    pub(crate) fn collect_vec(
+        self,
+        db: &dyn Db,
+        prefetch: Option<&ClassPrefetch>,
+    ) -> (Vec<IndexedFile>, Vec<Diagnostic>) {
         let project = db.project();
         let root_paths = project.included_paths_or_root(db);
 
@@ -286,6 +291,9 @@ impl ProjectFilesWalker {
                                         return WalkState::Skip;
                                     }
 
+                                    if !is_script && let Some(prefetch) = prefetch {
+                                        prefetch.consider(&*db, file);
+                                    }
                                     files.lock().unwrap().push(IndexedFile { file, is_script });
                                 }
                             }
