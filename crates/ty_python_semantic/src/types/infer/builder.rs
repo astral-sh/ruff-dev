@@ -8920,11 +8920,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Track keys and values separately for dictionaries.
         let mut previous_evidence = [None; N];
         let mut previous_literal = [None; N];
+        let mut previous_input = [None; N];
         for (elts_index, elts) in elts.iter().enumerate() {
             // An unpacking expression for a dictionary.
             if let &[None, Some(value_expr)] = elts.as_slice() {
                 previous_evidence = [None; N];
                 previous_literal = [None; N];
+                previous_input = [None; N];
                 let unpack_ty = infer_elt_expression(self, (1, value_expr, tcx));
 
                 let Some((unpacked_key_ty, unpacked_value_ty)) =
@@ -8982,13 +8984,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // Note that unlike when preferring the declared type, we use covariant type
                 // assignments from the type context to potentially _narrow_ the inferred type,
                 // by avoiding promotion.
-                let elt_ty_identity = elt_ty.identity(self.db());
+                // With no contextual constraints, a repeated literal needs no type variable lookup.
+                let contextual_identity =
+                    (!elt_tcx_constraints.is_empty()).then(|| elt_ty.identity(db));
 
                 // If the element is a starred expression, we want to apply the type context to each element
                 // in the unpacked expression (which we will store as a tuple when inferring it). We
                 // therefore wrap the type context in an `tuple[T, ...]` specialization.
-                let elt_tcx = elt_tcx_constraints
-                    .get(&elt_ty_identity)
+                let elt_tcx = contextual_identity
+                    .and_then(|identity| elt_tcx_constraints.get(&identity))
                     .copied()
                     .map(|tcx| {
                         if elt.is_starred_expr() && collection_class != KnownClass::Dict {
@@ -9021,6 +9025,26 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     continue;
                 }
                 previous_literal[i] = literal_class;
+
+                let elt_ty_identity = contextual_identity.unwrap_or_else(|| elt_ty.identity(db));
+
+                // For other elements, the same inferred type gives us the same bound
+                // if we have neither an element context nor an unpacking.
+                let input =
+                    (literal_class.is_none() && elt_tcx.is_none() && !elt.is_starred_expr())
+                        .then_some(inferred_elt_ty);
+                if input.is_some()
+                    && previous_input[i] == input
+                    && let Some(bound) = previous_evidence[i]
+                {
+                    tuple_size_promotion_constraints.record_repeated_bound(
+                        elt_ty_identity,
+                        elt,
+                        bound,
+                    );
+                    continue;
+                }
+                previous_input[i] = input;
 
                 // Simplify the inference based on a non-covariant declared type.
                 let covered_by_context = elt_tcx.is_some_and(|elt_tcx| {
@@ -9055,23 +9079,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     element_bounds[i].push(inferred_type_for_typevar);
                 }
 
-                // Only exact tuples depend on the expression for tuple-size promotion.
-                // For example, a variable can block promotion even immediately after a
-                // tuple literal with the same promoted type.
+                // Different types can still agree after promotion.
                 let repeated = previous_evidence[i] == Some(inferred_type_for_typevar);
-                if repeated
-                    && !matches!(inferred_type_for_typevar, Type::NominalInstance(ty) if ty.is_exact_tuple())
-                {
-                    continue;
+                if repeated {
+                    tuple_size_promotion_constraints.record_repeated_bound(
+                        elt_ty_identity,
+                        elt,
+                        inferred_type_for_typevar,
+                    );
+                } else {
+                    tuple_size_promotion_constraints.record_inferred_expression_type(
+                        db,
+                        env,
+                        elt_ty_identity,
+                        elt,
+                        inferred_type_for_typevar,
+                    );
                 }
-
-                tuple_size_promotion_constraints.record_inferred_expression_type(
-                    db,
-                    env,
-                    elt_ty_identity,
-                    elt,
-                    inferred_type_for_typevar,
-                );
 
                 if !covered_by_context && !repeated {
                     if let Some(bounds) = &mut evidence {
