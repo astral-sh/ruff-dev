@@ -332,6 +332,13 @@ reveal_type([(1,), one, (2, 3)])  # revealed: list[tuple[int] | tuple[int, int]]
 reveal_type([(1,), (*one,), (2, 3)])  # revealed: list[tuple[int] | tuple[int, int]]
 ```
 
+An intervening integer doesn't affect whether the tuples can widen, but the name still blocks it.
+
+```py
+reveal_type([(1,), 0, (1,), (2, 3)])  # revealed: list[int | tuple[int, ...]]
+reveal_type([(1,), 0, one, (2, 3)])  # revealed: list[tuple[int] | int | tuple[int, int]]
+```
+
 ## Non-tuple elements do not block tuple-size promotion
 
 A non-literal tuple blocks tuple-size promotion because its shape must be preserved. A tuple nested

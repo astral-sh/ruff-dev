@@ -191,12 +191,22 @@ impl<'db> TupleSizePromotionConstraints<'db> {
             && TupleSizePromotionCandidate::from_type(db, env, ty).is_some()
     }
 
-    /// A variable can block promotion even after a tuple literal with the same type.
-    /// A plain tuple literal cannot: either the previous expression already blocked
-    /// promotion or it too was an eligible tuple literal of the same type.
-    pub(crate) fn can_skip_repeated(ty: Type<'db>, expression: &ast::Expr) -> bool {
-        !matches!(ty, Type::NominalInstance(instance) if instance.is_exact_tuple())
-            || Self::is_plain_tuple(expression)
+    /// Record another expression that contributes the same bound to this type variable.
+    /// Only exact tuples depend on the expression. If promotion is still allowed, the
+    /// earlier expression was an eligible tuple literal, so the type itself is eligible.
+    /// We only need to check that the new expression is also a plain tuple literal.
+    pub(crate) fn record_repeated_bound(
+        &mut self,
+        typevar_identity: BoundTypeVarIdentity<'db>,
+        expression: &ast::Expr,
+        ty: Type<'db>,
+    ) {
+        if matches!(ty, Type::NominalInstance(instance) if instance.is_exact_tuple())
+            && self.allow(typevar_identity)
+            && !Self::is_plain_tuple(expression)
+        {
+            self.blocked_typevars.insert(typevar_identity);
+        }
     }
 
     fn is_plain_tuple(expression: &ast::Expr) -> bool {
