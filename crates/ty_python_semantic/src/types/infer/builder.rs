@@ -205,6 +205,27 @@ mod typevar;
 
 use super::comparisons;
 
+/// Types with the same key promote to the same type. Promotable literals of the
+/// same builtin class share a key even when their values (and types) differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromotionKey<'db> {
+    LiteralClass(KnownClass),
+    Inferred(Type<'db>),
+}
+
+impl<'db> PromotionKey<'db> {
+    fn of(ty: Type<'db>) -> Self {
+        if let Type::LiteralValue(literal) = ty
+            && literal.is_promotable()
+            && let Some(class) = literal.kind().known_class()
+        {
+            Self::LiteralClass(class)
+        } else {
+            Self::Inferred(ty)
+        }
+    }
+}
+
 /// How to determine the binding type for a definition that also declares its target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeclaredAndInferredType<'db> {
@@ -8909,12 +8930,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Consecutive elements often contribute the same lower bound after literal promotion.
         // Track keys and values separately for dictionaries.
         let mut previous_evidence = [None; N];
-        let mut previous_literal = [None; N];
+        let mut previous_key = [None; N];
         for (elts_index, elts) in elts.iter().enumerate() {
             // An unpacking expression for a dictionary.
             if let &[None, Some(value_expr)] = elts.as_slice() {
                 previous_evidence = [None; N];
-                previous_literal = [None; N];
+                previous_key = [None; N];
                 let unpack_ty = infer_elt_expression(self, (1, value_expr, tcx));
 
                 let Some((unpacked_key_ty, unpacked_value_ty)) =
@@ -8995,22 +9016,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         infer_elt_expression(self, (i, elt, tcx.with_expected_type(elt_tcx)))
                     });
 
-                // Without an element context, consecutive promotable literals of the same
-                // builtin class contribute the same bound and tuple-size promotion constraint.
-                let literal_class = match inferred_elt_ty {
-                    Type::LiteralValue(literal)
-                        if elt_tcx.is_none()
-                            && literal.is_promotable()
-                            && !elt.is_starred_expr() =>
-                    {
-                        literal.kind().known_class()
-                    }
-                    _ => None,
-                };
-                if literal_class.is_some() && previous_literal[i] == literal_class {
+                // Without an element context or unpacking, the promoted type is always
+                // the bound. A matching key means we already recorded it as evidence.
+                let key = (elt_tcx.is_none() && !elt.is_starred_expr())
+                    .then(|| PromotionKey::of(inferred_elt_ty));
+                if key.is_some()
+                    && previous_key[i] == key
+                    && let Some(bound) = previous_evidence[i]
+                    && TupleSizePromotionConstraints::can_skip_repeated(bound, elt)
+                {
                     continue;
                 }
-                previous_literal[i] = literal_class;
+                previous_key[i] = key;
 
                 // Simplify the inference based on a non-covariant declared type.
                 let covered_by_context = elt_tcx.is_some_and(|elt_tcx| {
@@ -9045,12 +9062,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     element_bounds[i].push(inferred_type_for_typevar);
                 }
 
-                // Only exact tuples depend on the expression for tuple-size promotion.
-                // For example, a variable can block promotion even immediately after a
-                // tuple literal with the same promoted type.
+                // Different types can still agree after promotion.
                 let repeated = previous_evidence[i] == Some(inferred_type_for_typevar);
                 if repeated
-                    && !matches!(inferred_type_for_typevar, Type::NominalInstance(ty) if ty.is_exact_tuple())
+                    && TupleSizePromotionConstraints::can_skip_repeated(
+                        inferred_type_for_typevar,
+                        elt,
+                    )
                 {
                     continue;
                 }

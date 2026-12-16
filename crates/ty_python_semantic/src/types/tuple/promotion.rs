@@ -187,8 +187,20 @@ impl<'db> TupleSizePromotionConstraints<'db> {
         expression: &ast::Expr,
         ty: Type<'db>,
     ) -> bool {
-        matches!(expression, ast::Expr::Tuple(tuple) if !tuple.iter().any(ast::Expr::is_starred_expr))
+        Self::is_plain_tuple(expression)
             && TupleSizePromotionCandidate::from_type(db, env, ty).is_some()
+    }
+
+    /// A variable can block promotion even after a tuple literal with the same type.
+    /// A plain tuple literal cannot: either the previous expression already blocked
+    /// promotion or it too was an eligible tuple literal of the same type.
+    pub(crate) fn can_skip_repeated(ty: Type<'db>, expression: &ast::Expr) -> bool {
+        !matches!(ty, Type::NominalInstance(instance) if instance.is_exact_tuple())
+            || Self::is_plain_tuple(expression)
+    }
+
+    fn is_plain_tuple(expression: &ast::Expr) -> bool {
+        matches!(expression, ast::Expr::Tuple(tuple) if !tuple.iter().any(ast::Expr::is_starred_expr))
     }
 }
 
