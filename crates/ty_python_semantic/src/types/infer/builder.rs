@@ -327,6 +327,10 @@ pub(super) struct TypeInferenceBuilder<'db, 'ast> {
     /// separately from expression types.
     comparison_truthiness: FxHashMap<ExpressionNodeKey, Truthiness>,
 
+    /// The last builtin instance type looked up for a literal. Local to this builder
+    /// so each query records its own dependency on the first lookup.
+    last_literal_instance: Option<(KnownClass, Type<'db>)>,
+
     /// An expression cache shared across builders during multi-inference.
     expression_cache: Option<Rc<RefCell<ExpressionCache<'db>>>>,
 
@@ -692,6 +696,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             deferred_state: DeferredExpressionState::None,
             expressions: ExpressionMap::default(),
             comparison_truthiness: FxHashMap::default(),
+            last_literal_instance: None,
             expression_cache: None,
             reachability_cache: OnceCell::new(),
             qualifiers: FxHashMap::default(),
@@ -7426,12 +7431,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         expression: &ast::Expr,
         tcx: TypeContext<'db>,
     ) -> Type<'db> {
-        let db = self.db();
         let ty = match expression {
             ast::Expr::NoneLiteral(ast::ExprNoneLiteral {
                 range: _,
                 node_index: _,
-            }) => Type::none(db, self.program_environment()),
+            }) => self.literal_instance(KnownClass::NoneType),
             ast::Expr::NumberLiteral(literal) => self.infer_number_literal_expression(literal),
             ast::Expr::BooleanLiteral(literal) => self.infer_boolean_literal_expression(literal),
             ast::Expr::StringLiteral(literal) => self.infer_string_literal_expression(literal, tcx),
@@ -7839,9 +7843,24 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         )
     }
 
-    fn infer_number_literal_expression(&self, literal: &ast::ExprNumberLiteral) -> Type<'db> {
-        let db = self.db();
-        let env = self.program_environment();
+    /// In a list like `[1.0, 2.0, 3.0]`, every element has the same type.
+    /// Salsa caches the result, but we can also avoid interning the key and
+    /// looking up the cached result for each float.
+    fn literal_instance(&mut self, class: KnownClass) -> Type<'db> {
+        if let Some((previous, ty)) = self.last_literal_instance
+            && previous == class
+        {
+            // Preserve the cancellation check between elements of a large list of floats.
+            self.db().unwind_if_revision_cancelled();
+            return ty;
+        }
+
+        let ty = class.to_instance(self.db(), self.program_environment());
+        self.last_literal_instance = Some((class, ty));
+        ty
+    }
+
+    fn infer_number_literal_expression(&mut self, literal: &ast::ExprNumberLiteral) -> Type<'db> {
         let ast::ExprNumberLiteral {
             range: _,
             node_index: _,
@@ -7851,9 +7870,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             ast::Number::Int(n) => n
                 .as_i64()
                 .map(Type::int_literal)
-                .unwrap_or_else(|| KnownClass::Int.to_instance(db, env)),
-            ast::Number::Float(_) => KnownClass::Float.to_instance(db, env),
-            ast::Number::Complex { .. } => KnownClass::Complex.to_instance(db, env),
+                .unwrap_or_else(|| self.literal_instance(KnownClass::Int)),
+            ast::Number::Float(_) => self.literal_instance(KnownClass::Float),
+            ast::Number::Complex { .. } => self.literal_instance(KnownClass::Complex),
         }
     }
 
@@ -8004,8 +8023,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         &mut self,
         _literal: &ast::ExprEllipsisLiteral,
     ) -> Type<'db> {
-        let db = self.db();
-        KnownClass::EllipsisType.to_instance(db, self.program_environment())
+        self.literal_instance(KnownClass::EllipsisType)
     }
 
     // Keep the speculative builder for union members off the stack for other expressions.
@@ -12885,6 +12903,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // builder only state
             expression_cache: _,
             reachability_cache: _,
+            last_literal_instance: _,
             typevar_binding_context: _,
             deferred_state: _,
             called_functions,
@@ -12953,6 +12972,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // builder only state
             expression_cache: _,
             reachability_cache: _,
+            last_literal_instance: _,
             dataclass_field_specifiers: _,
             typevar_binding_context: _,
             deferred_state: _,
@@ -13067,6 +13087,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             called_functions,
             expression_cache: _,
             reachability_cache: _,
+            last_literal_instance: _,
             declarations: _,
             deferred: _,
             scope: _,
@@ -13138,6 +13159,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // builder only state
             expression_cache: _,
             reachability_cache: _,
+            last_literal_instance: _,
             dataclass_field_specifiers: _,
             typevar_binding_context: _,
             deferred_state: _,
@@ -13346,6 +13368,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // Builder only state
             expression_cache: _,
             reachability_cache: _,
+            last_literal_instance: _,
             dataclass_field_specifiers: _,
             typevar_binding_context: _,
             deferred_state: _,
@@ -13409,6 +13432,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             typevar_binding_context,
             ref expression_cache,
             ref reachability_cache,
+            last_literal_instance: _,
             ref return_types_and_ranges,
             ref dataclass_field_specifiers,
 
@@ -13498,6 +13522,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // builder only state
             expression_cache: _,
             reachability_cache: _,
+            last_literal_instance: _,
             typevar_binding_context: _,
             deferred_state: _,
             called_functions,
