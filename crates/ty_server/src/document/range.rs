@@ -51,34 +51,6 @@ impl LspRange {
     }
 }
 
-/// A position in an LSP text document (cell or a regular document).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct LspPosition {
-    position: lsp_types::Position,
-
-    /// The URI of this range's text document
-    uri: Option<lsp_types::Uri>,
-}
-
-impl LspPosition {
-    /// Returns the position within this document.
-    ///
-    /// Only use [`Self::local_position`] when you already have a URI context and this position is guaranteed
-    /// to be within the same document/cell
-    ///
-    /// Do NOT use this for standalone positions - use [`Self::to_location`] instead to ensure
-    /// the URI and position are consistent.
-    pub(crate) fn local_position(&self) -> lsp_types::Position {
-        self.position
-    }
-
-    /// Returns the uri of the text document this position belongs to.
-    #[expect(unused)]
-    fn uri(&self) -> Option<&lsp_types::Uri> {
-        self.uri.as_ref()
-    }
-}
-
 pub(crate) trait RangeExt {
     /// Convert an LSP Range to a [`TextRange`].
     ///
@@ -188,54 +160,6 @@ impl PositionExt for lsp_types::Position {
     }
 }
 
-pub(crate) trait TextSizeExt {
-    /// Converts `self` into a position in an LSP text document (can be a cell or regular document).
-    ///
-    /// Returns `None` if the position can't be converted:
-    ///
-    /// * If `file` is a notebook but the notebook isn't open in the editor,
-    ///   preventing us from looking up the corresponding cell.
-    /// * If `position` is out of bounds.
-    fn to_lsp_position(
-        &self,
-        db: &dyn Db,
-        file: File,
-        encoding: PositionEncoding,
-    ) -> Option<LspPosition>
-    where
-        Self: Sized;
-}
-
-impl TextSizeExt for TextSize {
-    fn to_lsp_position(
-        &self,
-        db: &dyn Db,
-        file: File,
-        encoding: PositionEncoding,
-    ) -> Option<LspPosition> {
-        let source = source_text(db, file);
-        let index = line_index(db, file);
-
-        if let Some(notebook) = source.as_notebook() {
-            let notebook_document = db.notebook_document(file)?;
-            let start = index.source_location(*self, source.as_str(), encoding.into());
-            let cell = notebook.index().cell(start.line)?;
-
-            let cell_relative_start = notebook.index().translate_source_location(&start);
-
-            return Some(LspPosition {
-                uri: Some(notebook_document.cell_uri_by_index(cell)?.clone()),
-                position: source_location_to_position(&cell_relative_start),
-            });
-        }
-
-        let uri = file_to_uri(db, file);
-        let position = text_size_to_lsp_position(*self, &source, &index, encoding);
-
-        Some(LspPosition { position, uri })
-    }
-}
-
 pub(crate) trait ToRangeExt {
     /// Converts self into a range into an LSP text document (can be a cell or regular document).
     ///
@@ -250,16 +174,6 @@ pub(crate) trait ToRangeExt {
 
 fn u32_index_to_usize(index: u32) -> usize {
     usize::try_from(index).expect("u32 fits in usize")
-}
-
-fn text_size_to_lsp_position(
-    offset: TextSize,
-    text: &str,
-    index: &LineIndex,
-    encoding: PositionEncoding,
-) -> lsp_types::Position {
-    let source_location = index.source_location(offset, text, encoding.into());
-    source_location_to_position(&source_location)
 }
 
 /// Helper function to convert an LSP Position to internal `TextSize`.
@@ -317,6 +231,21 @@ impl<'db> RangeConverter<'db> {
         }
     }
 
+    /// Returns the position relative to the containing document or notebook cell.
+    pub(crate) fn to_local_position(&self, offset: TextSize) -> Option<lsp_types::Position> {
+        self.db.unwind_if_revision_cancelled();
+
+        let mut position = self.locations.at(offset);
+        if let Some(notebook) = self.locations.source().as_notebook() {
+            let index = notebook.index();
+            // Only return positions for cells that exist in the open notebook.
+            self.notebook_document?
+                .cell_uri_by_index(index.cell(position.line)?)?;
+            position = index.translate_source_location(&position);
+        }
+        Some(source_location_to_position(&position))
+    }
+
     /// Returns positions relative to the containing document or notebook cell.
     /// Use [`ToRangeExt::to_lsp_range`] if you also need the document's URI.
     pub(crate) fn to_local_range(&self, range: TextRange) -> Option<lsp_types::Range> {
@@ -324,12 +253,17 @@ impl<'db> RangeConverter<'db> {
     }
 
     /// Converts a range and resolves the URI of its document or notebook cell.
-    fn to_lsp_range(&self, range: TextRange) -> Option<LspRange> {
+    /// For notebooks the URI comes from the cell. All other files use `resolve`.
+    pub(super) fn to_lsp_range(
+        &self,
+        range: TextRange,
+        resolve: impl FnOnce(&dyn Db, File) -> Option<Uri>,
+    ) -> Option<LspRange> {
         let (range, cell) = self.convert(range)?;
         let uri = if let Some(cell) = cell {
             Some(self.notebook_document?.cell_uri_by_index(cell)?.clone())
         } else {
-            file_to_uri(self.db, self.file)
+            resolve(self.db, self.file)
         };
         Some(LspRange { range, uri })
     }
@@ -376,7 +310,7 @@ impl ToRangeExt for TextRange {
         file: File,
         encoding: PositionEncoding,
     ) -> Option<LspRange> {
-        RangeConverter::new(db, file, encoding).to_lsp_range(*self)
+        RangeConverter::new(db, file, encoding).to_lsp_range(*self, file_to_uri)
     }
 }
 
