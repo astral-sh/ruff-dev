@@ -21,7 +21,7 @@ use crate::{
     Db, FxIndexMap, FxIndexSet, Program, ProgramEnvironment,
     lint::{LintId, LintMetadata},
     place::{DefinedPlace, Place, PlaceAndQualifiers, TypeOrigin, place_from_bindings},
-    reachability::ReachabilityConstraintsExtension,
+    reachability::DeclarationsIteratorExtension,
     types::{
         ClassBase, ClassLiteral, ClassType, IntersectionType, KnownClass, MemberLookupPolicy,
         Parameter, Parameters, Signature, StaticClassLiteral, Type, TypeContext, TypeQualifiers,
@@ -563,16 +563,8 @@ fn inherited_member_candidates<'db>(
     // Collect declarations before bindings, as in `all_end_of_scope_members`. We only
     // need the definition to point to in a diagnostic. Unlike an attribute or subscript
     // annotation, a symbol declaration can't be rejected, so reachability is enough.
-    for (id, mut declarations) in map.all_end_of_scope_symbol_declarations() {
-        let predicates = declarations.predicates();
-        let constraints = declarations.reachability_constraints();
-        if let Some(definition) = declarations.find_map(|decl| {
-            let definition = decl.declaration.definition()?;
-            (!constraints
-                .evaluate(db, predicates, decl.reachability_constraint)
-                .is_always_false())
-            .then_some(definition)
-        }) {
+    for (id, declarations) in map.all_end_of_scope_symbol_declarations() {
+        if let Some(definition) = declarations.first_reachable_definition(db) {
             names.insert(table.symbol(id).name().clone(), Some(definition));
         }
     }
