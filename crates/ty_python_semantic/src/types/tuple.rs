@@ -1024,7 +1024,14 @@ impl<'db> FixedLengthTuple<Type<'db>> {
     ) -> Option<Cow<'_, Self>> {
         let mut tuple = Cow::Borrowed(self);
         for (index, element) in self.0.iter().enumerate() {
-            let normalized = normalizer.normalize_argument(db, *element, nested)?;
+            // A tuple of rows often repeats the same nested tuple type. We're
+            // normalizing every element against the same cycle marker, so
+            // reuse the previous result when the original types match.
+            let normalized = if index > 0 && self.0[index - 1] == *element {
+                tuple.0[index - 1]
+            } else {
+                normalizer.normalize_argument(db, *element, nested)?
+            };
             if normalized != *element {
                 tuple.to_mut().0[index] = normalized;
             }
