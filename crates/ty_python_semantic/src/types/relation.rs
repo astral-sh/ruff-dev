@@ -197,11 +197,15 @@ impl TypeRelation {
         matches!(self, TypeRelation::Subtyping)
     }
 
-    const fn can_safely_assume_reflexivity(self, ty: Type<'_>) -> bool {
+    pub(super) const fn is_always_reflexive(self) -> bool {
         match self {
             TypeRelation::Assignability | TypeRelation::Redundancy { .. } => true,
-            TypeRelation::Subtyping => ty.subtyping_is_always_reflexive(),
+            TypeRelation::Subtyping => false,
         }
+    }
+
+    const fn can_safely_assume_reflexivity(self, ty: Type<'_>) -> bool {
+        self.is_always_reflexive() || ty.subtyping_is_always_reflexive()
     }
 
     pub(super) const fn description(self) -> &'static str {

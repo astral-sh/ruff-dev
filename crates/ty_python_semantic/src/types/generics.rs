@@ -2278,6 +2278,16 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         target_type: Type<'db>,
         target_materialization: MaterializationKind,
     ) -> ConstraintSet<'db, 'c> {
+        // When the materialization kinds match, we compare bottom with bottom and top
+        // with top. For identical arguments, both checks succeed by reflexivity without
+        // computing either bound. Subtyping isn't always reflexive for gradual types.
+        if source_type == target_type
+            && source_materialization == target_materialization
+            && self.relation.is_always_reflexive()
+        {
+            return self.always();
+        }
+
         // `tuple[Any, ...]` can materialize to a builtin tuple type of any length. Its top
         // materialization, `tuple[object, ...]`, is correct. Our bottom materialization is
         // incorrect: it becomes `tuple[()]`, which is not a subtype of every fixed-length
@@ -2330,20 +2340,22 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             }
         }
 
-        let source_top =
-            source_type.materialize(db, MaterializationKind::Top, self.materialization_visitor);
-        let source_bottom = source_type.materialize(
-            db,
-            MaterializationKind::Bottom,
-            self.materialization_visitor,
-        );
-        let target_top =
-            target_type.materialize(db, MaterializationKind::Top, self.materialization_visitor);
-        let target_bottom = target_type.materialize(
-            db,
-            MaterializationKind::Bottom,
-            self.materialization_visitor,
-        );
+        let bounds = |ty: Type<'db>| {
+            (
+                ty.materialize(db, MaterializationKind::Top, self.materialization_visitor),
+                ty.materialize(
+                    db,
+                    MaterializationKind::Bottom,
+                    self.materialization_visitor,
+                ),
+            )
+        };
+        let (source_top, source_bottom) = bounds(source_type);
+        let (target_top, target_bottom) = if source_type == target_type {
+            (source_top, source_bottom)
+        } else {
+            bounds(target_type)
+        };
 
         let is_subtype_of = |source, target| self.check_type_pair(db, source, target);
         match (source_materialization, target_materialization) {
