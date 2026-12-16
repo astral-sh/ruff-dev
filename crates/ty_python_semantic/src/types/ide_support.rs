@@ -1269,9 +1269,7 @@ pub enum CallArgumentForm {
 
 /// Fully binds and type-checks a call expression against the given callee type.
 ///
-/// This is the expensive path for call-argument form analysis: it matches call-site arguments to
-/// parameters, checks argument types, and preserves the resulting bindings even when the call is
-/// invalid so IDE features can inspect the best available binding information.
+/// Preserve the bindings even for invalid calls so IDE features can use the best available match.
 fn full_type_bindings_for_call<'db>(
     model: &SemanticModel<'db>,
     func_type: Type<'db>,
@@ -1614,22 +1612,28 @@ pub fn resolved_call_signature<'db>(
     model: &SemanticModel<'db>,
     call_expr: &ast::ExprCall,
 ) -> Option<CallSignatureDetails<'db>> {
+    let callable = callable_for_call(model, call_expr)?;
+    resolved_signature_for_callable(model, call_expr, callable)
+}
+
+fn callable_for_call<'db>(
+    model: &SemanticModel<'db>,
+    call_expr: &ast::ExprCall,
+) -> Option<Type<'db>> {
     let db = model.db();
     let func_type = call_expr.func.inferred_type(model)?;
     let env = &model.program_environment();
-    let callable_type = func_type.try_upcast_to_callable(db, env)?.to_type(db, env);
+    Some(func_type.try_upcast_to_callable(db, env)?.to_type(db, env))
+}
 
-    let args = CallArguments::from_arguments_typed(&call_expr.arguments, |expression| {
-        expression.inferred_type(model)
-    });
-
-    // Extract the `Bindings` regardless of whether type checking succeeded or failed.
-    let constraints = ConstraintSetBuilder::new();
-    let bindings = callable_type
-        .bindings(db, env)
-        .match_parameters(db, env, &args)
-        .check_types(db, env, &constraints, &args, TypeContext::default(), &[])
-        .unwrap_or_else(|CallError(_, bindings)| *bindings);
+fn resolved_signature_for_callable<'db>(
+    model: &SemanticModel<'db>,
+    call_expr: &ast::ExprCall,
+    callable: Type<'db>,
+) -> Option<CallSignatureDetails<'db>> {
+    let db = model.db();
+    let env = &model.program_environment();
+    let bindings = full_type_bindings_for_call(model, callable, call_expr);
 
     // First, try to find the matching overload after full type checking.
     let type_checked_details: Vec<_> = bindings
@@ -1671,14 +1675,51 @@ pub fn inlay_hint_call_argument_details<'db>(
     model: &SemanticModel<'db>,
     call_expr: &ast::ExprCall,
 ) -> Option<InlayHintCallArgumentDetails> {
-    let resolved = resolved_call_signature(model, call_expr)?;
+    let callable = callable_for_call(model, call_expr)?;
 
-    let parameters = resolved.signature.parameters();
+    // With one signature, even an invalid call falls back to that signature.
+    // Type checking can't change the argument mapping: we only retry with
+    // expanded arguments when there are multiple overloads.
+    if let Type::Callable(ty) = callable
+        && ty.signatures(db).overloads.len() == 1
+    {
+        // Only unpacked arguments need types to determine which parameters they fill.
+        let args = CallArguments::from_arguments(&call_expr.arguments, |_, expr| {
+            expr.inferred_type(model).unwrap_or(Type::unknown())
+        })
+        .with_known_unpacking(&call_expr.arguments, |expr| expr.inferred_type(model));
+        let env = &model.program_environment();
+        let bindings = callable.bindings(db, env).match_parameters(db, env, &args);
+        let binding = bindings.single_element()?.overloads().first()?;
+        return Some(argument_names_for_signature(
+            db,
+            &binding.signature,
+            binding.argument_matches(),
+            call_expr,
+        ));
+    }
+
+    let resolved = resolved_signature_for_callable(model, call_expr, callable)?;
+    Some(argument_names_for_signature(
+        db,
+        &resolved.signature,
+        &resolved.argument_to_parameter_mapping,
+        call_expr,
+    ))
+}
+
+fn argument_names_for_signature<'db>(
+    db: &'db dyn Db,
+    signature: &Signature<'db>,
+    argument_mapping: &[MatchedArgument<'db>],
+    call_expr: &ast::ExprCall,
+) -> InlayHintCallArgumentDetails {
+    let parameters = signature.parameters();
 
     let mut argument_names = HashMap::new();
 
     for arg_index in 0..call_expr.arguments.args.len() {
-        let Some(arg_mapping) = resolved.argument_to_parameter_mapping.get(arg_index) else {
+        let Some(arg_mapping) = argument_mapping.get(arg_index) else {
             continue;
         };
 
@@ -1714,7 +1755,7 @@ pub fn inlay_hint_call_argument_details<'db>(
         }
     }
 
-    Some(InlayHintCallArgumentDetails { argument_names })
+    InlayHintCallArgumentDetails { argument_names }
 }
 
 mod stub_mapping {
