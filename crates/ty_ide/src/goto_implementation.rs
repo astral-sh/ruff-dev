@@ -99,16 +99,14 @@ pub fn goto_implementation(
                 return Vec::new();
             };
 
-            // We can scan the whole project, so release closed files' ASTs as we go.
-            let module = parsed_module(db, file.python_file(db));
+            // A cached class list can rule out a file without loading its AST.
+            // Release closed files' ASTs after resolving any matching targets' source ranges.
+            let parsed = parsed_module(db, file.python_file(db));
+            let _ast_guard = parsed.clear_on_drop_if_closed(db);
             if definitions.is_empty() {
-                // A cached class list can rule out a file without loading its AST.
-                module.clear_if_closed(db);
                 return Vec::new();
             }
 
-            // Keep the AST available while resolving the targets' source ranges.
-            let _ast_guard = module.load_then_clear_on_drop(db);
             definitions_to_implementation_targets(db, definitions)
         })
         .collect::<Vec<_>>();

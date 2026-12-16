@@ -191,9 +191,8 @@ impl ParsedModule {
         }
     }
 
-    /// Loads the parsed module and simultaneously notes whether the underlying
-    /// file is closed. If so, we proactively clear its AST from the Salsa cache
-    /// when the returned guard is dropped.
+    /// Returns a guard that clears the cached AST on drop if the file is closed
+    /// when the guard is created. Creating the guard does not load the AST.
     ///
     /// This is intended for use in language server operations that scan all of
     /// the files in a workspace, often exceeding the cache capacity for parsed
@@ -201,21 +200,10 @@ impl ParsedModule {
     /// that would otherwise occur on the next database update, but it can also
     /// reduce the efficiency of our cache, so we should replace this with a more
     /// robust solution eventually: <https://github.com/astral-sh/ty/issues/3909>.
-    pub fn load_then_clear_on_drop(&self, db: &dyn Db) -> ParsedModuleGuard {
+    pub fn clear_on_drop_if_closed(&self, db: &dyn Db) -> ParsedModuleGuard<'_> {
+        let is_closed = !db.system().is_file_open(self.file.path(db));
         ParsedModuleGuard {
-            module: self.load(db),
-            clear_on_drop: self.is_file_closed(db).then(|| self.clone()),
-        }
-    }
-
-    fn is_file_closed(&self, db: &dyn Db) -> bool {
-        !db.system().is_file_open(self.file.path(db))
-    }
-
-    /// Clears the cached AST if the file is closed. This never loads the AST.
-    pub fn clear_if_closed(&self, db: &dyn Db) {
-        if self.is_file_closed(db) {
-            self.clear();
+            module_to_clear: is_closed.then_some(self),
         }
     }
 
@@ -310,23 +298,15 @@ impl std::ops::Deref for ParsedModuleRef {
     }
 }
 
-/// A parsed module reference that clears the cached AST on drop if the file was closed when loaded.
-pub struct ParsedModuleGuard {
-    module: ParsedModuleRef,
-    clear_on_drop: Option<ParsedModule>,
+/// A guard that clears a closed file's cached AST on drop.
+#[must_use = "keep the guard alive until the AST is no longer needed"]
+pub struct ParsedModuleGuard<'a> {
+    module_to_clear: Option<&'a ParsedModule>,
 }
 
-impl std::ops::Deref for ParsedModuleGuard {
-    type Target = ParsedModuleRef;
-
-    fn deref(&self) -> &Self::Target {
-        &self.module
-    }
-}
-
-impl Drop for ParsedModuleGuard {
+impl Drop for ParsedModuleGuard<'_> {
     fn drop(&mut self) {
-        if let Some(module) = &self.clear_on_drop {
+        if let Some(module) = self.module_to_clear {
             module.clear();
         }
     }

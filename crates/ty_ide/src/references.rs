@@ -262,7 +262,8 @@ fn references_for_keyword_arguments_in_file(
     let parsed = parsed_module(db, file.python_file(db));
     // Reference and rename searches can scan the whole project, so release closed files' ASTs
     // as we go.
-    let module = parsed.load_then_clear_on_drop(db);
+    let _ast_guard = parsed.clear_on_drop_if_closed(db);
+    let module = parsed.load(db);
     let model = SemanticModel::new(db, file);
     let mut references = Vec::new();
 
@@ -317,7 +318,8 @@ fn references_for_file(
     let parsed = parsed_module(db, file.python_file(db));
     // Reference and rename searches can scan the whole project, so release closed files' ASTs
     // as we go.
-    let module = parsed.load_then_clear_on_drop(db);
+    let _ast_guard = parsed.clear_on_drop_if_closed(db);
+    let module = parsed.load(db);
     let model = SemanticModel::new(db, file);
     let mut references = Vec::new();
 
