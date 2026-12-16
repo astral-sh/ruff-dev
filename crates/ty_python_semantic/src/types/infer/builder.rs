@@ -8906,6 +8906,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .filter(|_| has_element_context && tcx.kind() != TypeContextKind::CollectionPeer);
         let mut element_bounds = [const { Vec::new() }; N];
 
+        // Each slot uses the same type variable throughout the collection, even across
+        // dictionary unpackings. Look up its identity only when we first use the slot.
+        let mut identities = [None; N];
+
         // Consecutive elements often contribute the same lower bound after literal promotion.
         // Track keys and values separately for dictionaries.
         let mut previous_evidence = [None; N];
@@ -8942,13 +8946,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     tuple_size_promotion_constraints.record_unpromotable_type(
                         db,
                         env,
-                        key_ty.identity(self.db()),
+                        *identities[0].get_or_insert_with(|| key_ty.identity(db)),
                         unpacked_key_ty.promote(db, env),
                     );
                     tuple_size_promotion_constraints.record_unpromotable_type(
                         db,
                         env,
-                        value_ty.identity(self.db()),
+                        *identities[1].get_or_insert_with(|| value_ty.identity(db)),
                         unpacked_value_ty.promote(db, env),
                     );
 
@@ -8974,15 +8978,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // Note that unlike when preferring the declared type, we use covariant type
                 // assignments from the type context to potentially _narrow_ the inferred type,
                 // by avoiding promotion.
-                // With no contextual constraints, a repeated literal needs no type variable lookup.
-                let contextual_identity =
-                    (!elt_tcx_constraints.is_empty()).then(|| elt_ty.identity(db));
+                let elt_ty_identity = *identities[i].get_or_insert_with(|| elt_ty.identity(db));
 
                 // If the element is a starred expression, we want to apply the type context to each element
                 // in the unpacked expression (which we will store as a tuple when inferring it). We
                 // therefore wrap the type context in an `tuple[T, ...]` specialization.
-                let elt_tcx = contextual_identity
-                    .and_then(|identity| elt_tcx_constraints.get(&identity))
+                let elt_tcx = elt_tcx_constraints
+                    .get(&elt_ty_identity)
                     .copied()
                     .map(|tcx| {
                         if elt.is_starred_expr() && collection_class != KnownClass::Dict {
@@ -9015,8 +9017,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     continue;
                 }
                 previous_literal[i] = literal_class;
-
-                let elt_ty_identity = contextual_identity.unwrap_or_else(|| elt_ty.identity(db));
 
                 // For other elements, the same inferred type gives us the same bound
                 // if we have neither an element context nor an unpacking.
