@@ -1,6 +1,6 @@
 use crate::ProgramEnvironment;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::hash::BuildHasher;
 
@@ -1528,6 +1528,9 @@ pub(super) struct RelationVisitors<'a, 'c, 'db> {
     disjoint_pairs: PairVisitor<'db, IsDisjoint, ConstraintSet<'db, 'c>>,
 
     pub(super) signatures: SignatureRelationVisitor<'db>,
+    /// Only consult the shared cache for the first target. Nested comparisons can
+    /// reuse materializations within this relation instead of starting fresh for each.
+    pub(super) checked_redundancy_target: Cell<bool>,
     /// Recursive schemas often compare a source against the same union many times.
     /// Keep the last reusable union per source and mode to bound memory when targets vary.
     typed_dict_unions: RefCell<TypedDictUnionCache<'db, 'c>>,
@@ -1540,6 +1543,7 @@ impl<'a, 'c, 'db> RelationVisitors<'a, 'c, 'db> {
             pairs: TypePairVisitor::new(ConstraintSet::always(constraints.builder)),
             disjoint_pairs: PairVisitor::new(ConstraintSet::never(constraints.builder)),
             signatures: SignatureRelationVisitor::default(),
+            checked_redundancy_target: Cell::new(false),
             typed_dict_unions: RefCell::default(),
         }
     }
