@@ -709,17 +709,60 @@ impl Project {
     /// Checks whether `path` is a check path or lies beneath one.
     /// An exact match takes precedence over a match on an ancestor.
     fn match_check_path(self, db: &dyn Db, path: &SystemPath) -> Option<CheckPathMatch> {
-        self.included_paths_or_root(db)
-            .iter()
-            .filter_map(|root| {
+        let paths = self.included_paths_or_root(db);
+        match paths {
+            [] => None,
+            [root] => {
                 let relative = path.strip_prefix(root).ok()?;
                 Some(if relative.as_str().is_empty() {
                     CheckPathMatch::Exact
                 } else {
                     CheckPathMatch::Descendant
                 })
+            }
+            _ => {
+                let sorted = self.sorted_check_paths(db);
+                match sorted.binary_search_by(|entry| paths[entry.index].as_path().cmp(path)) {
+                    Ok(_) => Some(CheckPathMatch::Exact),
+                    Err(0) => None,
+                    // Paths sort by component, so any check path containing `path` also
+                    // contains the entry just before the insertion point. We only need
+                    // to test its outermost check path. For example, given `a` and `a/b`,
+                    // looking up `a/c` lands just after `a/b`, so we test `a`.
+                    Err(i) => path
+                        .starts_with(&paths[sorted[i - 1].outermost])
+                        .then_some(CheckPathMatch::Descendant),
+                }
+            }
+        }
+    }
+
+    /// Indexes the check paths for lookups outside the walk.
+    ///
+    /// Sorting indices preserves the order in which we pass paths to the walker.
+    /// Keep nested paths because an exact match can bypass the project filters.
+    #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+    fn sorted_check_paths(self, db: &dyn Db) -> Box<[CheckPath]> {
+        let paths = self.included_paths_or_root(db);
+        let mut sorted: Box<[_]> = (0..paths.len())
+            .map(|index| CheckPath {
+                index,
+                outermost: index,
             })
-            .max_by_key(|matched| *matched == CheckPathMatch::Exact)
+            .collect();
+        sorted.sort_unstable_by_key(|entry| &paths[entry.index]);
+
+        if let Some((first, rest)) = sorted.split_first_mut() {
+            let mut outermost = first.index;
+            for entry in rest {
+                if paths[entry.index].starts_with(&paths[outermost]) {
+                    entry.outermost = outermost;
+                } else {
+                    outermost = entry.index;
+                }
+            }
+        }
+        sorted
     }
 
     /// Returns the open files in the project.
@@ -855,9 +898,7 @@ impl Project {
     ///
     /// Including a parent directory does not count as explicitly including the file.
     fn is_file_explicitly_included(self, db: &dyn Db, path: &SystemPath) -> bool {
-        self.included_paths_or_root(db)
-            .iter()
-            .any(|included| included.as_path() == path)
+        self.match_check_path(db, path) == Some(CheckPathMatch::Exact)
     }
 
     /// Returns the files belonging to this project.
@@ -946,6 +987,14 @@ impl Project {
 enum CheckPathMatch {
     Exact,
     Descendant,
+}
+
+/// An entry in the sorted index. Both positions refer to the original list of check paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
+struct CheckPath {
+    index: usize,
+    /// Index of the outermost check path containing this entry, possibly the entry itself.
+    outermost: usize,
 }
 
 /// An iterable view of a project's scripts.
@@ -1456,6 +1505,34 @@ mod tests {
             IncludeResult::Included {
                 literal_match: Some(true)
             }
+        );
+    }
+
+    #[test]
+    fn nested_check_paths() {
+        let root = SystemPathBuf::from("/project");
+        let mut db = TestDb::new(ProjectMetadata::new("test", root.clone()));
+        let project = db.project();
+        let src = root.join("src");
+        let nested = src.join("a");
+        let sibling = src.join("b.py");
+
+        project.set_included_paths(&mut db, vec![nested.clone(), src, nested.clone()]);
+        // The preceding check path is `src/a`, but `src` also covers `src/b.py`.
+        assert!(project.is_file_included(&db, &sibling).is_included());
+        assert!(project.is_directory_included(&db, &root.join("src/c")));
+        assert!(
+            !project
+                .is_file_included(&db, &root.join("src2/b.py"))
+                .is_included()
+        );
+
+        project.set_included_paths(&mut db, vec![nested, root.join("tests")]);
+        assert!(!project.is_file_included(&db, &sibling).is_included());
+        assert!(
+            !project
+                .is_file_included(&db, &root.join("other.py"))
+                .is_included()
         );
     }
 
