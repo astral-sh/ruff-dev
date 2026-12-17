@@ -190,6 +190,8 @@ Memory report:
 `Project`                                          metadata=[X.XXMB]   fields=[X.XXMB]   count=1
 `ResolverEnvironment`                              metadata=[X.XXMB]   fields=[X.XXMB]   count=1
 =======SALSA QUERIES=======
+`Project::baseline_path_ -> core::option::Option<ruff_db::system::path::SystemPathBuf>`
+    metadata=[X.XXMB]   fields=[X.XXMB]   count=1
 `Project::program_ -> ty_python_core::program::Program<'_>`
     metadata=[X.XXMB]   fields=[X.XXMB]   count=1
 `dynamic_resolution_paths -> alloc::boxed::Box<[ty_module_resolver::path::SearchPath]>`
