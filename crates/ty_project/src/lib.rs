@@ -20,12 +20,12 @@ use ruff_db::diagnostic::{
 };
 use ruff_db::files::{File, FilePath, system_path_to_directory, system_path_to_file};
 use ruff_db::parsed::parsed_module;
-use ruff_db::system::{SystemPath, SystemPathBuf, deduplicate_nested_paths};
+use ruff_db::system::{PathPrefixes, SystemPath, SystemPathBuf};
 use rustc_hash::FxHashSet;
 use salsa::{Database, Durability, Setter};
 pub use script::script_tag;
 use std::backtrace::BacktraceStatus;
-use std::collections::{BTreeSet, hash_set};
+use std::collections::hash_set;
 use std::iter::FusedIterator;
 use std::panic::{AssertUnwindSafe, UnwindSafe};
 use std::sync::Arc;
@@ -737,13 +737,7 @@ impl Project {
         I: IntoIterator<Item = P>,
         P: AsRef<SystemPath>,
     {
-        let paths = deduplicate_nested_paths(
-            paths
-                .into_iter()
-                .map(|path| SystemPath::absolute(path, db.system().current_directory())),
-        )
-        .collect::<BTreeSet<_>>();
-
+        let paths = PathPrefixes::new(paths, db.system().current_directory());
         if paths.is_empty() {
             return;
         }
@@ -757,12 +751,9 @@ impl Project {
             files
                 .iter()
                 .filter(|file| {
-                    file.path(db).as_system_path().is_some_and(|file_path| {
-                        paths
-                            .range(..=file_path.to_path_buf())
-                            .next_back()
-                            .is_some_and(|path| file_path.starts_with(path))
-                    })
+                    file.path(db)
+                        .as_system_path()
+                        .is_some_and(|file_path| paths.covers(file_path))
                 })
                 .collect::<Vec<_>>()
         };

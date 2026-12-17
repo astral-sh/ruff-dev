@@ -18,7 +18,7 @@ pub use test::{DbWithTestSystem, DbWithWritableSystem, InMemorySystem, TestSyste
 use walk_directory::WalkDirectoryBuilder;
 
 pub use self::path::{
-    DeduplicatedNestedPathsIter, SystemPath, SystemPathBuf, SystemVirtualPath,
+    DeduplicatedNestedPathsIter, PathPrefixes, SystemPath, SystemPathBuf, SystemVirtualPath,
     SystemVirtualPathBuf, deduplicate_nested_paths,
 };
 use crate::file_revision::FileRevision;
