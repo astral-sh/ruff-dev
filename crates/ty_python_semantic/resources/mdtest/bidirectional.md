@@ -604,6 +604,32 @@ x3: list[A] | str = [reveal_type({"value": 1})]  # revealed: A
 reveal_type(x3)  # revealed: list[A]
 ```
 
+Both callbacks take one argument, so only the second specialization gives them a parameter type.
+
+```py
+callbacks: list[Callable[[str, str], object]] | list[Callable[[int], object]] = [
+    lambda x: x,
+    lambda y: reveal_type(y),  # revealed: int
+]
+reveal_type(callbacks)  # revealed: list[(int, /) -> object]
+
+handlers: set[Callable[[str, str], object]] | set[Callable[[int], object]] = {
+    lambda x: x,
+    lambda y: reveal_type(y),  # revealed: int
+}
+reveal_type(handlers)  # revealed: set[(int, /) -> object]
+```
+
+If neither specialization fits, we still report diagnostics from the callback bodies.
+
+```py
+# error: [invalid-assignment]
+no_args: list[Callable[[int], int]] | list[Callable[[str], str]] = [
+    lambda: 0,
+    lambda: reveal_type(1),  # revealed: Literal[1]
+]
+```
+
 If no specialization fits, removing `None` can still leave a single list type to guide element
 inference. With two list types, neither supplies a preferred type for `default()`.
 
@@ -645,6 +671,51 @@ reveal_type(x2)  # revealed: tuple[(value: int) -> object] | tuple[(value: str) 
 
 x3: list[A] | list[dict[str, int]] = [reveal_type({"value": 1})]  # revealed: dict[str, int]
 reveal_type(x3)  # revealed: list[A] | list[dict[str, int]]
+```
+
+### Narrowing after combining element types
+
+A list is unhashable, but ty simplifies its union with `object` to `object`, which ty accepts as
+`Hashable`. Checking the first value alone would discard a specialization that ty accepts for the
+whole dictionary.
+
+```py
+from collections.abc import Callable, Hashable
+
+values: dict[int, Hashable] | dict[object, object] = {1: [], 2: object()}
+reveal_type(values)  # revealed: dict[int, Hashable] | dict[object, object]
+```
+
+Even if the final element type simplifies to `object`, the matching specialization still supplies a
+parameter type to the nested lambda.
+
+```py
+items: list[Hashable | list[Callable[[int], str]]] | list[str] = [
+    {},
+    object(),
+    [lambda x: x.upper()],  # error: [missing-attribute]
+]
+reveal_type(items)  # revealed: list[object]
+```
+
+The second tuple's type subsumes the first. Both nested lists keep their `list[object]` context.
+
+```py
+pairs: list[tuple[Hashable, list[object]]] | list[str] = [([], [1]), (object(), [2])]
+reveal_type(pairs)  # revealed: list[tuple[object, list[object]]]
+```
+
+Similarly, `range` does not accept a string, but `type` subsumes it. The callable specialization
+still gives `s` the type `str`.
+
+```py
+def _(cls: type, callback: Callable[[str], object]):
+    callbacks: list[Callable[[str], object]] | list[int] = [
+        range,
+        cls,
+        callback,
+        lambda s: s.bit_length(),  # error: [missing-attribute]
+    ]
 ```
 
 ### Binary operations
