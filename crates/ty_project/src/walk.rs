@@ -195,7 +195,7 @@ impl ProjectFilesWalker {
             let cancellation = &cancellation;
             let force_exclude = filter.force_exclude();
 
-            // The memory walker runs on the caller's thread, where a different database may
+            // The visitor can run on the caller's thread, where a different database may
             // already be attached. The caller tracks the file-set input, not this visitor's reads.
             let visit = move |entry: Result<DirectoryEntry, walk_directory::Error>| {
                 salsa::attach_allow_change(&*db, || {
