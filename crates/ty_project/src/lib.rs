@@ -6,7 +6,7 @@ use crate::glob::{GlobFilterCheckMode, IncludeResult};
 use crate::metadata::options::{OptionDiagnostic, ToProgramSettingsError};
 use crate::parallel::ParallelIteratorExt;
 use crate::script::Script;
-use crate::walk::{ProjectFilesFilter, ProjectFilesWalker};
+use crate::walk::ProjectFilesWalker;
 #[cfg(feature = "testing")]
 pub use db::testing::TestDb;
 pub use db::{ChangeResult, CheckMode, Db, ProjectDatabase, SalsaMemoryDump};
@@ -378,21 +378,44 @@ impl Project {
 
     /// Returns whether `path` is included by the indexing policy and project file filters.
     ///
-    /// Unlike [Self::files], this method does not respect `.gitignore` files. It only checks
-    /// the project's include and exclude settings as well as the paths that were passed to `ty check <paths>`.
-    /// This means, that this method is an over-approximation of `Self::files` and may return `true` for paths
-    /// that won't be included when checking the project because they're ignored in a `.gitignore` file.
+    /// A file must lie at or below a check path. These are the paths passed to
+    /// `ty check <paths>`, or the project root by default. There are no check paths
+    /// when indexing is disabled.
+    ///
+    /// An exact match bypasses the project's include and exclude settings unless
+    /// `--force-exclude` is set. Otherwise, the file must pass the include filter
+    /// and neither the file nor its ancestors may be excluded.
+    ///
+    /// Unlike [`Self::files`], this method does not respect `.gitignore` or other ignore
+    /// files, so it may include files that the walk skips. Conversely, without
+    /// `--force-exclude`, the walk can start inside an excluded directory and
+    /// visit files that this check excludes.
     pub fn is_file_included(self, db: &dyn Db, path: &SystemPath) -> IncludeResult {
-        ProjectFilesFilter::from_project(db, self)
-            .is_file_included(path, GlobFilterCheckMode::Adhoc)
+        self.check_inclusion(db, path, |filters| {
+            filters.is_file_included(path, GlobFilterCheckMode::WithAncestors)
+        })
     }
 
     fn is_directory_included(self, db: &dyn Db, path: &SystemPath) -> bool {
-        matches!(
-            ProjectFilesFilter::from_project(db, self)
-                .is_directory_included(path, GlobFilterCheckMode::Adhoc),
-            IncludeResult::Included { .. }
-        )
+        self.check_inclusion(db, path, |filters| {
+            filters.is_directory_maybe_included(path, GlobFilterCheckMode::WithAncestors)
+        })
+        .is_included()
+    }
+
+    fn check_inclusion(
+        self,
+        db: &dyn Db,
+        path: &SystemPath,
+        apply_filters: impl FnOnce(&glob::IncludeExcludeFilter) -> IncludeResult,
+    ) -> IncludeResult {
+        match self.match_check_path(db, path) {
+            None => IncludeResult::NotIncluded,
+            Some(CheckPathMatch::Exact) if !self.force_exclude(db) => IncludeResult::Included {
+                literal_match: Some(true),
+            },
+            Some(_) => apply_filters(&self.settings(db).src().files),
+        }
     }
 
     /// Rediscovers this project from `path` and applies its metadata and settings.
@@ -683,6 +706,22 @@ impl Project {
         }
     }
 
+    /// Checks whether `path` is a check path or lies beneath one.
+    /// An exact match takes precedence over a match on an ancestor.
+    fn match_check_path(self, db: &dyn Db, path: &SystemPath) -> Option<CheckPathMatch> {
+        self.included_paths_or_root(db)
+            .iter()
+            .filter_map(|root| {
+                let relative = path.strip_prefix(root).ok()?;
+                Some(if relative.as_str().is_empty() {
+                    CheckPathMatch::Exact
+                } else {
+                    CheckPathMatch::Descendant
+                })
+            })
+            .max_by_key(|matched| *matched == CheckPathMatch::Exact)
+    }
+
     /// Returns the open files in the project.
     fn open_files(self, db: &dyn Db) -> &FxHashSet<File> {
         self.open_fileset(db)
@@ -901,6 +940,12 @@ impl Project {
             .chain(baseline::settings_diagnostic(db))
             .collect()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckPathMatch {
+    Exact,
+    Descendant,
 }
 
 /// An iterable view of a project's scripts.
