@@ -12669,7 +12669,11 @@ struct ChainedBooleanResult<'db> {
 /// of Salsa standalone expressions.
 #[derive(Default)]
 struct ExpressionCache<'db> {
-    entries: FxHashMap<ExpressionNodeKey, ExpressionCacheEntries<'db>>,
+    // Avoid hashing the context and looking it up on the common path.
+    default: FxHashMap<ExpressionNodeKey, ExpressionCacheEntry<'db>>,
+    // Group the remaining entries by context. When checking `[a, b, ...]` against
+    // `list[int]` and `list[str]`, all the elements can share the same two maps.
+    entries: FxHashMap<TypeContext<'db>, ExpressionCacheEntries<'db>>,
 }
 
 impl<'db> ExpressionCache<'db> {
@@ -12678,7 +12682,10 @@ impl<'db> ExpressionCache<'db> {
         expression: ExpressionNodeKey,
         tcx: TypeContext<'db>,
     ) -> Option<&ExpressionCacheEntry<'db>> {
-        self.entries.get(&expression)?.get(tcx)
+        if tcx == TypeContext::default() {
+            return self.default.get(&expression);
+        }
+        self.entries.get(&tcx)?.get(expression)
     }
 
     fn insert(
@@ -12687,51 +12694,49 @@ impl<'db> ExpressionCache<'db> {
         tcx: TypeContext<'db>,
         value: ExpressionCacheEntry<'db>,
     ) {
-        match self.entries.entry(expression) {
+        if tcx == TypeContext::default() {
+            self.default.insert(expression, value);
+            return;
+        }
+        match self.entries.entry(tcx) {
             hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().insert(tcx, value);
+                entry.get_mut().insert(expression, value);
             }
             hash_map::Entry::Vacant(entry) => {
-                entry.insert(ExpressionCacheEntries::Single(tcx, value));
+                entry.insert(ExpressionCacheEntries::Single(expression, value));
             }
         }
     }
 }
 
-/// The inferred types of a given expression, keyed by type context.
+/// The inferred types of expressions in a given type context.
 enum ExpressionCacheEntries<'db> {
-    Single(TypeContext<'db>, ExpressionCacheEntry<'db>),
-    Many(FxHashMap<TypeContext<'db>, ExpressionCacheEntry<'db>>),
+    Single(ExpressionNodeKey, ExpressionCacheEntry<'db>),
+    Many(FxHashMap<ExpressionNodeKey, ExpressionCacheEntry<'db>>),
 }
 
 impl<'db> ExpressionCacheEntries<'db> {
-    fn get(&self, tcx: TypeContext<'db>) -> Option<&ExpressionCacheEntry<'db>> {
+    fn get(&self, expression: ExpressionNodeKey) -> Option<&ExpressionCacheEntry<'db>> {
         match self {
-            Self::Single(cached_tcx, value) if *cached_tcx == tcx => Some(value),
+            Self::Single(cached, value) if *cached == expression => Some(value),
             Self::Single(_, _) => None,
-            Self::Many(values) => values.get(&tcx),
+            Self::Many(values) => values.get(&expression),
         }
     }
 
-    fn insert(&mut self, tcx: TypeContext<'db>, value: ExpressionCacheEntry<'db>) {
-        if let Self::Single(cached_tcx, cached_value) = self
-            && *cached_tcx == tcx
-        {
-            *cached_value = value;
-            return;
-        }
-
-        let previous = std::mem::replace(self, Self::Many(FxHashMap::default()));
-        *self = match previous {
-            Self::Single(cached_tcx, cached_value) => Self::Many(FxHashMap::from_iter([
-                (cached_tcx, cached_value),
-                (tcx, value),
-            ])),
-            Self::Many(mut values) => {
-                values.insert(tcx, value);
-                Self::Many(values)
+    fn insert(&mut self, expression: ExpressionNodeKey, value: ExpressionCacheEntry<'db>) {
+        match self {
+            Self::Single(cached, cached_value) if *cached == expression => *cached_value = value,
+            Self::Single(cached, cached_value) => {
+                *self = Self::Many(FxHashMap::from_iter([
+                    (*cached, cached_value.clone()),
+                    (expression, value),
+                ]));
             }
-        };
+            Self::Many(values) => {
+                values.insert(expression, value);
+            }
+        }
     }
 }
 
