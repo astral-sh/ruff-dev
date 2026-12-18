@@ -364,11 +364,6 @@ impl<'db> TypeVarInstance<'db> {
         }
     }
 
-    /// Returns whether this type variable has a default without evaluating it.
-    pub(super) fn has_default(self, db: &'db dyn Db) -> bool {
-        self._default(db).is_some()
-    }
-
     /// Returns whether this type variable has constraints without evaluating a lazy bound.
     pub(super) fn is_constrained(self, db: &'db dyn Db) -> bool {
         matches!(
