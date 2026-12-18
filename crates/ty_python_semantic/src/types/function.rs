@@ -882,14 +882,9 @@ impl<'db> OverloadLiteral<'db> {
 /// function. Each overload can be separately generic or not, and each generic overload uses
 /// distinct typevars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Independent properties of the function declaration"
-)]
 pub struct FunctionLiteral<'db> {
     pub(crate) last_definition: OverloadLiteral<'db>,
     overloaded: bool,
-    has_unrestricted_init_receiver: bool,
     last_definition_is_classmethod: bool,
     last_definition_is_staticmethod: bool,
 }
@@ -905,17 +900,6 @@ impl<'db> FunctionLiteral<'db> {
         let decorators = last_definition.decorators(db);
         Self {
             last_definition,
-            // A variadic parameter can introduce a ParamSpec, which needs its own
-            // compatibility check even against a gradual parameter list.
-            has_unrestricted_init_receiver: node.name.id == "__init__"
-                && node.decorator_list.is_empty()
-                && node.parameters.vararg.is_none()
-                && node
-                    .parameters
-                    .posonlyargs
-                    .first()
-                    .or_else(|| node.parameters.args.first())
-                    .is_some_and(|param| param.parameter.annotation.is_none()),
             last_definition_is_classmethod: decorators.contains(FunctionDecorators::CLASSMETHOD)
                 || is_implicit_classmethod(&node.name),
             last_definition_is_staticmethod: decorators.contains(FunctionDecorators::STATICMETHOD)
@@ -1475,13 +1459,6 @@ impl<'db> InferredReturnType<'db> {
 
 #[salsa::tracked]
 impl<'db> FunctionType<'db> {
-    pub(super) fn has_unrestricted_init_receiver(self, db: &'db dyn Db) -> bool {
-        let literal = self.literal(db);
-        literal.has_unrestricted_init_receiver
-            && !literal.overloaded
-            && self.updated_signature(db).is_none()
-    }
-
     pub(crate) fn new(
         db: &'db dyn Db,
         literal: FunctionLiteral<'db>,
@@ -1993,6 +1970,35 @@ impl<'db> FunctionType<'db> {
             .unwrap_or_else(|| self.literal_signature(db))
     }
 
+    /// Returns the single definition that supplies the callable's signature, if any.
+    fn unmodified_implementation(self, db: &'db dyn Db) -> Option<OverloadLiteral<'db>> {
+        if self.updated_signature(db).is_none()
+            && let ([], implementation) = self.overloads_and_implementation(db)
+        {
+            implementation
+        } else {
+            None
+        }
+    }
+
+    /// Returns the initializer signature for a constructor. For `Callable[..., R]`,
+    /// we only need the annotations that can affect receiver binding or inference.
+    pub(super) fn initializer_signature(
+        self,
+        db: &'db dyn Db,
+        gradual_parameters: bool,
+    ) -> Cow<'db, CallableSignature<'db>> {
+        if gradual_parameters && let Some(init) = self.unmodified_implementation(db) {
+            let module = parsed_module(db, init.python_file(db)).load(db);
+            let definition = init.definition(db);
+            let node = init.node(db, self.file(db), &module);
+            if let Some(signature) = Signature::initializer_shape(db, definition, node) {
+                return Cow::Owned(CallableSignature::single(signature));
+            }
+        }
+        Cow::Borrowed(self.signature(db))
+    }
+
     /// Returns the callable signature for this definition if the function has no overloads
     /// and no decorator has modified its signature.
     pub(super) fn unmodified_signature_for_definition(
@@ -2000,8 +2006,7 @@ impl<'db> FunctionType<'db> {
         db: &'db dyn Db,
         definition: Definition<'db>,
     ) -> Option<&'db Signature<'db>> {
-        if self.updated_signature(db).is_none()
-            && let ([], Some(_)) = self.overloads_and_implementation(db)
+        if self.unmodified_implementation(db).is_some()
             && let [signature] = self.signature(db).overloads.as_slice()
             && signature.definition == Some(definition)
         {
