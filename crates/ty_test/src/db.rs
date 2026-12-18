@@ -137,7 +137,15 @@ impl ty_module_resolver::Db for Db {}
 #[salsa::db]
 impl ty_python_core::Db for Db {
     fn should_check_file(&self, file: File) -> bool {
-        !file.path(self).is_vendored_path()
+        // Like the mdtest runner, only check fixtures under the project root.
+        file.path(self)
+            .as_system_path()
+            .is_some_and(|path| path.starts_with(self.project_root(file)))
+    }
+
+    fn can_skip_function_bodies(&self, file: File) -> bool {
+        self.analysis_settings(file).return_type_inference
+            == ty_python_semantic::ReturnTypeInference::Never
     }
 }
 

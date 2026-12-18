@@ -10,6 +10,12 @@ pub trait Db: ModuleResolverDb {
     /// Whether indexing and type inference should collect diagnostics for this file.
     /// An editor can collect diagnostics for closed files and report them when opened.
     fn should_check_file(&self, file: File) -> bool;
+
+    /// Whether the caller can omit function bodies with no externally visible effects
+    /// when indexing an unchecked file. Tools that inspect local scopes need the full index.
+    fn can_skip_function_bodies(&self, _file: File) -> bool {
+        false
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]

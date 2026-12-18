@@ -683,6 +683,13 @@ impl SemanticDb for ProjectDatabase {
 
 #[salsa::db]
 impl ty_python_core::Db for ProjectDatabase {
+    fn can_skip_function_bodies(&self, file: File) -> bool {
+        self.project
+            .is_some_and(|project| project.index_dependency_interfaces(self))
+            && self.analysis_settings(file).return_type_inference
+                == ty_python_semantic::ReturnTypeInference::Never
+    }
+
     fn should_check_file(&self, file: File) -> bool {
         self.project
             .is_some_and(|_| crate::should_check_file(self, file))

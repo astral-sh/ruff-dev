@@ -231,6 +231,12 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         MainLoopMode::Fix(_) => false,
     };
     if freeze_inputs {
+        use salsa::Setter;
+
+        project
+            .set_index_dependency_interfaces(&mut db)
+            .with_durability(salsa::Durability::NEVER_CHANGE)
+            .to(true);
         db.freeze();
     }
 
