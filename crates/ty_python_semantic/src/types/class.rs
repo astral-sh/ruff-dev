@@ -2430,9 +2430,7 @@ impl<'db> ClassType<'db> {
                 Type::FunctionLiteral(init) => {
                     Some(init.initializer_signature(db, gradual_parameters))
                 }
-                Type::Callable(callable) => {
-                    Some(std::borrow::Cow::Borrowed(callable.signatures(db)))
-                }
+                Type::Callable(callable) => Some(callable.signatures(db)),
                 _ => None,
             };
 

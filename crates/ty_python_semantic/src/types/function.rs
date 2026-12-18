@@ -614,6 +614,16 @@ impl<'db> OverloadLiteral<'db> {
         signature
     }
 
+    /// Returns the initializer's shape if binding can skip its annotations.
+    /// Tracking this per definition keeps subclasses that inherit the initializer
+    /// from depending directly on the defining module's AST.
+    #[salsa::tracked(returns(as_ref), heap_size=ruff_memory_usage::heap_size)]
+    fn initializer_shape(self, db: &'db dyn Db) -> Option<CallableSignature<'db>> {
+        let module = parsed_module(db, self.python_file(db)).load(db);
+        let node = self.node(db, self.file(db), &module);
+        Signature::initializer_shape(db, self.definition(db), node).map(CallableSignature::single)
+    }
+
     /// Returns the effective signatures of this overload after applying decorators.
     pub(crate) fn decorated_signatures(
         self,
@@ -1987,16 +1997,14 @@ impl<'db> FunctionType<'db> {
         self,
         db: &'db dyn Db,
         gradual_parameters: bool,
-    ) -> Cow<'db, CallableSignature<'db>> {
-        if gradual_parameters && let Some(init) = self.unmodified_implementation(db) {
-            let module = parsed_module(db, init.python_file(db)).load(db);
-            let definition = init.definition(db);
-            let node = init.node(db, self.file(db), &module);
-            if let Some(signature) = Signature::initializer_shape(db, definition, node) {
-                return Cow::Owned(CallableSignature::single(signature));
-            }
+    ) -> &'db CallableSignature<'db> {
+        if gradual_parameters
+            && let Some(init) = self.unmodified_implementation(db)
+            && let Some(signature) = init.initializer_shape(db)
+        {
+            return signature;
         }
-        Cow::Borrowed(self.signature(db))
+        self.signature(db)
     }
 
     /// Returns the callable signature for this definition if the function has no overloads
