@@ -2265,6 +2265,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         if !self.in_string_annotation() {
                             self.infer_expression(slice, TypeContext::default());
                         }
+                        // A legacy generic class gets its type parameters from its bases.
+                        // If a base is still being inferred, the missing generic context is
+                        // provisional. Preserve the cycle marker so an early Unknown can't
+                        // widen a recursive type variable bound permanently.
+                        if let Some(class) = class.as_static()
+                            && let Some(base) = class
+                                .explicit_bases(db)
+                                .iter()
+                                .find(|base| base.is_divergent())
+                        {
+                            return *base;
+                        }
                         self.report_invalid_type_expression(
                             subscript,
                             format_args!(
