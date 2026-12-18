@@ -979,7 +979,7 @@ impl<'db> StaticClassLiteral<'db> {
 
         #[salsa::tracked(
             returns(as_ref),
-            cycle_initial=|db, _, _, class| Err(Box::new(StaticMroError::cycle(db, class))),
+            cycle_initial=|db, id, _, class| Err(Box::new(StaticMroError::cycle(db, class, id))),
             heap_size=ruff_memory_usage::heap_size
         )]
         fn named_tuple_ancestors<'db>(
@@ -1026,7 +1026,7 @@ impl<'db> StaticClassLiteral<'db> {
 
     #[salsa::tracked(
         returns(as_ref),
-        cycle_initial=|db, _, _, class| Err(Box::new(StaticMroError::cycle(db, class))),
+        cycle_initial=|db, id, _, class| Err(Box::new(StaticMroError::cycle(db, class, id))),
         heap_size=ruff_memory_usage::heap_size
     )]
     fn try_mro_ancestors_unspecialized(

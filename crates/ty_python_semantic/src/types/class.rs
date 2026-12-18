@@ -543,8 +543,8 @@ impl<'db> GenericAlias<'db> {
     /// Resolve this alias's ancestors in MRO order with its type arguments applied.
     #[salsa::tracked(
         returns(as_ref),
-        cycle_initial=|db, _, _, alias: GenericAlias<'db>| {
-            Err(Box::new(StaticMroError::cycle(db, alias.origin(db))))
+        cycle_initial=|db, id, _, alias: GenericAlias<'db>| {
+            Err(Box::new(StaticMroError::cycle(db, alias.origin(db), id)))
         },
         heap_size=ruff_memory_usage::heap_size
     )]
@@ -2881,7 +2881,7 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
                     } else {
                         declared
                     },
-                    class: base,
+                    class: Some(base),
                 }
             };
             // The first class to bind a bare ClassVar supplies its type to subclasses.
@@ -2903,7 +2903,7 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
                     public_type_policy: PublicTypePolicy::Raw,
                     ..binding
                 });
-                declaration.class = base;
+                declaration.class = Some(base);
             }
             return Some(ClassBodyDeclaration {
                 member: declaration
