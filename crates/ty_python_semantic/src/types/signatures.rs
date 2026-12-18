@@ -1167,6 +1167,14 @@ impl<'db> Signature<'db> {
             && self.receiver_constraints().is_none()
     }
 
+    /// Whether this signature represents `Callable[..., Any]`.
+    pub(super) fn is_any_callable(&self) -> bool {
+        self.return_ty == Type::any()
+            && self.parameters.is_fully_gradual()
+            && self.receiver_constraints().is_none()
+            && self.generic_context.is_none()
+    }
+
     /// Returns whether this is the top signature, which is assignable from all other signatures.
     /// (It permits no calls, and has return type `object`.)
     fn is_top(&self) -> bool {

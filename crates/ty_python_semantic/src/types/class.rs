@@ -2314,20 +2314,35 @@ impl<'db> ClassType<'db> {
         self.into_callable_with_receiver(db, Type::from(self))
     }
 
+    /// Constructor signatures for an assignability check against `Callable[..., Any]`.
+    /// An initializer with an unrestricted receiver can omit its remaining parameters.
+    pub(super) fn constructors_for_gradual_assignment(self, db: &'db dyn Db) -> CallableTypes<'db> {
+        self.constructor_signatures(db, Type::from(self), true)
+    }
+
     /// Infer this class's constructor using the actual class-object receiver.
     ///
     /// A materialized protocol uses its class origin for constructor lookup, but `Self` must be
     /// bound to the materialized receiver. Keeping lookup and receiver separate preserves both
     /// instance-returning constructors and constructors that explicitly return another type.
-    #[salsa::tracked(
-        returns(clone),
-        cycle_initial=|db, _, _, _, _| CallableTypes::one(CallableType::bottom(db)),
-        heap_size=ruff_memory_usage::heap_size
-    )]
     pub(super) fn into_callable_with_receiver(
         self,
         db: &'db dyn Db,
         receiver: Type<'db>,
+    ) -> CallableTypes<'db> {
+        self.constructor_signatures(db, receiver, false)
+    }
+
+    #[salsa::tracked(
+        returns(clone),
+        cycle_initial=|db, _, _, _, _, _| CallableTypes::one(CallableType::bottom(db)),
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    fn constructor_signatures(
+        self,
+        db: &'db dyn Db,
+        receiver: Type<'db>,
+        gradual_assignment: bool,
     ) -> CallableTypes<'db> {
         let env = &ProgramEnvironment::from_file(self.class_literal(db).program_file(db));
         // TODO: This mimics a lot of the logic in Type::try_call_from_constructor. Can we
@@ -2414,6 +2429,22 @@ impl<'db> ClassType<'db> {
                     | MemberLookupPolicy::META_CLASS_NO_TYPE_FALLBACK,
             )
             .place;
+
+        // `Callable[..., Any]` accepts every ordinary parameter list and return type.
+        // Binding `self` can still impose constraints. If it doesn't, there's no need
+        // to resolve the other parameter annotations. Keep checking `__new__` as usual.
+        if gradual_assignment
+            && class_generic_context.is_none()
+            && let Place::Defined(DefinedPlace {
+                ty: Type::FunctionLiteral(init),
+                ..
+            }) = dunder_init_function_symbol
+            && init.has_unrestricted_init_receiver(db)
+        {
+            return dunder_new_callables.unwrap_or_else(|| {
+                CallableTypes::one(CallableType::single(db, Signature::dynamic(instance_type)))
+            });
+        }
 
         // If the class defines an `__init__` method, then we synthesize a callable type with the
         // same parameters as the `__init__` method after it is bound, and with the return type of
