@@ -1,7 +1,6 @@
 use crate::files::IndexedFile;
-use crate::glob::IncludeExcludeFilter;
 use crate::script::script_tag;
-use crate::{Db, GlobFilterCheckMode, IncludeResult, Project};
+use crate::{Db, GlobFilterCheckMode, IncludeResult};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, Severity};
 use ruff_db::files::system_path_to_file;
 use ruff_db::system::walk_directory::{
@@ -13,118 +12,6 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use thiserror::Error;
-
-/// Filter that decides which files are included in the project.
-///
-/// In the future, this will hold a reference to the `include` and `exclude` pattern.
-///
-/// This struct mainly exists because `dyn Db` isn't `Send` or `Sync`, making it impossible
-/// to access fields from within the walker.
-#[derive(Debug)]
-pub(crate) struct ProjectFilesFilter<'a> {
-    /// The same as [`Project::included_paths_or_root`].
-    included_paths: &'a [SystemPathBuf],
-
-    /// The resolved `src.include` and `src.exclude` filter.
-    src_filter: &'a IncludeExcludeFilter,
-
-    force_exclude: bool,
-}
-
-impl<'a> ProjectFilesFilter<'a> {
-    pub(crate) fn from_project(db: &'a dyn Db, project: Project) -> Self {
-        Self {
-            included_paths: project.included_paths_or_root(db),
-            src_filter: &project.settings(db).src().files,
-            force_exclude: project.force_exclude(db),
-        }
-    }
-
-    fn force_exclude(&self) -> bool {
-        self.force_exclude
-    }
-
-    fn match_included_paths(
-        &self,
-        path: &SystemPath,
-        mode: GlobFilterCheckMode,
-    ) -> Option<CheckPathMatch> {
-        match mode {
-            GlobFilterCheckMode::TopDown | GlobFilterCheckMode::WalkRoot => {
-                Some(CheckPathMatch::Partial)
-            }
-            GlobFilterCheckMode::Adhoc => {
-                self.included_paths
-                    .iter()
-                    .filter_map(|included_path| {
-                        if let Ok(relative_path) = path.strip_prefix(included_path) {
-                            // Exact matches are always included, unless forced to exclude
-                            if relative_path.as_str().is_empty() && !self.force_exclude {
-                                Some(CheckPathMatch::Full)
-                            } else {
-                                Some(CheckPathMatch::Partial)
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .max()
-            }
-        }
-    }
-
-    /// Returns `true` if a file is part of the project and included in the paths to check.
-    ///
-    /// A file is included in the checked files if it is a sub path of the project's root
-    /// (when no CLI path arguments are specified) or if it is a sub path of any path provided on the CLI (`ty check <paths>`) AND:
-    ///
-    /// * It matches a positive `include` pattern and isn't excluded by a later negative `include` pattern.
-    /// * It doesn't match a positive `exclude` pattern or is re-included by a later negative `exclude` pattern.
-    ///
-    /// ## Note
-    ///
-    /// This method may return `true` for files that don't end up being included when walking the
-    /// project tree because it doesn't consider `.gitignore` and other ignore files when deciding
-    /// if a file's included.
-    pub(crate) fn is_file_included(
-        &self,
-        path: &SystemPath,
-        mode: GlobFilterCheckMode,
-    ) -> IncludeResult {
-        match self.match_included_paths(path, mode) {
-            None => IncludeResult::NotIncluded,
-            Some(CheckPathMatch::Partial) => self.src_filter.is_file_included(path, mode),
-            Some(CheckPathMatch::Full) => IncludeResult::Included {
-                literal_match: Some(true),
-            },
-        }
-    }
-
-    pub(crate) fn is_directory_included(
-        &self,
-        path: &SystemPath,
-        mode: GlobFilterCheckMode,
-    ) -> IncludeResult {
-        match self.match_included_paths(path, mode) {
-            None => IncludeResult::NotIncluded,
-            Some(CheckPathMatch::Partial) => {
-                self.src_filter.is_directory_maybe_included(path, mode)
-            }
-            Some(CheckPathMatch::Full) => IncludeResult::Included {
-                literal_match: Some(true),
-            },
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum CheckPathMatch {
-    /// The path is under a check path or is a check path subject to `--force-exclude`.
-    Partial,
-
-    /// The path matches a check path exactly.
-    Full,
-}
 
 pub(crate) struct ProjectFilesWalker {
     /// If set, the walker only visits paths that lead to one of these paths.
@@ -154,7 +41,7 @@ impl ProjectFilesWalker {
     /// The file-walk callback uses a cloned database. Salsa queries called inside it do not
     /// record dependencies for the query that started the walk.
     ///
-    /// [`Project::files`] instead depends on the project's `file_set` input, which
+    /// [`crate::Project::files`] instead depends on the project's `file_set` input, which
     /// [`crate::ProjectDatabase::apply_changes`] updates when file or script membership changes.
     /// Queries that read the collected files' contents record those dependencies themselves.
     pub(crate) fn collect_vec(self, db: &dyn Db) -> (Vec<IndexedFile>, Vec<Diagnostic>) {
@@ -180,20 +67,22 @@ impl ProjectFilesWalker {
             return (Vec::new(), Vec::new());
         };
 
-        let filter = ProjectFilesFilter::from_project(db, project);
-        let exclude_scripts = project.settings(db).src().exclude_scripts;
+        // The walker starts at the check paths, so every entry is already under one.
+        // Resolve the filters here so workers can share them without sharing the database.
+        let src = project.settings(db).src();
+        let filter = &src.files;
+        let exclude_scripts = src.exclude_scripts;
+        let force_exclude = project.force_exclude(db);
         let files = std::sync::Mutex::new(Vec::new());
         let diagnostics = std::sync::Mutex::new(Vec::new());
         let cancellation = OnceLock::new();
 
         walker.run(|| {
             let db = Db::dyn_clone(db);
-            let filter = &filter;
             let incremental_paths = &self.incremental_paths;
             let files = &files;
             let diagnostics = &diagnostics;
             let cancellation = &cancellation;
-            let force_exclude = filter.force_exclude();
 
             // The memory walker runs on the caller's thread, where a different database may
             // already be attached. The caller tracks the file-set input, not this visitor's reads.
@@ -210,7 +99,8 @@ impl ProjectFilesWalker {
                             }
 
                             let match_mode = if entry.depth() == 0 && force_exclude {
-                                GlobFilterCheckMode::WalkRoot
+                                // The walk starts here, so we haven't checked the root's ancestors for exclusions.
+                                GlobFilterCheckMode::WithAncestors
                             } else {
                                 GlobFilterCheckMode::TopDown
                             };
@@ -220,7 +110,7 @@ impl ProjectFilesWalker {
                             if entry.file_type().is_directory() {
                                 if apply_filters {
                                     let directory_included =
-                                        filter.is_directory_included(entry.path(), match_mode);
+                                        filter.is_directory_maybe_included(entry.path(), match_mode);
                                     return match directory_included {
                                         IncludeResult::Included { .. } => WalkState::Continue,
                                         IncludeResult::Excluded => {

@@ -115,16 +115,13 @@ pub(crate) enum GlobFilterCheckMode {
     /// for each path during the traversal.
     TopDown,
 
-    /// A walk root checked with `--force-exclude`. We know it's a check path,
-    /// but the walk hasn't visited its ancestors to check for exclusions.
-    WalkRoot,
-
-    /// An adhoc test if a single file or directory is included.
+    /// Check the path and its ancestors for exclusions. Used outside the walk
+    /// and for walk roots with `--force-exclude`.
     ///
     /// This is more expensive than a [`Self::TopDown`] check
     /// because it may require testing every ancestor path in addition to the
-    /// path itself to ensure no ancestor path matches an exclude rule.
-    Adhoc,
+    /// path itself to ensure no ancestor is excluded.
+    WithAncestors,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
