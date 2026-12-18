@@ -12,8 +12,9 @@ use crate::place::{
 use crate::types::class::KnownClass;
 use crate::types::enums::EnumComplement;
 use crate::types::{
-    ApplyTypeMappingVisitor, InstanceProjection, LiteralValueType, PromotionKind, PromotionMode,
-    RecursiveTypeNormalizer, Type, TypeContext, TypeMapping, TypePair, TypeQualifiers, visitor,
+    ApplyTypeMappingVisitor, InstanceProjection, LiteralValueType, MaterializationKind,
+    PromotionKind, PromotionMode, RecursiveTypeNormalizer, Type, TypeContext, TypeMapping,
+    TypePair, TypeQualifiers, visitor,
 };
 use crate::{Db, FxOrderSet, Program};
 
@@ -479,6 +480,20 @@ impl<'db> UnionType<'db> {
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
     ) -> Type<'db> {
+        // A dynamic member materializes to `object`, which absorbs every other
+        // member. Match `Dynamic` directly because `is_dynamic` also includes
+        // divergent types that must retain their cycle marker.
+        if matches!(
+            type_mapping,
+            TypeMapping::Materialize(MaterializationKind::Top)
+        ) && self
+            .elements(db)
+            .iter()
+            .any(|ty| matches!(ty, Type::Dynamic(_)))
+        {
+            return Type::object();
+        }
+
         let map = |ty: &Type<'db>| ty.apply_type_mapping_impl(db, type_mapping, tcx, visitor);
         if !type_mapping.can_preserve_set_structure() {
             return self.map_leave_aliases(db, visitor.env, map);

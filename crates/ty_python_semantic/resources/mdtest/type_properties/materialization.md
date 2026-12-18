@@ -990,6 +990,15 @@ static_assert(is_equivalent_to(Top[int | str | Any], object))
 static_assert(is_equivalent_to(Bottom[int | str | Any], int | str))
 ```
 
+A dynamic member makes the top materialization `object` even when another member is recursive.
+
+```py
+type Tree = int | list[Tree]
+
+static_assert(is_equivalent_to(Top[Tree | Any], object))
+static_assert(is_equivalent_to(Top[Unknown | Tree], object))
+```
+
 Except for when the union itself is in a contravariant position, then all positions in the union
 inherit the contravariant position.
 
