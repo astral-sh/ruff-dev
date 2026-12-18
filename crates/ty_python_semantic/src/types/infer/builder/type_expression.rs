@@ -2265,10 +2265,17 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         if !self.in_string_annotation() {
                             self.infer_expression(slice, TypeContext::default());
                         }
-                        // A legacy generic class gets its type parameters from its bases.
-                        // If a base is still being inferred, the missing generic context is
-                        // provisional. Preserve the cycle marker so an early Unknown can't
-                        // widen a recursive type variable bound permanently.
+                        self.report_invalid_type_expression(
+                            subscript,
+                            format_args!(
+                                "Non-generic class `{}` cannot be specialized in a type expression",
+                                class.name(db)
+                            ),
+                        );
+                        // A legacy generic class can acquire type parameters from its bases
+                        // on a later iteration. Preserve the marker to avoid widening a
+                        // recursive bound to Unknown, but keep the diagnostic if the base
+                        // stays divergent and the class never becomes generic.
                         if let Some(class) = class.as_static()
                             && let Some(base) = class
                                 .explicit_bases(db)
@@ -2277,13 +2284,6 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         {
                             return *base;
                         }
-                        self.report_invalid_type_expression(
-                            subscript,
-                            format_args!(
-                                "Non-generic class `{}` cannot be specialized in a type expression",
-                                class.name(db)
-                            ),
-                        );
                         Type::unknown()
                     }
                 }
