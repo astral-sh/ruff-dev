@@ -29,15 +29,14 @@ enum ClassDecoratorResult<'db> {
         return_type: Type<'db>,
         deprecated_functions: Box<[OverloadLiteral<'db>]>,
     },
-    Failure {
-        return_type: Type<'db>,
-    },
+    /// The binding is known, but we still need to check the call for diagnostics.
+    Deferred { return_type: Type<'db> },
 }
 
 impl<'db> ClassDecoratorResult<'db> {
     fn return_type(&self) -> Type<'db> {
         match self {
-            Self::Success { return_type, .. } | Self::Failure { return_type } => *return_type,
+            Self::Success { return_type, .. } | Self::Deferred { return_type } => *return_type,
         }
     }
 }
@@ -389,7 +388,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     );
                     return_type
                 }
-                ClassDecoratorResult::Failure { return_type } => {
+                ClassDecoratorResult::Deferred { return_type } => {
                     self.defer_decorator_call(decorator_node, inferred_ty);
                     return_type
                 }
@@ -523,13 +522,27 @@ fn apply_class_decorator<'db>(
     decorator_ty: Type<'db>,
     decorated_ty: Type<'db>,
 ) -> ClassDecoratorResult<'db> {
+    // We only need the binding here. Validate the call when checking the defining file,
+    // so importing a class doesn't require inferring its constructor for a `Callable` bound.
+    if let Type::ClassLiteral(_) = decorated_ty
+        && let Type::Callable(callable) = decorator_ty
+        && callable.is_regular(db)
+        && callable.deprecated(db).is_none()
+        && let [signature] = callable.signatures(db).overloads.as_slice()
+        && signature.preserves_class_binding(db)
+    {
+        return ClassDecoratorResult::Deferred {
+            return_type: decorated_ty,
+        };
+    }
+
     let call_arguments = CallArguments::positional([decorated_ty]);
     match decorator_ty.try_call(db, env, &call_arguments) {
         Ok(bindings) => ClassDecoratorResult::Success {
             return_type: bindings.return_type(db, env),
             deprecated_functions: bindings.deprecated_decorator_functions(db).collect(),
         },
-        Err(error) => ClassDecoratorResult::Failure {
+        Err(error) => ClassDecoratorResult::Deferred {
             return_type: error.return_type(db, env),
         },
     }

@@ -39,7 +39,9 @@ use crate::types::relation::{
 };
 use crate::types::tuple::{Tuple, TupleType, VariableSegment};
 use crate::types::typed_dict::unpacked_typed_dict_from_kwargs_annotation;
-use crate::types::typevar::{TypeVarFreshening, TypeVarInstance, TypeVarSet, freshening_delta};
+use crate::types::typevar::{
+    TypeVarFreshening, TypeVarInstance, TypeVarKind, TypeVarSet, freshening_delta,
+};
 use crate::types::{
     ApplyTypeMappingVisitor, BindingContext, BoundTypeVarIdentity, BoundTypeVarInstance,
     CallableType, ClassLiteral, ErrorContext, ErrorContextTree, FindLegacyTypeVarsVisitor,
@@ -1152,6 +1154,36 @@ impl<'db> Signature<'db> {
     /// Returns the signature which accepts any parameters and returns an `Unknown` type.
     pub(crate) fn unknown() -> Self {
         Self::new(Parameters::unknown(), Type::unknown())
+    }
+
+    /// Whether applying this signature as a decorator preserves the class literal.
+    pub(super) fn preserves_class_binding(&self, db: &'db dyn Db) -> bool {
+        // For a generic `Callable[[T], T]`, the class is the only input to inference.
+        let Type::TypeVar(variable) = self.return_ty else {
+            return false;
+        };
+        let [parameter] = self.parameters.as_slice() else {
+            return false;
+        };
+        let Some(context) = self.generic_context else {
+            return false;
+        };
+        if !parameter.is_positional()
+            || parameter.annotated_type() != self.return_ty
+            || self.receiver_constraints().is_some()
+            || !context.variables(db).eq([variable])
+        {
+            return false;
+        }
+
+        // A constraint can widen the result. If an upper bound rejects the class, `T`
+        // takes its default. Without one, we get `Unknown` and retain the class binding.
+        let typevar = variable.typevar(db);
+        matches!(
+            typevar.kind(db),
+            TypeVarKind::LegacyTypeVar | TypeVarKind::Pep695TypeVar
+        ) && !typevar.is_constrained(db)
+            && !typevar.has_default(db)
     }
 
     /// Return the "bottom" signature, subtype of all other fully-static signatures.
