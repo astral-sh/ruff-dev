@@ -14,8 +14,7 @@ use ruff_python_ast as ast;
 use ruff_text_size::TextRange;
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
-    ImportingFile, Module, ModuleName, ResolverEnvironment, resolve_module,
-    resolve_module_for_import_from,
+    ImportingFile, Module, ModuleName, resolve_module, resolve_module_for_import_from,
 };
 use ty_python_core::definition::{
     Definition, DefinitionCategory, DefinitionKind, NestedBindingExecution,
@@ -660,16 +659,16 @@ fn resolve_definition_recursive<'db>(
         }
 
         DefinitionKind::ImportFrom(_)
-            if alias_resolution == ImportAliasResolution::ResolveAliases =>
+            if alias_resolution == ImportAliasResolution::ResolveAliases
+                && definition.program(db) == env.program(db) =>
         {
-            let resolver = env.resolver_environment(db);
-            let Some((module, name)) = from_import_target(db, definition, resolver) else {
+            let Some((module, name)) = from_import_target(db, definition) else {
                 return Vec::new();
             };
             resolve_imported_member_definitions(
                 db,
                 env,
-                ImportingFile::File(definition.file(db), resolver),
+                definition.program_file(db).as_importing_file(db),
                 *module,
                 name,
                 visited,
@@ -683,7 +682,8 @@ fn resolve_definition_recursive<'db>(
             let import_node = import_from_def.import(&module);
             let alias = import_from_def.alias(&module);
 
-            if alias.asname.is_some() {
+            if alias.asname.is_some() && alias_resolution == ImportAliasResolution::PreserveAliases
+            {
                 return vec![ResolvedDefinition::Definition(definition)];
             }
 
@@ -728,13 +728,15 @@ fn resolve_definition_recursive<'db>(
     }
 }
 
-/// Resolve just the module and original name in a `from` import. When only the
-/// imported module changes, following the import again needn't reload the importer's AST.
+/// Resolve a named `from` import in the definition's own program.
+///
+/// If only the imported module changes, we can look up the name again without
+/// reloading the importer's AST. Callers in other programs resolve the import
+/// directly so we don't need to intern a separate key for each definition and program.
 #[salsa::tracked(returns(as_ref), heap_size = ruff_memory_usage::heap_size)]
 fn from_import_target<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
-    resolver: ResolverEnvironment<'db>,
 ) -> Option<(Module<'db>, ast::name::Name)> {
     let DefinitionKind::ImportFrom(import) = definition.kind(db) else {
         return None;
@@ -742,7 +744,7 @@ fn from_import_target<'db>(
     let parsed = parsed_module(db, definition.python_file(db)).load(db);
     let module = resolve_module_for_import_from(
         db,
-        ImportingFile::File(definition.file(db), resolver),
+        definition.program_file(db).as_importing_file(db),
         import.import(&parsed),
     )?;
     Some((module, import.alias(&parsed).name.id.clone()))
