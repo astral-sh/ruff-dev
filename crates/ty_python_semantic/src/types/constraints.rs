@@ -4768,7 +4768,6 @@ impl<'db> SolutionCache<'db> {
 
 /// Each walk has its own traversal limits. All walks in a solve share the bounds cache,
 /// including checks in other builders and checks made when selecting a solution for each path.
-#[derive(Clone)]
 struct SolutionContext<'a, 'db> {
     limits: SolutionLimits<'a>,
     cache: &'a SolutionCache<'db>,
@@ -4808,13 +4807,11 @@ impl<'a, 'db> SolutionContext<'a, 'db> {
     }
 }
 
-#[derive(Clone)]
 struct SolutionLimits<'a> {
     traversal: Option<BoundedSolutionLimits>,
     construction: &'a ConstructionBudget,
 }
 
-#[derive(Clone)]
 struct BoundedSolutionLimits {
     remaining_paths: usize,
     remaining_visits: usize,
@@ -4900,28 +4897,17 @@ impl<'db> CandidateSolutions<'db> {
             return Ok(path_bounds);
         }
 
-        let mut omit_pivots = true;
-        loop {
-            let source_orders = source_orders
-                .take()
-                .unwrap_or_else(|| storage.calculate_source_orders(source_order));
-            let (walker, mut path) = SolutionWalker::for_node(
-                db,
-                env,
-                storage,
-                source_orders,
-                inferable,
-                context.clone(),
-                node,
-            );
-            if omit_pivots {
-                path.omit_redundant_pivots();
-            }
-            let mut walker = walker
-                .with_unspecialized_type_var_policy(unspecialized_type_var_policy)
-                .with_search(search);
-            let node_support = storage.node_support(node).cloned();
-            let result = walker.visit_node(
+        let source_orders =
+            source_orders.unwrap_or_else(|| storage.calculate_source_orders(source_order));
+        let (walker, mut path) =
+            SolutionWalker::for_node(db, env, storage, source_orders, inferable, context, node);
+        path.defer_concrete_pivots();
+        let mut walker = walker
+            .with_unspecialized_type_var_policy(unspecialized_type_var_policy)
+            .with_search(search);
+        let node_support = storage.node_support(node).cloned();
+        walker
+            .visit_node(
                 db,
                 env,
                 storage,
@@ -4929,17 +4915,9 @@ impl<'db> CandidateSolutions<'db> {
                 node_support.as_ref(),
                 Polarity::Positive,
                 node,
-            );
-
-            // A negative atom such as ¬(S ≤ T) may contradict a relation through a
-            // concrete pivot. This can happen even in a diagram implied by two positive
-            // bounds. Repeat with full derivation if we already omitted such a relation.
-            if !path.must_retry_with_pivots() {
-                result.continue_ok()?;
-                return Ok(walker.finish());
-            }
-            omit_pivots = false;
-        }
+            )
+            .continue_ok()?;
+        Ok(walker.finish())
     }
 
     /// Solves a constraint set when it represents a _simple conjunction_: it can be expressed as a

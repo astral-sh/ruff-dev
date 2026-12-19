@@ -462,10 +462,30 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             path,
             validations,
             &|this, storage, path| {
-                if this.found_satisfied_path(db, env, storage, path)? {
-                    satisfied.set(true);
-                }
-                ControlFlow::Continue(())
+                let Some(diagrams) = continue_if_ok(path.propagate_deferred_pivots(
+                    db,
+                    env,
+                    storage,
+                    this.inferable,
+                    this.unspecialized_type_var_policy,
+                    this.context.limits.construction,
+                ))?
+                else {
+                    return ControlFlow::Continue(());
+                };
+                this.visit_implied_diagrams(
+                    db,
+                    env,
+                    storage,
+                    path,
+                    diagrams,
+                    &|this, storage, path| {
+                        if this.found_satisfied_path(db, env, storage, path)? {
+                            satisfied.set(true);
+                        }
+                        ControlFlow::Continue(())
+                    },
+                )
             },
         )
         .map_break(Break::expect_limits)?;
@@ -752,12 +772,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             return ControlFlow::Continue(());
         }
 
-        // Implied diagrams supply derived bounds, and their child IDs belong
-        // to a separate arena. Only input edges can provide pivot evidence.
-        if derived_fuel.is_none() {
-            path.push_input(assignment, child);
-        }
-        let result = self.visit_assignment(
+        self.visit_assignment(
             db,
             env,
             storage,
@@ -765,11 +780,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             assignment,
             derived_fuel,
             &|this, storage, path| process_node(this, storage, path, polarity, child),
-        );
-        if derived_fuel.is_none() {
-            path.pop_input();
-        }
-        result
+        )
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1945,9 +1956,11 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         // Visit the constraints in source order so that we construct any unions or intersections
         // in our type mappings in a stable order.
         let typevars = path.ordered_constraints(&self.source_orders);
+        // Order paths by their inputs. Propagation can produce several consequences from
+        // one input, and substitution can replace an input entirely.
         let source_orders = typevars
             .iter()
-            .map(|(_, source_order, _)| *source_order)
+            .filter_map(|&(_, order, is_original)| is_original.then_some(order))
             .collect();
 
         // Then collect the combined lower and upper bounds for each typevar.
@@ -1956,6 +1969,10 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
 
         let mut dependencies = Vec::new();
         for (id, _, is_original) in typevars {
+            // A substituted input still orders the path, but its replacement supplies the bound.
+            if path.constraint_is_substituted(id) {
+                continue;
+            }
             let constraint = storage.atomic_constraint_data(id);
             let subjects = self.candidate_subjects.entry(id).or_insert_with(|| {
                 constraint.candidate_subjects(
