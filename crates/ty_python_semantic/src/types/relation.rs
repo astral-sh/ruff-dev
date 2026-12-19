@@ -4794,7 +4794,7 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                     };
                     protocol
                         .interface(db)
-                        .members(db)
+                        .members_for_disjointness(db, env, other)
                         .when_any(db, self.constraints, |member| {
                             if let Some(context) = self.report_context() {
                                 context.take();

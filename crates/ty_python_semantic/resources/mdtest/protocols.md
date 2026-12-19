@@ -8478,6 +8478,45 @@ class Nominal:
 static_assert(not is_disjoint_from(Proto, Nominal))
 ```
 
+### Disjoint method returns through a recursive protocol
+
+`Series.__add__` returns `Self`, but `Array.__add__` returns `int`. An `int` cannot be a
+`Series` because its `__gt__` returns `bool`, whose `bit_length` returns `int` instead of
+the `str` required by `Node`. The overlapping return types of `all` do not change this.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from __future__ import annotations
+
+from typing import Protocol, Self
+
+class Node(Protocol):
+    def __add__(self, x: int) -> Series: ...
+    def bit_length(self) -> str: ...
+
+class Series(Protocol):
+    def __add__(self, x: Self) -> Self: ...
+    def __gt__(self, x: int) -> Node: ...
+    def all(self) -> bool: ...
+
+class Array[T]:
+    data: T
+
+    def __add__(self, x: int) -> int:
+        return 1
+
+    def all(self) -> Node | int:
+        return 1
+
+def check(series: Series):
+    if isinstance(series, Array):
+        reveal_type(series)  # revealed: Never
+```
+
 ### Regression test: recursive protocol through `dict.items()`
 
 ```py
