@@ -12,7 +12,6 @@ use smallvec::SmallVec;
 
 use ruff_index::{IndexVec, newtype_index};
 
-use crate::types::Type;
 use crate::types::constraints::sequents::{
     CachedDiagram, CachedSequent, GroupedSequents, Sequent, SequentGroup, SequentMap,
 };
@@ -25,6 +24,7 @@ use crate::types::constraints::{
     NodeId, PathVisitor, ProjectionError, SourceOrderId, TypeVarId,
 };
 use crate::types::typevar::TypeVarSet;
+use crate::types::{BoundTypeVarInstance, Type, UnionType};
 use crate::{Db, FxIndexMap, FxIndexSet, ProgramEnvironment};
 
 /// The position of an assignment in insertion order.
@@ -115,6 +115,9 @@ pub(crate) struct PathAssignments<'db> {
     /// letting us create them lazily.)
     discovered: FxIndexMap<AtomicConstraintId, bool>,
 
+    /// Orders of union upper bounds used during this walk.
+    upper_unions: Option<Box<UpperUnions<'db>>>,
+
     /// Consequents grouped by the discovery call that introduced their sequents.
     single_replay_consequents: FxHashMap<AtomicConstraintId, Vec<AtomicConstraintId>>,
     pair_replay_consequents:
@@ -132,6 +135,34 @@ pub(crate) struct PathAssignments<'db> {
     /// the most additional progress (more remaining fuel for this derivation chain, less overall
     /// fuel consumed).
     new_assignments: FxIndexMap<Assignment<AtomicConstraintId>, AssignmentFuel>,
+}
+
+/// Substitution can derive both `T ≤ A | B` and `T ≤ B | A`. Discovering both
+/// pairs each permutation with every other constraint. Reuse the first ordering
+/// for each variable and multiset of union elements.
+#[derive(Debug, Default)]
+struct UpperUnions<'db> {
+    elements: FxIndexSet<Type<'db>>,
+    orders: FxHashMap<(BoundTypeVarInstance<'db>, SmallVec<[usize; 4]>), Option<UnionType<'db>>>,
+}
+
+impl<'db> UpperUnions<'db> {
+    fn order(
+        &mut self,
+        db: &'db dyn Db,
+        typevar: BoundTypeVarInstance<'db>,
+        union: UnionType<'db>,
+    ) -> &mut Option<UnionType<'db>> {
+        let mut elements: SmallVec<[usize; 4]> = union
+            .elements(db)
+            .iter()
+            .map(|element| self.elements.insert_full(*element).0)
+            .collect();
+        elements.sort_unstable();
+        self.orders
+            .entry((typevar, elements))
+            .or_insert(Some(union))
+    }
 }
 
 /// New facts from assuming an edge. These ranges remain valid until we backtrack.
@@ -247,6 +278,7 @@ impl Default for PathAssignments<'_> {
             fuel_undo: Vec::default(),
             remaining_overall_fuel: OVERALL_FUEL_BUDGET,
             discovered: FxIndexMap::default(),
+            upper_unions: None,
             single_replay_consequents: FxHashMap::default(),
             pair_replay_consequents: FxHashMap::default(),
             independent_typevars: FxHashSet::default(),
@@ -778,6 +810,50 @@ impl<'db> PathAssignments<'db> {
         Some(self.assignments[index.as_usize()].1)
     }
 
+    /// Only change the spelling of a union obtained by substituting one upper
+    /// bound into another. Projection must replay conclusions in source order.
+    fn pair_conclusion(
+        &mut self,
+        db: &'db dyn Db,
+        storage: &ConstraintSetStorage<'db>,
+        left: AtomicConstraintId,
+        right: AtomicConstraintId,
+        mut conclusion: AtomicConstraint<'db>,
+    ) -> AtomicConstraint<'db> {
+        if self.projected_diagrams.is_none()
+            && let ConcreteUpper(upper) = &mut conclusion
+            && let Type::Union(union) = upper.bound
+            && !union.recursively_defined(db).is_yes()
+            && let (ConcreteUpper(a), ConcreteUpper(b)) = (
+                storage.atomic_constraint_data(left),
+                storage.atomic_constraint_data(right),
+            )
+            && !a.typevar.is_same_typevar_as(db, b.typevar)
+        {
+            let orders = self.upper_unions.get_or_insert_with(|| {
+                let mut orders = Box::<UpperUnions>::default();
+                // A conclusion must still match an existing atom, even on a negative
+                // edge or with different provenance. Leave ambiguous orders alone.
+                for &id in self.discovered.keys() {
+                    if let ConcreteUpper(input) = storage.atomic_constraint_data(id)
+                        && let Type::Union(original) = input.bound
+                        && !original.recursively_defined(db).is_yes()
+                    {
+                        let order = orders.order(db, input.typevar, original);
+                        if *order != Some(original) {
+                            *order = None;
+                        }
+                    }
+                }
+                orders
+            });
+            if let Some(order) = *orders.order(db, upper.typevar, union) {
+                upper.bound = Type::Union(order);
+            }
+        }
+        conclusion
+    }
+
     fn add_sequents(
         &mut self,
         db: &'db dyn Db,
@@ -847,9 +923,11 @@ impl<'db> PathAssignments<'db> {
                     } => {
                         let ante1 = storage.intern_atomic_constraint(db, env, ante1.constraint(db));
                         let ante2 = storage.intern_atomic_constraint(db, env, ante2.constraint(db));
-                        let post = storage.intern_atomic_constraint(db, env, post.constraint(db));
                         add_antecedent(storage, ante1.when_true());
                         add_antecedent(storage, ante2.when_true());
+                        let conclusion =
+                            path.pair_conclusion(db, storage, ante1, ante2, post.constraint(db));
+                        let post = storage.intern_atomic_constraint(db, env, conclusion);
                         let (ante1_depth, _) =
                             storage.cached_constraint_bound_depth(db, env, ante1);
                         let (ante2_depth, _) =
