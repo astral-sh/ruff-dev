@@ -224,9 +224,10 @@ impl Project {
             program_settings,
             settings_diagnostics,
         )
+        // Most edits leave `file_set` unchanged. Keeping it at medium durability lets Salsa
+        // skip deep verification in watch mode even for queries that check project membership.
         .durability(Durability::MEDIUM)
         .open_fileset_durability(Durability::LOW)
-        .file_set_durability(Durability::LOW)
         .new(db)
     }
 
