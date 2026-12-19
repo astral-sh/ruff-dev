@@ -1,3 +1,5 @@
+mod single_file;
+
 use std::cmp::Reverse;
 use std::panic::AssertUnwindSafe;
 
@@ -15,7 +17,11 @@ use crate::{Db, catch, should_check_semantics};
 /// for a file to be eligible for prefetching.
 const MIN_INNER_SCOPES: usize = 4;
 
-pub(super) fn prefetch_scopes(db: &dyn Db, file: ProgramFile<'_>) -> Result<(), Diagnostic> {
+pub(super) fn prefetch_scopes(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    single_file: bool,
+) -> Result<(), Diagnostic> {
     if rayon::current_num_threads() == 1 {
         return Ok(());
     }
@@ -34,7 +40,11 @@ pub(super) fn prefetch_scopes(db: &dyn Db, file: ProgramFile<'_>) -> Result<(), 
 
         // Only perform prefetching if we have a sufficient number of scopes within the module.
         if index.independent_scopes().nth(MIN_INNER_SCOPES).is_some() {
-            prefetch_root(db, source, index, FileScopeId::global())?;
+            if single_file {
+                single_file::prefetch_module(db, file, index)?;
+            } else {
+                prefetch_root(db, source, index, FileScopeId::global(), None)?;
+            }
         }
 
         index.set_prefetching_completed();
@@ -44,22 +54,32 @@ pub(super) fn prefetch_scopes(db: &dyn Db, file: ProgramFile<'_>) -> Result<(), 
     catch(db, source, AssertUnwindSafe(prefetch))?
 }
 
+fn sorted_children(index: &SemanticIndex<'_>, root: FileScopeId) -> Vec<(usize, FileScopeId)> {
+    let mut children: Vec<_> = index
+        .independent_child_scopes(root)
+        .map(|id| {
+            let places = index.place_table(id);
+            (places.symbols().len() + places.members().len(), id)
+        })
+        .collect();
+    // Start with the scopes that reference the most symbols and members.
+    children.sort_by_key(|(size, _)| Reverse(*size));
+    children
+}
+
 fn prefetch_root(
     db: &dyn Db,
     file: File,
     index: &SemanticIndex<'_>,
     mut root: FileScopeId,
+    mut remaining_children: Option<Vec<(usize, FileScopeId)>>,
 ) -> Result<(), Diagnostic> {
-    let mut children = loop {
+    let children = loop {
         infer_complete_scope_types(db, index.scope_id(root));
 
-        let children: Vec<_> = index
-            .independent_child_scopes(root)
-            .map(|id| {
-                let places = index.place_table(id);
-                (places.symbols().len() + places.members().len(), id)
-            })
-            .collect();
+        let children = remaining_children
+            .take()
+            .unwrap_or_else(|| sorted_children(index, root));
 
         match children.as_slice() {
             [] => return Ok(()),
@@ -69,21 +89,11 @@ fn prefetch_root(
         }
     };
 
-    // We estimate the "complexity" of a scope based on the number of symbols and members
-    // it references, allowing us to prioritize more complex scopes during scheduling.
-    children.sort_by_key(|(size, _)| Reverse(*size));
-
-    // Prefetching child scopes recursively after the parent has completed.
-    //
-    // TODO: In principle, we should be able to schedule any independent scopes in the file in
-    // parallel. However, inferring a child scope before its parent can lead to more complex
-    // inference cycles, and, in some cases, prevent inference from converging. Note that a child
-    // may run before its parent anyways due to user input from the LSP, however, we remain more
-    // conservative here to avoid pathological cycles arising from the default scheduling behavior,
-    // though sacrificing performance by doing so.
+    // Inferring an arbitrary child before its parent can introduce cycles that
+    // fail to converge. Keep the parent-first order throughout each subtree.
     parallel::schedule_in_order(children)
         .map_with_db(db, |db, (_, child)| {
-            let prefetch = || prefetch_root(db, file, index, child);
+            let prefetch = || prefetch_root(db, file, index, child, None);
             catch(db, file, AssertUnwindSafe(prefetch))?
         })
         .collect()
