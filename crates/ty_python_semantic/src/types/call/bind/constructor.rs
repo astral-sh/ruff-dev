@@ -206,6 +206,30 @@ impl<'db> ConstructorBinding<'db> {
         env: &ProgramEnvironment<'db>,
         arguments: &CallArguments<'_, 'db>,
     ) {
+        // A direct `Self` return from `__new__` means the constructed instance.
+        // Wait until the caller has set that instance and freshened its type variables
+        // before checking whether we still need to infer `Self` from the receiver.
+        if self.context().kind() == ConstructorCallableKind::New {
+            for overload in &mut self.entry.overloads {
+                if !matches!(overload.signature.return_ty, Type::TypeVar(var) if var.typevar(db).is_self(db))
+                    || !overload
+                        .signature
+                        .has_implicit_positional_receiver_annotation()
+                {
+                    continue;
+                }
+                let instance = overload.unspecialized_return_type(db);
+                if let Type::NominalInstance(_) = instance
+                    && let Some(signature) = overload
+                        .signature
+                        .clone()
+                        .with_return_type(instance)
+                        .bind_unused_self(db, env, instance)
+                {
+                    overload.signature = signature;
+                }
+            }
+        }
         self.entry.match_parameters(db, env, arguments);
 
         // We don't know at this point whether we'll need to check downstream constructors or not

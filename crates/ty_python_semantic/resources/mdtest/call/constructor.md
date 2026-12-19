@@ -1032,6 +1032,35 @@ class Tracer:
         Span("x", on_finish=[self._on_span_finish])
 ```
 
+#### Direct `Self` returns and generic constructor arguments
+
+The class determines `Self`, but the other arguments still determine its type parameters.
+An inherited constructor must respect the subclass's specialization.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from types import MappingProxyType
+from typing import Self, assert_type
+
+def wrap[K, V](values: dict[K, V]) -> None:
+    assert_type(MappingProxyType(values), MappingProxyType[K, V])
+
+class Record[T]:
+    def __new__(cls, value: T) -> Self:
+        return object.__new__(cls)
+
+class Number(Record[int]): ...
+
+def check(value: str) -> None:
+    assert_type(Record(value), Record[str])
+    assert_type(Number(1), Number)
+    Number(value)  # error: [invalid-argument-type]
+```
+
 ### `__new__` returning a specific class affects subclasses
 
 When `__new__` returns a specific class (e.g., `-> Foo`), this is an instance type for `Foo` itself,
