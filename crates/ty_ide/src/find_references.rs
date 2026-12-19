@@ -1521,6 +1521,40 @@ instance = ExampleClass(old_name="test")
     }
 
     #[test]
+    fn multi_file_keyword_argument_spellings() {
+        // Keep each spelling in its own file so each must pass the source prefilter.
+        let test = CursorTest::builder()
+            .source("api.py", "def f(<CURSOR>key: int): ...")
+            .source("normalized.py", "from api import f\nf(ｋey=1)")
+            .source("multiline.py", "from api import f\nf(key  # comment\n  =2)")
+            .source("parenthesized.py", "from api import f\nf((key) = 3)")
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 4 references
+         --> api.py:1:7
+          |
+        1 | def f(key: int): ...
+          |       ---
+          |
+         ::: multiline.py:2:3
+          |
+        2 | f(key  # comment
+          |   ---
+          |
+         ::: normalized.py:2:3
+          |
+        2 | f(ｋey=1)
+          |   ----
+          |
+         ::: parenthesized.py:2:4
+          |
+        2 | f((key) = 3)
+          |    ---
+        ");
+    }
+
+    #[test]
     fn references_keyword_argument_typeddict_field() {
         let test = cursor_test(
             "
