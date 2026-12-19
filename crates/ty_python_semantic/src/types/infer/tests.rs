@@ -2155,7 +2155,7 @@ fn unrelated_edit_preserves_inherited_constructor_queries() -> anyhow::Result<()
         ",
     )?;
 
-    let query = "ClassType < 'db >::into_callable_with_receiver_";
+    let query = "ClassType < 'db >::constructor_callable_";
     db.clear_salsa_events();
     assert_file_diagnostics(&db, main, &[]);
     let events = db.take_salsa_events();

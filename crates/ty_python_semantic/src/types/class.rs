@@ -31,7 +31,7 @@ use crate::place::{
     place_by_id, place_from_declarations,
 };
 use crate::reachability::{DeclarationsIteratorExtension, ReachabilityConstraintsExtension};
-use crate::types::callable::{CallableTypeKind, UpcastPolicy};
+use crate::types::callable::CallableTypeKind;
 use crate::types::constraints::projection::ProjectionError;
 use crate::types::constraints::{
     ConstraintSet, ConstraintSetBuilder, IteratorConstraintsExtension,
@@ -901,6 +901,14 @@ impl<'db> ClassLiteral<'db> {
             || ClassType::NonGeneric(self),
             |class| class.identity_specialization(db),
         )
+    }
+
+    /// Returns the constructor for an assignment to `Callable[..., R]`.
+    /// This can omit initializer parameter annotations. Use the full signature for
+    /// calls and for diagnostics that display the constructor.
+    pub(super) fn into_callable_for_gradual_target(self, db: &'db dyn Db) -> CallableTypes<'db> {
+        let class = self.identity_specialization(db);
+        class.constructor_callable(db, Type::from(class), true)
     }
 
     /// Returns the generic context if this is a generic class.
@@ -2310,12 +2318,8 @@ impl<'db> ClassType<'db> {
 
     /// Return a callable type (or union of callable types) that represents the callable
     /// constructor signature of this class.
-    pub(super) fn into_callable(self, db: &'db dyn Db, policy: UpcastPolicy) -> CallableTypes<'db> {
-        self.into_callable_with_receiver(
-            db,
-            Type::from(self),
-            policy == UpcastPolicy::GradualParameters,
-        )
+    pub(super) fn into_callable(self, db: &'db dyn Db) -> CallableTypes<'db> {
+        self.into_callable_with_receiver(db, Type::from(self))
     }
 
     /// Infer this class's constructor using the actual class-object receiver.
@@ -2323,12 +2327,20 @@ impl<'db> ClassType<'db> {
     /// A materialized protocol uses its class origin for constructor lookup, but `Self` must be
     /// bound to the materialized receiver. Keeping lookup and receiver separate preserves both
     /// instance-returning constructors and constructors that explicitly return another type.
+    pub(super) fn into_callable_with_receiver(
+        self,
+        db: &'db dyn Db,
+        receiver: Type<'db>,
+    ) -> CallableTypes<'db> {
+        self.constructor_callable(db, receiver, false)
+    }
+
     #[salsa::tracked(
         returns(clone),
         cycle_initial=|db, _, _, _, _, _| CallableTypes::one(CallableType::bottom(db)),
         heap_size=ruff_memory_usage::heap_size
     )]
-    pub(super) fn into_callable_with_receiver(
+    fn constructor_callable(
         self,
         db: &'db dyn Db,
         receiver: Type<'db>,
