@@ -667,6 +667,10 @@ def concrete_pivot[T, U]():
     # If [T ≤ int ∧ int ≤ U], then [T ≤ U] must be true as well.
     constraints = ConstraintSet.upper_bound(T, int) & ConstraintSet.lower_bound(int, U)
     static_assert(constraints.implies_subtype_of(T, U))
+
+    # The same implication must rule out candidate solutions when T ≤ U is negated.
+    impossible = constraints & ~ConstraintSet.upper_bound(T, U)
+    reveal_type(impossible.solutions_for(T, inferable=tuple[T, U]))  # revealed: None
 ```
 
 ### Transitivity cannot propagate across non-fully-static concrete types
