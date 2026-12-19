@@ -35,7 +35,7 @@ pub struct UnionType<'db> {
 
 // For wide unions, memoizing whole inputs and indexing members in the builder
 // can avoid a quadratic number of pairwise comparisons.
-const WIDE_UNION: usize = 8;
+pub(super) const WIDE_UNION: usize = 8;
 
 #[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
 struct OrderedUnionInput<'db> {
