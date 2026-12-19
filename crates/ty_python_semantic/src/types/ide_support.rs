@@ -2001,10 +2001,10 @@ fn direct_subtypes<'db>(
         let program_file = ProgramFile::new(db, file, env.program(db));
         let file_env = ProgramEnvironment::from_file(program_file);
 
-        // Subtype searches can scan many modules, so release closed files' ASTs as we go. Keep the
-        // guard through class search and range collection, which can also load this file's AST.
+        // Cached classes and bases can rule out a file without reloading its AST.
+        // If we do load it (e.g. to get a subtype's range), clear it for closed files.
         let _ast_guard =
-            parsed_module(db, program_file.python_file(db)).load_then_clear_on_drop(db);
+            parsed_module(db, program_file.python_file(db)).clear_on_drop_if_closed(db);
         for &class_ty in reachable_class_literals_in_file(db, program_file) {
             let bases = class_ty.explicit_bases(db);
             let is_subtype = if target_is_object
