@@ -115,6 +115,12 @@ API_BASE_URL = 'https://api.example.com'
           | ^^^^^^^^^^^^
         info: Constant API_BASE_URL
         ");
+
+        // The long s folds to an ASCII s.
+        assert_eq!(
+            test.workspace_symbols("apibaſe"),
+            test.workspace_symbols("apibase")
+        );
     }
 
     #[test]
