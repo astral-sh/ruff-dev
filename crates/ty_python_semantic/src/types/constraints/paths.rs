@@ -147,24 +147,6 @@ struct UpperUnions<'db> {
 }
 
 impl<'db> UpperUnions<'db> {
-    /// A conclusion must still match an existing atom, even on a negative edge
-    /// or with different provenance. Leave conflicting input orders alone.
-    fn new(db: &'db dyn Db, inputs: impl Iterator<Item = AtomicConstraint<'db>>) -> Self {
-        let mut orders = Self::default();
-        for input in inputs {
-            if let ConcreteUpper(input) = input
-                && let Type::Union(union) = input.bound
-                && !union.recursively_defined(db).is_yes()
-            {
-                let order = orders.order(db, input.typevar, union);
-                if *order != Some(union) {
-                    *order = None;
-                }
-            }
-        }
-        orders
-    }
-
     fn order(
         &mut self,
         db: &'db dyn Db,
@@ -828,29 +810,42 @@ impl<'db> PathAssignments<'db> {
         Some(self.assignments[index.as_usize()].1)
     }
 
-    /// Reuse the order of an upper bound after substituting into its union.
-    /// Leave projection alone since it must replay conclusions in source order.
+    /// Only change the spelling of a union obtained by substituting one upper
+    /// bound into another. Projection must replay conclusions in source order.
     fn pair_conclusion(
         &mut self,
         db: &'db dyn Db,
         storage: &ConstraintSetStorage<'db>,
-        antecedent: AtomicConstraintId,
+        left: AtomicConstraintId,
+        right: AtomicConstraintId,
         mut conclusion: AtomicConstraint<'db>,
     ) -> AtomicConstraint<'db> {
         if self.projected_diagrams.is_none()
             && let ConcreteUpper(upper) = &mut conclusion
             && let Type::Union(union) = upper.bound
             && !union.recursively_defined(db).is_yes()
-            && let ConcreteUpper(original) = storage.atomic_constraint_data(antecedent)
-            && original.typevar == upper.typevar
-            && original.bound.is_union()
+            && let (ConcreteUpper(a), ConcreteUpper(b)) = (
+                storage.atomic_constraint_data(left),
+                storage.atomic_constraint_data(right),
+            )
+            && !a.typevar.is_same_typevar_as(db, b.typevar)
         {
             let orders = self.upper_unions.get_or_insert_with(|| {
-                let inputs = self
-                    .discovered
-                    .keys()
-                    .map(|&id| storage.atomic_constraint_data(id));
-                Box::new(UpperUnions::new(db, inputs))
+                let mut orders = Box::<UpperUnions>::default();
+                // A conclusion must still match an existing atom, even on a negative
+                // edge or with different provenance. Leave ambiguous orders alone.
+                for &id in self.discovered.keys() {
+                    if let ConcreteUpper(input) = storage.atomic_constraint_data(id)
+                        && let Type::Union(original) = input.bound
+                        && !original.recursively_defined(db).is_yes()
+                    {
+                        let order = orders.order(db, input.typevar, original);
+                        if *order != Some(original) {
+                            *order = None;
+                        }
+                    }
+                }
+                orders
             });
             if let Some(order) = *orders.order(db, upper.typevar, union) {
                 upper.bound = Type::Union(order);
@@ -931,7 +926,7 @@ impl<'db> PathAssignments<'db> {
                         add_antecedent(storage, ante1.when_true());
                         add_antecedent(storage, ante2.when_true());
                         let conclusion =
-                            path.pair_conclusion(db, storage, ante1, post.constraint(db));
+                            path.pair_conclusion(db, storage, ante1, ante2, post.constraint(db));
                         let post = storage.intern_atomic_constraint(db, env, conclusion);
                         let (ante1_depth, _) =
                             storage.cached_constraint_bound_depth(db, env, ante1);
