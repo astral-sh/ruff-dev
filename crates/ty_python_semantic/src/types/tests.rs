@@ -414,6 +414,13 @@ fn unions_treat_materialized_divergent_markers_as_object_or_never() {
     let top_div = div.top_materialization(db, &env);
     let bottom_div = div.bottom_materialization(db, &env);
 
+    // Dropping `Never` must preserve a bottom marker and still normalize a lone top marker.
+    let mut inputs = [Type::Never; 8];
+    inputs[0] = bottom_div;
+    assert_eq!(UnionType::from_elements(db, &env, inputs), bottom_div);
+    inputs[0] = top_div;
+    assert_eq!(UnionType::from_elements(db, &env, inputs), Type::object());
+
     assert!(UnionType::from_elements(db, &env, [other, top_div]).is_object());
     assert_eq!(
         UnionType::from_elements(db, &env, [bottom_div, other]),
