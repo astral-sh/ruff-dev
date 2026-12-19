@@ -752,7 +752,12 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             return ControlFlow::Continue(());
         }
 
-        self.visit_assignment(
+        // Implied diagrams supply derived bounds, and their child IDs belong
+        // to a separate arena. Only input edges can provide pivot evidence.
+        if derived_fuel.is_none() {
+            path.push_input(assignment, child);
+        }
+        let result = self.visit_assignment(
             db,
             env,
             storage,
@@ -760,7 +765,11 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             assignment,
             derived_fuel,
             &|this, storage, path| process_node(this, storage, path, polarity, child),
-        )
+        );
+        if derived_fuel.is_none() {
+            path.pop_input();
+        }
+        result
     }
 
     #[expect(clippy::too_many_arguments)]

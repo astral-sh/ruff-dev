@@ -114,6 +114,45 @@ def choices[V: (int, bytes), T: (bytes, int, str), U: (int, str, None)]() -> Non
     reveal_type((rejected | linked).solutions(inferable=tuple[T, U, V]))
 ```
 
+## An impossible alternative cannot supply inference evidence
+
+The viable path requires `int ≤ T ≤ SupportsAdd[S, int]`. Comparing `int.__add__` with the protocol
+lets us derive `S ≤ int`. Only the rejected path supplies that bound directly. Adding it in either
+order should leave the solution for the viable path unchanged.
+
+```py
+from _typeshed import SupportsAdd
+from ty_extensions._internal import ConstraintSet
+
+def check[S, T]() -> None:
+    viable = ConstraintSet.range(int, T, SupportsAdd[S, int])
+    rejected = ConstraintSet.range(str, S, int)
+
+    reveal_type(rejected.solutions(inferable=tuple[S, T]))  # revealed: None
+    # revealed: tuple[Solution[T=int | S@check, S=int & T@check & SupportsAdd[S@check, int]]]
+    reveal_type(viable.solutions(inferable=tuple[S, T]))
+    # revealed: tuple[Solution[T=int | S@check, S=int & T@check & SupportsAdd[S@check, int]]]
+    reveal_type((viable | rejected).solutions(inferable=tuple[S, T]))
+    # revealed: tuple[Solution[T=int | S@check, S=int & T@check & SupportsAdd[S@check, int]]]
+    reveal_type((rejected | viable).solutions(inferable=tuple[S, T]))
+```
+
+If the input also supplies `S ≤ int` directly, we can infer `T = int`. We might derive the bound
+before deciding between the alternatives, so the result must be the same on either side of the
+conjunction.
+
+```py
+def direct_bound[S, T]() -> None:
+    viable = ConstraintSet.range(int, T, SupportsAdd[S, int])
+    direct = ConstraintSet.upper_bound(S, int)
+    rejected = ConstraintSet.range(str, S, bytes)
+
+    # revealed: tuple[Solution[T=int]]
+    reveal_type((viable & (direct | rejected)).solutions_for(T, inferable=tuple[S, T]))
+    # revealed: tuple[Solution[T=int]]
+    reveal_type(((direct | rejected) & viable).solutions_for(T, inferable=tuple[S, T]))
+```
+
 ## Nested transitive constraints and an unrelated alternative
 
 In `((T ≤ list[U]) ∧ (U ≤ int) ∧ (list[int] ≤ T)) | (bytes ≤ V)`, the two sides of the union are

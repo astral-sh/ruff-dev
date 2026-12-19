@@ -207,6 +207,31 @@ dynamic: Any = []
 reveal_type(map(operator.add, ints, dynamic))  # revealed: map[Unknown]
 ```
 
+Adding an overload for repeating a string must leave the result unchanged. The first iterable
+contains integers, so the last overload cannot match. Its second parameter gives us no evidence that
+the elements of `dynamic` are integers.
+
+```py
+from _typeshed import SupportsAdd, SupportsRAdd
+from typing import TypeVar, overload
+
+T = TypeVar("T")
+R = TypeVar("R")
+
+@overload
+def add_or_repeat(x: SupportsAdd[T, R], y: T, /) -> R: ...
+@overload
+def add_or_repeat(x: T, y: SupportsRAdd[T, R], /) -> R: ...
+@overload
+def add_or_repeat(x: str, y: int, /) -> str: ...
+def add_or_repeat(x: Any, y: Any, /) -> Any:
+    if isinstance(x, str) and isinstance(y, int):
+        return x * y
+    return x + y
+
+reveal_type(map(add_or_repeat, ints, dynamic))  # revealed: map[Unknown]
+```
+
 ## Generic overloaded callable constraints in constructors
 
 An overloaded callback can have a type variable of its own. An overload rejected by the constructor

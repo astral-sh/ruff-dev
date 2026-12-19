@@ -24,7 +24,7 @@ use crate::types::constraints::{
     ALWAYS_FALSE, Assignment, AtomicConstraintId, ConstraintSetStorage, ConstructionBudget, Node,
     NodeId, PathVisitor, ProjectionError, SourceOrderId, TypeVarId,
 };
-use crate::types::typevar::{BoundTypeVarInstance, TypeVarSet};
+use crate::types::typevar::TypeVarSet;
 use crate::{Db, FxIndexMap, FxIndexSet, ProgramEnvironment};
 
 /// The position of an assignment in insertion order.
@@ -124,12 +124,11 @@ pub(crate) struct PathAssignments<'db> {
     /// discovery.
     independent_typevars: FxHashSet<TypeVarId>,
 
-    /// A candidate walk may omit redundant typevar relations until it sees a negative atom.
-    /// Like the sequent map, this state is shared across paths and survives backtracking.
+    /// Candidate inference may omit redundant relations until it encounters a negative atom.
     concrete_pivots: ConcretePivots<'db>,
 
     /// Derived assignments that have been queued up to be added to the current path.
-    assignment_queue: VecDeque<(Assignment<AtomicConstraintId>, AssignmentFuel)>,
+    assignment_queue: VecDeque<QueuedAssignment>,
 
     /// The next chunk of derived assignments that have been queued up to add to the current path.
     /// If we derive the same assignment multiple times, we keep the derivation that lets us make
@@ -146,6 +145,7 @@ pub(super) struct PathExtension {
 
 /// Branch-local state restored after visiting an edge.
 pub(super) struct PathSnapshot {
+    pending_pivots: usize,
     active_diagrams: usize,
     assignments: usize,
     assignments_ignoring_provenance: usize,
@@ -159,11 +159,59 @@ pub(super) struct PathSnapshot {
 enum ConcretePivots<'db> {
     Required,
     Inference {
-        inputs: usize,
-        evidence: Option<FxHashSet<(BoundTypeVarInstance<'db>, Type<'db>)>>,
+        // Edges in the input diagram on the current path, with their destinations.
+        inputs: SmallVec<[(Assignment<AtomicConstraintId>, NodeId); 4]>,
+        pending: Vec<PendingPivot<'db>>,
         omitted: bool,
     },
     Retry,
+}
+
+/// An assignment to propagate, with the input responsible for deriving it.
+#[derive(Clone, Copy, Debug)]
+struct QueuedAssignment {
+    assignment: Assignment<AtomicConstraintId>,
+    fuel: AssignmentFuel,
+    source: AtomicConstraintId,
+}
+
+/// A relation `S ≤ T` derived from `S ≤ P ≤ T` before all input bounds are known.
+#[derive(Debug)]
+struct PendingPivot<'db> {
+    conclusion: QueuedAssignment,
+    pivot: Type<'db>,
+}
+
+impl<'db> PendingPivot<'db> {
+    fn has_evidence(
+        &self,
+        storage: &ConstraintSetStorage<'db>,
+        inputs: &[(Assignment<AtomicConstraintId>, NodeId)],
+    ) -> bool {
+        let TypeVarRange(relation) =
+            storage.atomic_constraint_data(self.conclusion.assignment.constraint())
+        else {
+            unreachable!()
+        };
+        let mut upper = false;
+        let mut lower = false;
+        for &(assignment, _) in inputs {
+            let Assignment::Positive(id) = assignment else {
+                continue;
+            };
+            let input = storage.atomic_constraint_data(id);
+            if !input.provenance().is_evidence() {
+                continue;
+            }
+            let bound = input.as_concrete();
+            upper |= input.provides_upper() && bound == Some((relation.left, self.pivot));
+            lower |= input.provides_lower() && bound == Some((relation.right, self.pivot));
+            if upper && lower {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// The total amount of fuel that we are willing to spend for this path traversal. This was
@@ -387,10 +435,23 @@ impl<'db> PathAssignments<'db> {
 
     pub(super) fn omit_redundant_pivots(&mut self) {
         self.concrete_pivots = ConcretePivots::Inference {
-            inputs: self.discovered.len(),
-            evidence: None,
+            inputs: SmallVec::new(),
+            pending: Vec::new(),
             omitted: false,
         };
+    }
+
+    /// Records an edge from the input diagram until we backtrack over it.
+    pub(super) fn push_input(&mut self, assignment: Assignment<AtomicConstraintId>, child: NodeId) {
+        if let ConcretePivots::Inference { inputs, .. } = &mut self.concrete_pivots {
+            inputs.push((assignment, child));
+        }
+    }
+
+    pub(super) fn pop_input(&mut self) {
+        if let ConcretePivots::Inference { inputs, .. } = &mut self.concrete_pivots {
+            inputs.pop();
+        }
     }
 
     pub(super) fn must_retry_with_pivots(&self) -> bool {
@@ -589,13 +650,33 @@ impl<'db> PathAssignments<'db> {
         let fuel = derived_fuel.map_or_else(AssignmentFuel::origin, |remaining| {
             AssignmentFuel::derived(0, remaining)
         });
-        self.assignment_queue.push_back((assignment, fuel));
+        self.assignment_queue.push_back(QueuedAssignment {
+            assignment,
+            fuel,
+            source: assignment.constraint(),
+        });
+        // We may have derived a bound before reaching the edge that supplies
+        // it directly. Now that this branch is known, apply deferred relations
+        // that lack either piece of evidence, preserving their cost and source order.
+        if derived_fuel.is_none()
+            && let ConcretePivots::Inference {
+                inputs, pending, ..
+            } = &self.concrete_pivots
+            && inputs
+                .last()
+                .is_some_and(|&(edge, child)| edge == assignment && child.is_terminal())
+        {
+            for pivot in pending {
+                if !pivot.has_evidence(storage, inputs) {
+                    self.assignment_queue.push_back(pivot.conclusion);
+                }
+            }
+        }
         match self.drain_assignment_queue(
             db,
             env,
             storage,
             inferable,
-            assignment.constraint(),
             unspecialized_type_var_policy,
             construction,
         ) {
@@ -607,6 +688,10 @@ impl<'db> PathAssignments<'db> {
 
     pub(super) fn snapshot(&self) -> PathSnapshot {
         PathSnapshot {
+            pending_pivots: match &self.concrete_pivots {
+                ConcretePivots::Inference { pending, .. } => pending.len(),
+                _ => 0,
+            },
             active_diagrams: self.active_diagrams.len(),
             assignments: self.assignments.len(),
             assignments_ignoring_provenance: self.assignments_ignoring_provenance.len(),
@@ -617,6 +702,9 @@ impl<'db> PathAssignments<'db> {
     }
 
     pub(super) fn truncate(&mut self, snapshot: &PathSnapshot) {
+        if let ConcretePivots::Inference { pending, .. } = &mut self.concrete_pivots {
+            pending.truncate(snapshot.pending_pivots);
+        }
         self.active_diagrams.truncate(snapshot.active_diagrams);
         self.assignment_queue.clear();
         self.pending_substitutions.clear();
@@ -939,57 +1027,6 @@ impl<'db> PathAssignments<'db> {
         Ok(start..end)
     }
 
-    /// Omit a relation through a common bound if both variables already have that
-    /// bound as inference evidence. Called only for complete, disjoint supports.
-    fn omit_pivot(
-        &mut self,
-        storage: &ConstraintSetStorage<'db>,
-        left: AtomicConstraint<'db>,
-        right: AtomicConstraint<'db>,
-    ) -> bool {
-        let ConcretePivots::Inference {
-            inputs,
-            evidence,
-            omitted,
-        } = &mut self.concrete_pivots
-        else {
-            return false;
-        };
-        let (Some(left_bound), Some(right_bound)) = (left.as_concrete(), right.as_concrete())
-        else {
-            return false;
-        };
-        if left_bound.1 != right_bound.1
-            || !left.provenance().is_evidence()
-            || !right.provenance().is_evidence()
-        {
-            return false;
-        }
-
-        // S ≤ P and P ≤ T give tighter bounds than S ≤ T. Deriving the latter
-        // can feed T's upper bounds back into S, even if they contain S. The
-        // supports are disjoint, so the shared P cannot contain a type variable.
-        //
-        // Check the original inputs. When inference has no concrete evidence for
-        // a variable (e.g. an Any argument), derived bounds can affect its solution.
-        // Index the inputs on demand, ignoring provenance differences in repeated
-        // derivations of the same bound.
-        let evidence = evidence.get_or_insert_with(|| {
-            self.discovered
-                .keys()
-                .take(*inputs)
-                .map(|&id| storage.atomic_constraint_data(id))
-                .filter(|c| c.provenance().is_evidence())
-                .filter_map(AtomicConstraint::as_concrete)
-                .collect()
-        });
-        if evidence.contains(&left_bound) && evidence.contains(&right_bound) {
-            *omitted = true;
-            return true;
-        }
-        false
-    }
-
     /// Update our sequent map to ensure that it holds all of the sequents that involve the given
     /// constraint. We do not calculate the new sequents directly. Instead, we call
     /// [`SequentMap::for_constraint`] and [`for_constraint_pair`][SequentMap::for_constraint_pair]
@@ -1029,15 +1066,15 @@ impl<'db> PathAssignments<'db> {
         }
 
         for existing_index in 0..self.discovered.len() {
-            let (&existing, _) = self
+            let (existing, _) = self
                 .discovered
                 .get_index(existing_index)
                 .expect("element should be present");
-            if existing == constraint {
+            if *existing == constraint {
                 continue;
             }
 
-            let existing_data = storage.atomic_constraint_data(existing);
+            let existing_data = storage.atomic_constraint_data(*existing);
             let existing_support = storage.constraint_support(existing.into_inner());
             let constraint_support = storage.constraint_support(constraint.into_inner());
 
@@ -1057,16 +1094,12 @@ impl<'db> PathAssignments<'db> {
                 {
                     continue;
                 }
-
-                if self.omit_pivot(storage, existing_data, constraint_data) {
-                    continue;
-                }
             }
 
             let (a, a_data, b, b_data) = if existing_index < constraint_index {
-                (existing, existing_data, constraint, constraint_data)
+                (*existing, existing_data, constraint, constraint_data)
             } else {
-                (constraint, constraint_data, existing, existing_data)
+                (constraint, constraint_data, *existing, existing_data)
             };
             let key = (env.program(db), inferable, a, b);
             if storage.empty_sequent_pairs.contains(&key)
@@ -1102,18 +1135,21 @@ impl<'db> PathAssignments<'db> {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn drain_assignment_queue(
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
         inferable: TypeVarSet<'db>,
-        source_constraint: AtomicConstraintId,
         unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
         construction: &ConstructionBudget,
     ) -> Result<(), PathError> {
-        while let Some((assignment, fuel)) = self.assignment_queue.pop_front() {
+        while let Some(QueuedAssignment {
+            assignment,
+            fuel,
+            source: source_constraint,
+        }) = self.assignment_queue.pop_front()
+        {
             self.add_assignment(
                 db,
                 env,
@@ -1292,7 +1328,7 @@ impl<'db> PathAssignments<'db> {
         for index in 0..previous_antecedents_len {
             let sequent_index = self.sequent_antecedents[&representative][index];
             let sequent = self.sequents[sequent_index];
-            self.check_sequent(db, env, storage, sequent)?;
+            self.check_sequent(db, env, storage, sequent, source_constraint)?;
         }
 
         // Sequent elaboration can produce rules whose antecedents do not include the constraint
@@ -1300,12 +1336,21 @@ impl<'db> PathAssignments<'db> {
         // complete set of assignments on the current path.
         for sequent_index in previous_sequents_len..sequents_len {
             let sequent = self.sequents[sequent_index];
-            self.check_sequent(db, env, storage, sequent)?;
+            self.check_sequent(db, env, storage, sequent, source_constraint)?;
         }
 
         // If we were able to derive any new assignments from this one, add them to the processing
         // queue.
-        self.assignment_queue.extend(self.new_assignments.drain(..));
+        self.assignment_queue
+            .extend(
+                self.new_assignments
+                    .drain(..)
+                    .map(|(assignment, fuel)| QueuedAssignment {
+                        assignment,
+                        fuel,
+                        source: source_constraint,
+                    }),
+            );
 
         Ok(())
     }
@@ -1329,6 +1374,7 @@ impl<'db> PathAssignments<'db> {
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
         sequent: LocalSequent,
+        source: AtomicConstraintId,
     ) -> Result<(), PathError> {
         match sequent {
             Sequent::SingleTautology { ante } => {
@@ -1365,6 +1411,7 @@ impl<'db> PathAssignments<'db> {
                 self.check_pair_implication(
                     db,
                     storage,
+                    source,
                     ante1,
                     ante2,
                     post,
@@ -1447,6 +1494,7 @@ impl<'db> PathAssignments<'db> {
         &mut self,
         db: &'db dyn Db,
         storage: &ConstraintSetStorage<'db>,
+        source: AtomicConstraintId,
         ante1: AtomicConstraintId,
         ante2: AtomicConstraintId,
         post: AtomicConstraintId,
@@ -1467,12 +1515,66 @@ impl<'db> PathAssignments<'db> {
             self.pending_substitutions.push((ante1, post));
         }
         let available_fuel = ante1_fuel.min(ante2_fuel);
-        if let Some(post_fuel) = available_fuel.checked_sub(fuel_cost) {
-            self.enqueue_assignment(
-                post.when_true(),
-                AssignmentFuel::derived(fuel_cost, post_fuel),
-            );
+        let Some(post_fuel) = available_fuel.checked_sub(fuel_cost) else {
+            return;
+        };
+        let fuel = AssignmentFuel::derived(fuel_cost, post_fuel);
+
+        // S ≤ P ≤ T gives tighter bounds than S ≤ T. Deriving S ≤ T can
+        // feed T's upper bounds back into S, even when they contain S.
+        // Check when the rule fires because discovery is shared across paths.
+        // Another branch's inputs cannot justify skipping this relation.
+        if !is_substitution
+            && matches!(constraint, TypeVarRange(_))
+            && let ConcretePivots::Inference {
+                inputs,
+                pending,
+                omitted,
+            } = &mut self.concrete_pivots
+            && let Some(pivot) = Self::concrete_pivot(storage, ante1, ante2)
+        {
+            let candidate = PendingPivot {
+                conclusion: QueuedAssignment {
+                    assignment: post.when_true(),
+                    source,
+                    fuel,
+                },
+                pivot,
+            };
+            if candidate.has_evidence(storage, inputs) {
+                *omitted = true;
+                return;
+            }
+            if inputs.last().is_some_and(|(_, child)| !child.is_terminal()) {
+                pending.push(candidate);
+                *omitted = true;
+                return;
+            }
         }
+        self.enqueue_assignment(post.when_true(), fuel);
+    }
+
+    /// Returns the common concrete bound in `S ≤ P ≤ T`, if any.
+    fn concrete_pivot(
+        storage: &ConstraintSetStorage<'db>,
+        ante1: AtomicConstraintId,
+        ante2: AtomicConstraintId,
+    ) -> Option<Type<'db>> {
+        let left = storage.atomic_constraint_data(ante1);
+        let right = storage.atomic_constraint_data(ante2);
+        let (Some((_, pivot)), Some((_, other))) = (left.as_concrete(), right.as_concrete()) else {
+            return None;
+        };
+        if pivot != other || !left.provenance().is_evidence() || !right.provenance().is_evidence() {
+            return None;
+        }
+        let first = storage.constraint_support(ante1.into_inner());
+        let second = storage.constraint_support(ante2.into_inner());
+        if !first.is_complete() || !second.is_complete() || first.overlaps_with(second) {
+            return None;
+        }
+
+        Some(pivot)
     }
 
     fn check_single_implication(
