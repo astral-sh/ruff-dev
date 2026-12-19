@@ -626,7 +626,7 @@ impl Options {
             rules: Arc::new(rules),
             terminal,
             src,
-            analysis,
+            analysis: Arc::new(analysis),
             overrides,
         };
 

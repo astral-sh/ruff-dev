@@ -89,7 +89,7 @@ const BASELINE_VERSION: u32 = 0;
 
 /// Returns a diagnostic if the configured baseline cannot be loaded.
 pub(crate) fn settings_diagnostic(db: &dyn Db) -> Option<Diagnostic> {
-    db.project().settings(db).baseline()?;
+    db.project().baseline_path(db)?;
     baselines(db).err().map(Error::to_diagnostic)
 }
 
@@ -194,7 +194,7 @@ struct FileBaseline<'a> {
 /// Returns the baseline for `file` without depending on the query when baselines are disabled.
 fn baseline(db: &dyn Db, file: File) -> Option<FileBaseline<'_>> {
     let project = db.project();
-    let path = project.settings(db).baseline()?;
+    let path = project.baseline_path(db)?;
 
     let entries = baseline_entries(db, file)?;
     Some(FileBaseline {
@@ -217,7 +217,7 @@ fn baseline_entries(db: &dyn Db, file: File) -> Option<Arc<[BaselineEntry]>> {
 #[salsa::tracked(returns(as_ref), heap_size = ruff_memory_usage::heap_size)]
 fn baselines(db: &dyn Db) -> Result<Option<BaselineFile>, Error> {
     let project = db.project();
-    let Some(path) = project.settings(db).baseline() else {
+    let Some(path) = project.baseline_path(db) else {
         return Ok(None);
     };
 
