@@ -246,6 +246,8 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         }
     })?;
 
+    // Only start speculative work for a one-shot check. It can outlive discovery.
+    main_loop.spawn_indexing_task(&db, freeze_inputs);
     let result = main_loop.run_and_report(&mut db, watch, memory_report.as_deref());
     // Skip dropping cached queries even if the reader closed stdout early.
     db.forget_storage_on_exit();
@@ -413,8 +415,6 @@ impl MainLoop {
 
         let uv_sync_wakeups = db.uv_environments().sync_wakeups();
         let (check_sender, check_receiver) = crossbeam_channel::bounded(1);
-
-        self.spawn_indexing_task(db);
 
         // Apply all queued changes before starting a pending check because every applied change
         // cancels the running check.
@@ -665,7 +665,7 @@ impl MainLoop {
 
     /// Every CLI check needs the file index. Build it in the background so the main loop
     /// can handle Ctrl-C while walking the check paths.
-    fn spawn_indexing_task(&self, db: &ProjectDatabase) {
+    fn spawn_indexing_task(&self, db: &ProjectDatabase, prefetch: bool) {
         let db = db.clone();
         let sender = self.sender.clone();
         let progress = self.progress.clone();
@@ -673,7 +673,7 @@ impl MainLoop {
             let indexed = {
                 // Indicatif skips terminal cleanup while unwinding.
                 let _progress = ProgressBar::for_indexing(progress);
-                salsa::Cancelled::catch(|| db.project().files(&db))
+                salsa::Cancelled::catch(|| db.project().index_for_check(&db, prefetch))
             };
 
             if indexed.is_err() {

@@ -455,7 +455,7 @@ impl ProjectDatabase {
         let diagnostics = if !project.file_set(self).is_lazy() {
             // Use directory walking to discover newly added files.
             let walker = ProjectFilesWalker::incremental(added_paths);
-            let (files, diagnostics) = walker.collect_vec(self);
+            let (files, diagnostics) = walker.collect_vec(self, None);
 
             for file in files {
                 project.add_file(self, file.file, file.is_script);

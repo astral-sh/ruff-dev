@@ -1,15 +1,98 @@
 use std::cmp::Reverse;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::iter::ParallelIterator;
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::File;
-use ruff_db::source::source_text;
+use ruff_db::parsed::parsed_module;
+use ruff_db::source::{is_notebook, source_text};
+use ty_module_resolver::{KnownModule, resolve_module_confident};
 use ty_python_core::{FileScopeId, ProgramFile, SemanticIndex, semantic_index};
 use ty_python_semantic::types::infer_complete_scope_types;
 
 use crate::parallel::{self, ParallelIteratorExt};
 use crate::{Db, catch, should_check_semantics};
+
+/// A single opportunity per walk to index the dependencies shared by classes.
+///
+/// Even `class C: pass` needs `builtins.object`. Its decorator lives in
+/// `typing_extensions`, and checking the import consults `types.ModuleType`.
+/// Workers can build these indexes in parallel before inference needs them.
+#[derive(Default)]
+pub(super) struct ClassPrefetch {
+    started: AtomicBool,
+}
+
+impl ClassPrefetch {
+    pub(super) fn consider(&self, db: &dyn Db, file: File) {
+        if self.started.load(Ordering::Relaxed) || is_notebook(db, file) {
+            return;
+        }
+
+        // Script detection has already read the source. Try just one likely
+        // file, even if the match turns out to be inside a string.
+        let source = source_text(db, file);
+        if !(source.as_str().starts_with("class ") || source.as_str().contains("\nclass ")) {
+            return;
+        }
+        if self.started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+
+        // The walker holds the file set lock. Never wait for the prefetch here:
+        // a query on the worker could itself need the file set.
+        spawn_prefetch(db, move |db| Self::prefetch(db, file));
+    }
+
+    fn prefetch(db: &dyn Db, file: File) {
+        let program = db.project().program(db);
+        let file = program.program_file(db, file);
+        // The check reuses this parse. If it has already finished, don't reparse.
+        let Some(module) = parsed_module(db, file.python_file(db)).load_if_present() else {
+            return;
+        };
+        if !module
+            .suite()
+            .iter()
+            .any(ruff_python_ast::Stmt::is_class_def_stmt)
+        {
+            return;
+        }
+        drop(module);
+
+        for module in [
+            KnownModule::Builtins,
+            KnownModule::Types,
+            KnownModule::TypingExtensions,
+        ] {
+            spawn_prefetch(db, move |db| {
+                let program = db.project().program(db);
+                if let Some(stub) =
+                    resolve_module_confident(db, program.resolver_environment(db), &module.name())
+                        .and_then(|module| module.file(db))
+                    && stub.path(db).is_vendored_path()
+                {
+                    semantic_index(db, program.program_file(db, stub));
+                }
+            });
+        }
+    }
+}
+
+// Don't join these jobs. A waiting Rayon worker could run the check and block
+// sending its result while the main loop waits for our database handle.
+fn spawn_prefetch(db: &dyn Db, work: impl FnOnce(&dyn Db) + Send + 'static) {
+    let db = Db::dyn_clone(db);
+    rayon::spawn(move || {
+        // Cancellation must not escape a detached Rayon task.
+        if let Err(error) = ruff_db::panic::catch_unwind(AssertUnwindSafe(|| {
+            salsa::attach_allow_change(&*db, || work(&*db));
+        })) {
+            tracing::debug!("Skipping class prefetch: {}", error.payload);
+        }
+    });
+}
 
 /// The minimum number of independent scopes within the top-level module needed
 /// for a file to be eligible for prefetching.
