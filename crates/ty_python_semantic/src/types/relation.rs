@@ -1752,11 +1752,21 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             } else {
                 target_callable
             };
-            let Some(callables) = source.try_upcast_to_callable_with_policy(
-                db,
-                env,
-                UpcastPolicy::from(self.relation),
-            ) else {
+            // A gradual target only needs the constructor's receiver and return type.
+            // Keep the full signature when it could appear in a diagnostic.
+            let policy = if self.relation.is_assignability()
+                && self.report_context().is_none()
+                && target_callable
+                    .signatures(db)
+                    .overloads
+                    .iter()
+                    .all(|signature| signature.parameters().is_fully_gradual())
+            {
+                UpcastPolicy::GradualParameters
+            } else {
+                UpcastPolicy::from(self.relation)
+            };
+            let Some(callables) = source.try_upcast_to_callable_with_policy(db, env, policy) else {
                 return self.never();
             };
 

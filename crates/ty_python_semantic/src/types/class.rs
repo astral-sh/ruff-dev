@@ -31,7 +31,7 @@ use crate::place::{
     place_by_id, place_from_declarations,
 };
 use crate::reachability::{DeclarationsIteratorExtension, ReachabilityConstraintsExtension};
-use crate::types::callable::CallableTypeKind;
+use crate::types::callable::{CallableTypeKind, UpcastPolicy};
 use crate::types::constraints::projection::ProjectionError;
 use crate::types::constraints::{
     ConstraintSet, ConstraintSetBuilder, IteratorConstraintsExtension,
@@ -2310,8 +2310,12 @@ impl<'db> ClassType<'db> {
 
     /// Return a callable type (or union of callable types) that represents the callable
     /// constructor signature of this class.
-    pub(super) fn into_callable(self, db: &'db dyn Db) -> CallableTypes<'db> {
-        self.into_callable_with_receiver(db, Type::from(self))
+    pub(super) fn into_callable(self, db: &'db dyn Db, policy: UpcastPolicy) -> CallableTypes<'db> {
+        self.into_callable_with_receiver(
+            db,
+            Type::from(self),
+            policy == UpcastPolicy::GradualParameters,
+        )
     }
 
     /// Infer this class's constructor using the actual class-object receiver.
@@ -2321,13 +2325,14 @@ impl<'db> ClassType<'db> {
     /// instance-returning constructors and constructors that explicitly return another type.
     #[salsa::tracked(
         returns(clone),
-        cycle_initial=|db, _, _, _, _| CallableTypes::one(CallableType::bottom(db)),
+        cycle_initial=|db, _, _, _, _, _| CallableTypes::one(CallableType::bottom(db)),
         heap_size=ruff_memory_usage::heap_size
     )]
     pub(super) fn into_callable_with_receiver(
         self,
         db: &'db dyn Db,
         receiver: Type<'db>,
+        gradual_parameters: bool,
     ) -> CallableTypes<'db> {
         let env = &ProgramEnvironment::from_file(self.class_literal(db).program_file(db));
         // TODO: This mimics a lot of the logic in Type::try_call_from_constructor. Can we
@@ -2422,8 +2427,8 @@ impl<'db> ClassType<'db> {
             dunder_init_function_symbol
         {
             let signature = match ty {
-                Type::FunctionLiteral(dunder_init_function) => {
-                    Some(dunder_init_function.signature(db))
+                Type::FunctionLiteral(init) => {
+                    Some(init.initializer_signature(db, gradual_parameters))
                 }
                 Type::Callable(callable) => Some(callable.signatures(db)),
                 _ => None,

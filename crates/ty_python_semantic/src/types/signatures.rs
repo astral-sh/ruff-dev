@@ -1055,6 +1055,32 @@ impl<'db> Signature<'db> {
         Self::new(parameters, return_ty)
     }
 
+    /// Build an initializer's parameter list without inferring annotations. Constructor
+    /// synthesis replaces the return type, and a gradual target doesn't compare ordinary
+    /// parameters. Binding needs an explicit receiver annotation. An annotated
+    /// variadic can also introduce a `ParamSpec` or unpack a tuple containing the receiver.
+    pub(super) fn initializer_shape(
+        db: &'db dyn Db,
+        definition: Definition<'db>,
+        function: &ast::StmtFunctionDef,
+    ) -> Option<Self> {
+        let parameters = Parameters::from_parameters(
+            db,
+            semantic_index(db, definition.program_file(db)),
+            &function.parameters,
+            false,
+            &|_| (Type::unknown(), TypeExpressionFlags::empty()),
+        );
+        if parameters.explicit_receiver().is_some()
+            || parameters
+                .variadic()
+                .is_some_and(|(_, arg)| !arg.inferred_annotation)
+        {
+            return None;
+        }
+        Some(Self::new(parameters, Type::unknown()).with_definition(Some(definition)))
+    }
+
     /// Return a typed signature from a function definition.
     pub(super) fn from_function(
         db: &'db dyn Db,
@@ -1619,11 +1645,7 @@ impl<'db> Signature<'db> {
             .get(0)
             .is_some_and(Parameter::is_positional);
         let first_parameter = binding_parameters.get(0);
-        let explicit_receiver = first_parameter.filter(|parameter| {
-            (parameter.is_positional()
-                || (parameter.is_variadic() && !parameter.has_starred_annotation()))
-                && !parameter.inferred_annotation
-        });
+        let explicit_receiver = binding_parameters.explicit_receiver();
         // If no parameter can receive the implicit positional argument, keep the signature
         // for bound-method diagnostics but make it incompatible with callable contracts.
         let impossible_receiver = binding_parameters.is_standard()
@@ -5387,6 +5409,15 @@ impl<'db> Parameters<'db> {
         };
 
         Self::new(parameters, kind)
+    }
+
+    /// The annotation used to constrain the receiver when binding a method.
+    fn explicit_receiver(&self) -> Option<&Parameter<'db>> {
+        self.get(0).filter(|parameter| {
+            (parameter.is_positional()
+                || (parameter.is_variadic() && !parameter.has_starred_annotation()))
+                && !parameter.inferred_annotation
+        })
     }
 
     /// Return a copy of this parameter list without its first parameter.
