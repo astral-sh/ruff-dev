@@ -62,8 +62,7 @@ impl<'db> Member<'db> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct ClassBodyDeclaration<'db> {
     pub(super) member: PlaceAndQualifiers<'db>,
-    /// Absent while a recursive MRO lookup is still resolving the bases.
-    pub(super) class: Option<StaticClassLiteral<'db>>,
+    pub(super) class: StaticClassLiteral<'db>,
 }
 
 /// Infer the public type of a class member/symbol (its type as seen from outside its scope) in the given
@@ -94,18 +93,7 @@ pub(super) fn class_member_with_symbol<'db>(
                 // The annotation determines the public type, but the value is still supplied
                 // by this class. Consumers such as Pydantic inspect that value's definition.
                 *place = DefinedPlace {
-                    // A provisional annotation still has to admit the known
-                    // initializer. Keeping it lets us reject a protocol whose
-                    // member is incompatible even before the MRO is complete.
-                    ty: if inherited.class.is_none() {
-                        super::UnionType::from_elements_cycle_recovery(
-                            db,
-                            &ProgramEnvironment::from_scope(scope),
-                            [place.ty, declared.ty],
-                        )
-                    } else {
-                        declared.ty
-                    },
+                    ty: declared.ty,
                     origin: declared.origin,
                     public_type_policy: declared.public_type_policy,
                     ..*place
@@ -203,29 +191,12 @@ pub(super) fn class_body_declaration_from_bases<'db>(
     class: StaticClassLiteral<'db>,
     name: &str,
 ) -> Option<ClassBodyDeclaration<'db>> {
-    let specialization = class
-        .identity_specialization(db)
-        .specialization(db)
-        .map(|specialization| specialization.tuple_runtime_element_specialization(db));
-    let ancestors = match class.try_mro_ancestors(db, specialization) {
-        Ok(ancestors) => ancestors,
-        Err(error) => {
-            // A base's default type argument can refer to this very initializer.
-            // Until we know the MRO, we can't assume that the initializer's
-            // inferred type also describes the public, writable attribute.
-            if let Some(pending) = error.pending
-                && name != "__hash__"
-            {
-                return Some(ClassBodyDeclaration {
-                    member: Place::declared(Type::Divergent(pending)).into(),
-                    class: None,
-                });
-            }
-            error.fallback_ancestors()
-        }
-    };
-    let mut inherited =
-        MroLookup::new(db, env, ancestors.iter().copied()).class_body_declaration(name)?;
+    let mut inherited = MroLookup::new(
+        db,
+        env,
+        class.identity_specialization(db).iter_mro(db).skip(1),
+    )
+    .class_body_declaration(name)?;
     // Hash definitions are checked against the hash protocol, not inherited annotations.
     // Retain qualifiers such as `ClassVar`, which still constrain instance assignments.
     if name == "__hash__" {

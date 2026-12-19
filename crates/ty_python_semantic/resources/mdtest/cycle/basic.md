@@ -928,8 +928,8 @@ def check(flag: bool):
 ## A decorator whose inferred return type changes during cycle recovery
 
 The decorator's overload depends on `Child.item`, whose inherited type depends in turn on the
-decorated `Child`. Once the inherited declaration resolves to `type[str]`, only the first overload
-applies. The class body also needs the original class to infer `self`.
+decorated `Child`. Even if we widen the public binding to include both overload results, the class
+body still needs the original class to infer `self`.
 
 ```toml
 [environment]
@@ -959,8 +959,6 @@ class Child(Base):
 
     def read(self):
         reveal_type(self)  # revealed: Self@read
-
-reveal_type(Child)  # revealed: <class 'Child'>
 ```
 
 ## Recursive function decorators

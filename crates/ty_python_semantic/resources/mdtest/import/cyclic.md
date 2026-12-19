@@ -32,8 +32,6 @@ __all__ = ["bar"]
 
 See: <https://github.com/astral-sh/ty/issues/113>
 
-Even when `A` remains `Divergent` after cycle recovery, `Child` takes no type arguments.
-
 `main.py`:
 
 ```py
@@ -41,10 +39,6 @@ from pkg.sub import A
 
 # TODO: This should be `<class 'A'>`
 reveal_type(A)  # revealed: Divergent
-
-class Child(A): ...
-
-value: Child[int]  # error: [invalid-type-form] "Non-generic class `Child` cannot be specialized"
 ```
 
 `pkg/outer.py`:

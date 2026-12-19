@@ -768,8 +768,6 @@ impl<'db> ClassType<'db> {
 #[derive(Debug, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct StaticMroError<'db> {
     kind: StaticMroErrorKind<'db>,
-    /// Present only when Salsa is still computing the ancestors.
-    pub(super) pending: Option<super::DivergentType>,
     // The iterator supplies the class itself. Computing its specialization during cycle
     // recovery can re-enter this query through a type parameter's default.
     fallback_ancestors: [ClassBase<'db>; 2],
@@ -777,12 +775,9 @@ pub(super) struct StaticMroError<'db> {
 
 impl<'db> StaticMroError<'db> {
     /// Construct an MRO error of kind `InheritanceCycle`.
-    pub(super) fn cycle(db: &'db dyn Db, class: StaticClassLiteral<'db>, id: salsa::Id) -> Self {
+    pub(super) fn cycle(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Self {
         let env = ProgramEnvironment::from_scope(class.body_scope(db));
-        Self {
-            pending: Some(super::DivergentType::new(id)),
-            ..StaticMroErrorKind::InheritanceCycle.into_mro_error(db, &env)
-        }
+        StaticMroErrorKind::InheritanceCycle.into_mro_error(db, &env)
     }
 
     pub(super) fn is_cycle(&self) -> bool {
@@ -843,7 +838,6 @@ impl<'db> StaticMroErrorKind<'db> {
     fn into_mro_error(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> StaticMroError<'db> {
         StaticMroError {
             kind: self,
-            pending: None,
             fallback_ancestors: [ClassBase::unknown(), ClassBase::object(db, env)],
         }
     }
