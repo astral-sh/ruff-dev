@@ -105,6 +105,25 @@ def _(flag: bool):
     flag or reveal_type(y) or (y := 1)  # revealed: Unknown
 ```
 
+## Assignment between field checks
+
+A missing key can raise before or after the assignment to `name`. Once all three checks pass, both
+the assigned name and the fields tested on either side of it are narrowed.
+
+```py
+def validate(row: dict[str, str | None]):
+    name = None
+    try:
+        if row["first"] is None or (name := row["name"]) is None or row["last"] is None:
+            return
+    except KeyError:
+        reveal_type(name)  # revealed: None | str
+        return
+    reveal_type(name)  # revealed: str
+    reveal_type(row["first"])  # revealed: str
+    reveal_type(row["last"])  # revealed: str
+```
+
 ## Nested expressions
 
 ```py
