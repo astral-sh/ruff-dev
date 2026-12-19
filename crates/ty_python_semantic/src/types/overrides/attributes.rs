@@ -1101,9 +1101,30 @@ pub(super) fn check_inherited_conflict<'db>(
         // would retain an entry per subclass for every shared name.
         ClassType::Generic(_) => lookup_inherited_attribute(db, env, owner, name),
     };
+    // Candidate names include reads of `self.x` and unannotated writes. Neither
+    // supplies an inherited attribute contract on its own. Rule those out before
+    // inferring any of the other bases' declarations for the same name.
+    let may_have_contract = |base: ClassType<'db>| {
+        let Some(literal) = base.static_class_literal(db) else {
+            return false;
+        };
+        let scope = literal.body_scope(db);
+        place_table(db, scope).symbol_id(name).is_some()
+            || super::declared_instance_attribute_names(db, scope)
+                .binary_search(name)
+                .is_ok()
+            // The class can also synthesize a member or bind it via a classmethod.
+            || !base.own_class_member(db, env, None, name).is_undefined()
+    };
+    if !may_have_contract(owner) {
+        return;
+    }
     let declaration = LazyCell::new(|| inherited_attribute(owner));
     let source = OnceCell::new();
     for target_owner in contracts {
+        if !may_have_contract(target_owner) {
+            continue;
+        }
         let Some(target) = inherited_attribute(target_owner) else {
             continue;
         };
