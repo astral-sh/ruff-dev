@@ -92,8 +92,13 @@ impl Files {
         self.frozen.store(true, Ordering::Relaxed);
     }
 
+    /// Whether newly discovered files have immutable inputs.
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Relaxed)
+    }
+
     fn input_durability(&self, default: Durability) -> Durability {
-        if self.frozen.load(Ordering::Relaxed) {
+        if self.is_frozen() {
             Durability::NEVER_CHANGE
         } else {
             default

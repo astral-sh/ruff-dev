@@ -205,6 +205,7 @@ impl ProjectFilesWalker {
         let files = std::sync::Mutex::new(Vec::new());
         let diagnostics = std::sync::Mutex::new(Vec::new());
         let cancellation = OnceLock::new();
+        let prefetch = crate::prefetch::ClassPrefetch::new(db);
 
         walker.run(|| {
             let db = Db::dyn_clone(db);
@@ -213,6 +214,7 @@ impl ProjectFilesWalker {
             let files = &files;
             let diagnostics = &diagnostics;
             let cancellation = &cancellation;
+            let prefetch = &prefetch;
             let force_exclude = filter.force_exclude();
 
             // The memory walker runs on the caller's thread, where a different database may
@@ -307,6 +309,9 @@ impl ProjectFilesWalker {
                                     }
 
                                     files.lock().unwrap().push(IndexedFile { file, is_script });
+                                    if !is_script {
+                                        prefetch.discovered(&*db, file);
+                                    }
                                 }
                             }
                         }
