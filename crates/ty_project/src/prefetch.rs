@@ -1,21 +1,77 @@
 use std::cmp::Reverse;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::iter::ParallelIterator;
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::File;
-use ruff_db::source::source_text;
+use ruff_db::parsed::parsed_module;
+use ruff_db::source::{is_notebook, source_text};
+use ruff_python_ast::Stmt;
+use ty_module_resolver::{KnownModule, resolve_module_confident};
 use ty_python_core::{FileScopeId, ProgramFile, SemanticIndex, semantic_index};
 use ty_python_semantic::types::infer_complete_scope_types;
 
 use crate::parallel::{self, ParallelIteratorExt};
-use crate::{Db, catch, should_check_semantics};
+use crate::{Db, Script, catch, should_check_semantics};
+
+/// Share the initial indexing work among workers that are about to check classes.
+/// The bundled `object` definition uses `typing_extensions.disjoint_base` and
+/// checking that import consults `types.ModuleType`. Even a simple `-> None`
+/// annotation needs `typing.final` on `types.NoneType`.
+#[derive(Default)]
+pub(super) struct ClassModules {
+    next: AtomicUsize,
+}
+
+impl ClassModules {
+    /// Start at most one shared index per file, alongside the other project checks.
+    fn prefetch_next(&self, db: &dyn Db, file: ProgramFile<'_>) {
+        const MODULES: [KnownModule; 4] = [
+            KnownModule::Builtins,
+            KnownModule::Types,
+            KnownModule::Typing,
+            KnownModule::TypingExtensions,
+        ];
+
+        if self.next.load(Ordering::Relaxed) >= MODULES.len()
+            || is_notebook(db, file.file(db))
+            || Script::for_file(db, file.file(db)).is_some()
+        {
+            return;
+        }
+        // A class with no methods may never need `typing`.
+        let has_methods = parsed_module(db, file.python_file(db))
+            .load(db)
+            .suite()
+            .iter()
+            .filter_map(Stmt::as_class_def_stmt)
+            .any(|class| class.body.iter().any(Stmt::is_function_def_stmt));
+        if !has_methods {
+            return;
+        }
+
+        let program = file.program(db);
+        if let Some(module) = MODULES.get(self.next.fetch_add(1, Ordering::Relaxed))
+            && let Some(stub) =
+                resolve_module_confident(db, program.resolver_environment(db), &module.name())
+                    .and_then(|module| module.file(db))
+            && stub.path(db).is_vendored_path()
+        {
+            semantic_index(db, program.program_file(db, stub));
+        }
+    }
+}
 
 /// The minimum number of independent scopes within the top-level module needed
 /// for a file to be eligible for prefetching.
 const MIN_INNER_SCOPES: usize = 4;
 
-pub(super) fn prefetch_scopes(db: &dyn Db, file: ProgramFile<'_>) -> Result<(), Diagnostic> {
+pub(super) fn prefetch_scopes(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    class_modules: Option<&ClassModules>,
+) -> Result<(), Diagnostic> {
     if rayon::current_num_threads() == 1 {
         return Ok(());
     }
@@ -26,6 +82,9 @@ pub(super) fn prefetch_scopes(db: &dyn Db, file: ProgramFile<'_>) -> Result<(), 
             return Ok(());
         }
 
+        if let Some(modules) = class_modules {
+            modules.prefetch_next(db, file);
+        }
         let index = semantic_index(db, file);
         if index.prefetching_completed() {
             // Prefetching has already completed.
