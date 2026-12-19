@@ -2272,6 +2272,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                                 class.name(db)
                             ),
                         );
+                        // A legacy generic class can acquire type parameters from its bases
+                        // on a later iteration. Preserve the marker to avoid widening a
+                        // recursive bound to Unknown, but keep the diagnostic if the base
+                        // stays divergent and the class never becomes generic.
+                        if let Some(class) = class.as_static()
+                            && let Some(base) = class
+                                .explicit_bases(db)
+                                .iter()
+                                .find(|base| base.is_divergent())
+                        {
+                            return *base;
+                        }
                         Type::unknown()
                     }
                 }
