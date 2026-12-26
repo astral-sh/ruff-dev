@@ -14,7 +14,7 @@ use ruff_python_ast as ast;
 use ruff_text_size::TextRange;
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
-    ImportingFile, ModuleName, resolve_module, resolve_module_for_import_from,
+    ImportingFile, Module, ModuleName, resolve_module, resolve_module_for_import_from,
 };
 use ty_python_core::definition::{
     Definition, DefinitionCategory, DefinitionKind, NestedBindingExecution,
@@ -680,6 +680,24 @@ fn resolve_definition_recursive<'db>(
             vec![ResolvedDefinition::Module(module_file)]
         }
 
+        DefinitionKind::ImportFrom(_)
+            if alias_resolution == ImportAliasResolution::ResolveAliases
+                && definition.program(db) == env.program(db) =>
+        {
+            let Some((module, name)) = from_import_target(db, definition) else {
+                return Vec::new();
+            };
+            resolve_imported_member_definitions(
+                db,
+                env,
+                definition.program_file(db).as_importing_file(db),
+                *module,
+                name,
+                visited,
+                alias_resolution,
+            )
+        }
+
         DefinitionKind::ImportFrom(import_from_def) => {
             let file = definition.program_file(db);
             let module = parsed_module(db, file.python_file(db)).load(db);
@@ -732,6 +750,28 @@ fn resolve_definition_recursive<'db>(
     }
 }
 
+/// Resolve a named `from` import in the definition's own program.
+///
+/// If only the imported module changes, we can look up the name again without
+/// reloading the importer's AST. Callers in other programs resolve the import
+/// directly so we don't need to intern a separate key for each definition and program.
+#[salsa::tracked(returns(as_ref), heap_size = ruff_memory_usage::heap_size)]
+fn from_import_target<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<(Module<'db>, ast::name::Name)> {
+    let DefinitionKind::ImportFrom(import) = definition.kind(db) else {
+        return None;
+    };
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let module = resolve_module_for_import_from(
+        db,
+        definition.program_file(db).as_importing_file(db),
+        import.import(&parsed),
+    )?;
+    Some((module, import.alias(&parsed).name.id.clone()))
+}
+
 /// Helper function to resolve import definitions for `ImportFrom` and `StarImport` cases.
 pub(crate) fn resolve_from_import_definitions<'db>(
     db: &'db dyn Db,
@@ -760,6 +800,26 @@ pub(crate) fn resolve_from_import_definitions<'db>(
         return Vec::new();
     };
 
+    resolve_imported_member_definitions(
+        db,
+        env,
+        importing_file,
+        resolved_module,
+        symbol_name,
+        visited,
+        alias_resolution,
+    )
+}
+
+fn resolve_imported_member_definitions<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    importing_file: ImportingFile<'db>,
+    resolved_module: Module<'db>,
+    symbol_name: &str,
+    visited: &mut FxHashSet<Definition<'db>>,
+    alias_resolution: ImportAliasResolution,
+) -> Vec<ResolvedDefinition<'db>> {
     // Resolve the target module file
     let module_file = resolved_module
         .file(db)
