@@ -51,6 +51,7 @@ use super::{OrderedUnionInput, RecursivelyDefined, WIDE_UNION};
 use crate::types::enums::EnumComplement;
 use crate::types::function::FunctionLiteral;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
+use crate::types::typed_dict::{SynthesizedTypedDictKind, TypedDictOpenness, TypedDictType};
 use crate::types::visitor::any_over_type;
 use crate::types::{
     BytesLiteralType, ClassBase, ClassLiteral, ClassType, DynamicType, EnumLiteralType,
@@ -179,6 +180,35 @@ fn merge_literal_strings<'db>(
         IntersectionElements::from_iter([Type::from(merged)]),
         exclusions.clone(),
     )))
+}
+
+/// Extract a schema, possibly refined by the presence of one key.
+fn key_refined_schema<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<TypedDictType<'db>> {
+    match ty {
+        Type::TypedDict(schema) => Some(schema),
+        Type::Intersection(intersection) if intersection.negative(db).is_empty() => {
+            let positives = intersection.positive(db);
+            if positives.len() != 2 {
+                return None;
+            }
+            let Type::TypedDict(schema) = positives[0] else {
+                return None;
+            };
+            let Type::TypedDict(TypedDictType::Synthesized(key)) = positives[1] else {
+                return None;
+            };
+            let fields = key.items(db);
+            let field = fields.values().next()?;
+            (fields.len() == 1
+                && field.declared_ty == Type::object()
+                && field.is_required()
+                && field.is_read_only()
+                && key.kind(db) == SynthesizedTypedDictKind::Schema
+                && key.openness(db) == TypedDictOpenness::ImplicitlyOpen)
+                .then_some(schema)
+        }
+        _ => None,
+    }
 }
 
 /// Whether the first positive element of `target` requires a class that `source` cannot supply.
@@ -1957,6 +1987,19 @@ impl<'db> UnionBuilder<'db> {
                 {
                     continue;
                 }
+                // A required literal tag survives key-presence narrowing: the
+                // additional schema only says a key has type object, so it
+                // cannot supply any other required literal tag. Distinct such
+                // alternatives cannot subsume each other or cover object.
+                if matches!(ty, Type::Intersection(_) | Type::TypedDict(_))
+                    && matches!(element_type, Type::Intersection(_) | Type::TypedDict(_))
+                    && let Some(left) = key_refined_schema(db, ty)
+                    && let Some(right) = key_refined_schema(db, element_type)
+                    && left.has_conflicting_tag(db, right)
+                {
+                    continue;
+                }
+
                 if let Some(merged) = merge_disjoint_exclusions(db, &self.env, ty, element_type) {
                     reductions.to_remove.push(i);
                     reductions.apply(self, None);
