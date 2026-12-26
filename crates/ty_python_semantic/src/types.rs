@@ -564,6 +564,9 @@ pub(crate) struct ApplyTypeMappingVisitor<'env, 'db> {
     /// Whether materialization also transforms type-variable bounds and defaults.
     materialize_typevar_bounds_and_defaults: bool,
     default: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
+    /// Whether this traversal has visited a type that could close a cycle. From then
+    /// on, map intersections directly, since their results may depend on an active guard.
+    used_recursion_guard: Cell<bool>,
     /// A method's context, receiver, and return type often repeat the same `Self`.
     specialized_self: Cell<Option<SpecializedSelf<'db>>>,
     /// Transforms argument hints in contravariant positions, such as callback inputs.
@@ -592,6 +595,7 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             recursion_context: None,
             materialize_typevar_bounds_and_defaults: true,
             default: OnceCell::default(),
+            used_recursion_guard: Cell::default(),
             specialized_self: Cell::default(),
             flipped_argument_transformer: OnceCell::default(),
             freshening: OnceCell::default(),
@@ -635,6 +639,31 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
         (result, expanded)
     }
 
+    /// Whether the transformer can reuse an intersection mapped earlier in this traversal.
+    fn can_reuse_intersection(
+        &self,
+        db: &'db dyn Db,
+        mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+    ) -> bool {
+        // The cache key includes neither the type context nor the active recursion guards.
+        if tcx != TypeContext::default() || self.used_recursion_guard.get() {
+            return false;
+        }
+        match mapping {
+            // Promotion has a separate transformer for each direction.
+            TypeMapping::Promote(_, PromotionKind::Regular)
+            | TypeMapping::ApplySpecialization(ApplySpecialization::Single(..)) => true,
+            // When mapping an alias's stored arguments the specialization itself can
+            // carry a materialization direction. Keep those out of the default transformer.
+            TypeMapping::ApplySpecialization(ApplySpecialization::Specialization {
+                specialization,
+                ..
+            }) => specialization.materialization_kind(db).is_none(),
+            _ => false,
+        }
+    }
+
     fn visit(
         &self,
         db: &'db dyn Db,
@@ -642,6 +671,12 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
         type_mapping: &TypeMapping<'_, 'db>,
         func: impl FnOnce() -> Type<'db>,
     ) -> Type<'db> {
+        // Intersections only use the transformer to share work. Reaching an active
+        // intersection again requires traversing a guarded type (e.g. a type alias)
+        // first. Leave it to that type's guard to close the cycle.
+        if !ty.is_intersection() {
+            self.used_recursion_guard.set(true);
+        }
         if matches!(type_mapping, TypeMapping::WidenRecursiveInference(_)) {
             // This mapping caches by both type and remaining depth.
             return func();
@@ -10549,11 +10584,17 @@ impl<'db> Type<'db> {
         }
 
         let map = || self.map_type(db, type_mapping, tcx, visitor);
-        // Inferred types can share entire unions across multiple alternatives.
-        // Materialize each shared union once per direction.
-        if matches!(self, Type::Callable(_) | Type::FunctionLiteral(_))
-            || (self.is_union() && matches!(type_mapping, TypeMapping::Materialize(_)))
-        {
+        let use_visitor = match self {
+            Type::Callable(_) | Type::FunctionLiteral(_) => true,
+            // Inferred types can share entire unions across multiple alternatives.
+            // Materialize each shared union once per direction.
+            Type::Union(_) => matches!(type_mapping, TypeMapping::Materialize(_)),
+            // Restricting a gradual solution can produce `(Top[list[X]] & Unknown) | list[X]`.
+            // Each layer doubles the paths to the same intersections inside `X`.
+            Type::Intersection(_) => visitor.can_reuse_intersection(db, type_mapping, tcx),
+            _ => false,
+        };
+        if use_visitor {
             visitor.visit(db, self, type_mapping, map)
         } else {
             map()
