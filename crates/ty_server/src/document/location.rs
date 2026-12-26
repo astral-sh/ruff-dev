@@ -1,10 +1,14 @@
-use lsp_types::Location;
-use ruff_db::files::FileRange;
+use std::collections::hash_map::Entry;
+
+use lsp_types::{Location, Uri};
+use ruff_db::files::{File, FileRange};
+use rustc_hash::FxHashMap;
 use ty_ide::{NavigationTarget, ReferenceTarget};
 
 use crate::Db;
 use crate::PositionEncoding;
-use crate::document::{FileRangeExt, ToRangeExt};
+use crate::document::{FileRangeExt, RangeConverter, ToRangeExt};
+use crate::system::file_to_uri;
 
 pub(crate) trait ToLink {
     fn to_location(&self, db: &dyn Db, encoding: PositionEncoding) -> Option<Location>;
@@ -19,9 +23,7 @@ pub(crate) trait ToLink {
 
 impl ToLink for NavigationTarget {
     fn to_location(&self, db: &dyn Db, encoding: PositionEncoding) -> Option<Location> {
-        FileRange::new(self.file(), self.focus_range())
-            .to_lsp_range(db, encoding)?
-            .to_location()
+        navigation_location(db, encoding, self, file_to_uri)
     }
 
     fn to_link(
@@ -52,6 +54,44 @@ impl ToLink for NavigationTarget {
             target_range,
             target_selection_range: selection_range,
             origin_selection_range: src,
+        })
+    }
+}
+
+fn navigation_location(
+    db: &dyn Db,
+    encoding: PositionEncoding,
+    target: &NavigationTarget,
+    resolve: impl FnOnce(&dyn Db, File) -> Option<Uri>,
+) -> Option<Location> {
+    RangeConverter::new(db, target.file(), encoding)
+        .to_lsp_range(target.focus_range(), resolve)?
+        .into_location()
+}
+
+/// Converts navigation targets to locations, reusing file URIs within one request.
+pub(crate) struct LocationConverter<'db> {
+    db: &'db dyn Db,
+    encoding: PositionEncoding,
+    uris: FxHashMap<File, Uri>,
+}
+
+impl<'db> LocationConverter<'db> {
+    pub(crate) fn new(db: &'db dyn Db, encoding: PositionEncoding) -> Self {
+        Self {
+            db,
+            encoding,
+            uris: FxHashMap::default(),
+        }
+    }
+
+    pub(crate) fn location(&mut self, target: &NavigationTarget) -> Option<Location> {
+        navigation_location(self.db, self.encoding, target, |db, file| {
+            // Resolving a vendored stub checks the filesystem. Retry failed lookups.
+            match self.uris.entry(file) {
+                Entry::Occupied(entry) => Some(entry.get().clone()),
+                Entry::Vacant(entry) => Some(entry.insert(file_to_uri(db, file)?).clone()),
+            }
         })
     }
 }

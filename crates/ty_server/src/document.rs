@@ -13,11 +13,11 @@ use ty_ide::RangedValue;
 
 use crate::Db;
 use crate::system::AnySystemPath;
-pub(crate) use location::ToLink;
+pub(crate) use location::{LocationConverter, ToLink};
 pub use notebook::NotebookDocument;
 pub(crate) use range::{
-    FileRangeExt, PositionExt, RangeConverter, RangeExt, TextSizeExt, ToRangeExt,
-    cell_content_range, resolve_file_uri_range,
+    FileRangeExt, PositionExt, RangeConverter, RangeExt, ToRangeExt, cell_content_range,
+    resolve_file_uri_range,
 };
 pub use text_document::TextDocument;
 pub(crate) use text_document::{DocumentVersion, LanguageId};
