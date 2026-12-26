@@ -321,6 +321,23 @@ impl DirectoryWalker for OsDirectoryWalker {
             return;
         };
 
+        // `ignore` follows symlinks at the root and visits an explicit file even if it's
+        // hidden or ignored. For a single file, skip loading global ignores and spawning
+        // workers. Leave stdin, unsupported platforms and metadata errors to `ignore`.
+        #[cfg(any(unix, windows))]
+        if additional.is_empty()
+            && first.as_std_path() != std::path::Path::new("-")
+            && first.as_std_path().is_file()
+        {
+            let entry = walk_directory::DirectoryEntry {
+                path: first.clone(),
+                file_type: FileType::File,
+                depth: 0,
+            };
+            visitor_builder.build().visit(Ok(entry));
+            return;
+        }
+
         let mut builder = ::ignore::WalkBuilder::new(first.as_std_path());
         builder.current_dir(self.cwd.as_std_path());
 
@@ -736,7 +753,7 @@ mod tests {
         let tempdir = TempDir::new()?;
 
         let root = tempdir.path();
-        std::fs::write(root.join("foo.py"), "print('foo')\n")?;
+        std::fs::write(root.join(".hidden.py"), "print('foo')\n")?;
 
         let root_sys = SystemPath::from_std_path(root).unwrap();
         let system = OsSystem::new(root_sys);
@@ -744,7 +761,7 @@ mod tests {
         let writer = DirectoryEntryToString::new(root_sys.to_path_buf());
 
         system
-            .walk_directory(&root_sys.join("foo.py"))
+            .walk_directory(&root_sys.join(".hidden.py"))
             .standard_filters(true)
             .run(|| {
                 Box::new(|entry| {
@@ -756,7 +773,7 @@ mod tests {
         assert_eq!(
             writer.to_string(),
             r#"{
-    "foo.py": (
+    ".hidden.py": (
         File,
         0,
     ),
