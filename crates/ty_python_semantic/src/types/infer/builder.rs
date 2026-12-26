@@ -7308,8 +7308,29 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             tcx
         };
 
-        // See if we already have a cached entry for this expression.
         let expression_key = expression.into();
+
+        // Nominal and dynamic targets don't change a literal's type. Share one result
+        // across those targets and inference without an expected type.
+        if self.can_share_literal_type(expression, tcx) {
+            let cached = expression_cache
+                .borrow()
+                .literals
+                .get(&expression_key)
+                .copied();
+            if let Some(ty) = cached {
+                self.store_expression_type(expression, ty);
+                return ty;
+            }
+
+            let ty = self.infer_expression_uncached(expression, tcx);
+            if let Some(cache) = &self.expression_cache {
+                cache.borrow_mut().literals.insert(expression_key, ty);
+            }
+            return ty;
+        }
+
+        // See if we already have a cached entry for this expression and context.
         let cache_entry = expression_cache.borrow().get(expression_key, tcx).cloned();
 
         match cache_entry {
@@ -7328,13 +7349,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
-    /// Whether we know before inference that we can use an [`ExpressionCacheEntry::TypeOnly`].
+    /// Whether inference records only a literal's type and gives the same result without `tcx`.
     ///
     /// For example, when checking `f([1, 2, 3])` against overloads, we can often cache
     /// each integer without speculating. In other contexts, we might interpret a string
     /// as an annotation or record its expected type for completions. During cycle recovery,
     /// we also need to replay the state that a speculative builder inherits.
-    fn can_cache_type_directly(&self, expression: &ast::Expr, tcx: TypeContext<'db>) -> bool {
+    fn can_share_literal_type(&self, expression: &ast::Expr, tcx: TypeContext<'db>) -> bool {
         expression.is_literal_expr()
             && matches!(
                 tcx.expected_type(),
@@ -7351,12 +7372,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         tcx: TypeContext<'db>,
         expression_key: ExpressionNodeKey,
     ) -> Type<'db> {
-        if self.can_cache_type_directly(expression, tcx) {
-            let ty = self.infer_expression_uncached(expression, tcx);
-            self.cache_expression(expression_key, tcx, ExpressionCacheEntry::TypeOnly(ty));
-            return ty;
-        }
-
         // Infer the expression independently so we can cache its inference results.
         let mut speculative_builder = self.speculate();
         let ty = speculative_builder.infer_expression_uncached(expression, tcx);
@@ -12633,6 +12648,9 @@ struct ChainedBooleanResult<'db> {
 /// of Salsa standalone expressions.
 #[derive(Default)]
 struct ExpressionCache<'db> {
+    /// Keep context-independent literal types separate from results that can carry
+    /// additional state (e.g., cycle recovery), even for the same expression.
+    literals: FxHashMap<ExpressionNodeKey, Type<'db>>,
     entries: FxHashMap<ExpressionNodeKey, ExpressionCacheEntries<'db>>,
 }
 
