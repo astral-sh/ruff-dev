@@ -202,10 +202,17 @@ impl ParsedModule {
     /// reduce the efficiency of our cache, so we should replace this with a more
     /// robust solution eventually: <https://github.com/astral-sh/ty/issues/3909>.
     pub fn load_then_clear_on_drop(&self, db: &dyn Db) -> ParsedModuleGuard {
+        let module = self.load(db);
         ParsedModuleGuard {
-            module: self.load(db),
-            clear_on_drop: self.is_file_closed(db).then(|| self.clone()),
+            _clear_on_drop: self.clear_on_drop_if_closed(db),
+            module,
         }
+    }
+
+    /// Returns a guard that clears the cached AST on drop if the file is currently closed.
+    /// Creating the guard does not load the AST.
+    pub fn clear_on_drop_if_closed(&self, db: &dyn Db) -> ClearOnDrop {
+        ClearOnDrop(self.is_file_closed(db).then(|| self.clone()))
     }
 
     fn is_file_closed(&self, db: &dyn Db) -> bool {
@@ -312,8 +319,8 @@ impl std::ops::Deref for ParsedModuleRef {
 
 /// A parsed module reference that clears the cached AST on drop if the file was closed when loaded.
 pub struct ParsedModuleGuard {
+    _clear_on_drop: ClearOnDrop,
     module: ParsedModuleRef,
-    clear_on_drop: Option<ParsedModule>,
 }
 
 impl std::ops::Deref for ParsedModuleGuard {
@@ -324,9 +331,13 @@ impl std::ops::Deref for ParsedModuleGuard {
     }
 }
 
-impl Drop for ParsedModuleGuard {
+/// Clears the cached AST on drop if the file was closed when the guard was created.
+#[must_use]
+pub struct ClearOnDrop(Option<ParsedModule>);
+
+impl Drop for ClearOnDrop {
     fn drop(&mut self) {
-        if let Some(module) = &self.clear_on_drop {
+        if let Some(module) = &self.0 {
             module.clear();
         }
     }
