@@ -991,6 +991,13 @@ impl<'db> PathAssignments<'db> {
                 continue;
             }
 
+            // Checking variance and pivot equivalence can be expensive. Remember a
+            // negative answer across walks without retaining a Salsa memo for the pair.
+            if !a_data.may_interact_with(db, env, b_data) {
+                storage.empty_sequent_pairs.insert(key);
+                continue;
+            }
+
             let Some(map) = SequentMap::for_constraint_pair(db, env, a_data, b_data, inferable)
             else {
                 continue;
