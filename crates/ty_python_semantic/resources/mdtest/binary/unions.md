@@ -142,3 +142,12 @@ def pack(a: DecimalDigit, b: DecimalDigit, c: DecimalDigit, d: DecimalDigit, fla
     high ^= low
     reveal_type(high)  # revealed: int
 ```
+
+Smaller fields retain every distinct literal, even when the fields overlap.
+
+```py
+def flags(x: Literal[0, 1], y: Literal[0, 2]):
+    reveal_type(x | y)  # revealed: Literal[0, 2, 1, 3]
+    reveal_type(x ^ y)  # revealed: Literal[0, 2, 1, 3]
+    reveal_type(x | x)  # revealed: Literal[0, 1]
+```

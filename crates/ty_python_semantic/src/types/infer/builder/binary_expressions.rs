@@ -11,6 +11,7 @@ use crate::types::diagnostic::{
 };
 use crate::types::function::OverloadLiteral;
 use crate::types::set_theoretic::RecursivelyDefined;
+use crate::types::set_theoretic::builder::MAX_NON_RECURSIVE_UNION_LITERALS;
 use crate::types::tuple::{TupleSpecBuilder, TupleType};
 use crate::types::typevar::TypeVarConstraints;
 use crate::types::{
@@ -133,6 +134,55 @@ impl LiteralResultBound {
                 inner_len: inner.len(),
             })
     }
+}
+
+/// Combine disjoint integer bit fields without building an intermediate union per left operand.
+fn combine_disjoint_bit_fields<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    lhs: UnionType<'db>,
+    rhs: UnionType<'db>,
+    op: ast::Operator,
+) -> Option<Type<'db>> {
+    if lhs.recursively_defined(db).is_yes() || rhs.recursively_defined(db).is_yes() {
+        return None;
+    }
+
+    let lhs = lhs.elements(db);
+    let rhs = rhs.elements(db);
+    let mask = |elements: &[Type<'db>]| {
+        elements
+            .iter()
+            .try_fold(0, |mask, ty| Some(mask | ty.as_int_literal()?))
+    };
+    if mask(lhs)? & mask(rhs)? != 0 {
+        return None;
+    }
+    if op == ast::Operator::BitAnd {
+        return Some(Type::int_literal(0));
+    }
+
+    // With disjoint bits, OR and XOR agree. Masking the result recovers each
+    // input, so every pair yields a distinct literal. We know the exact size
+    // of the union before enumerating any pairs.
+    let count = lhs.len().saturating_mul(rhs.len());
+    if count > MAX_NON_RECURSIVE_UNION_LITERALS {
+        let int = KnownClass::Int.to_instance(db, env);
+        return int.is_instance_of(db, KnownClass::Int).then_some(int);
+    }
+
+    let mut elements = Vec::with_capacity(count);
+    for left in lhs {
+        let left = left.as_int_literal()?;
+        for right in rhs {
+            elements.push(Type::int_literal(left | right.as_int_literal()?));
+        }
+    }
+    Some(Type::Union(UnionType::new(
+        db,
+        elements.into_boxed_slice(),
+        RecursivelyDefined::No,
+    )))
 }
 
 /// Repeated conditional concatenation can double the number of tuple alternatives at each step.
@@ -573,6 +623,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     ) -> Option<Type<'db>> {
         let env = self.program_environment();
         let db = self.db();
+
+        if matches!(
+            op,
+            ast::Operator::BitOr | ast::Operator::BitAnd | ast::Operator::BitXor
+        ) && let (Type::Union(lhs), Type::Union(rhs)) = (left_ty, right_ty)
+            && let Some(result) = combine_disjoint_bit_fields(db, env, lhs, rhs, op)
+        {
+            return Some(result);
+        }
 
         // Check for division by zero; this doesn't change the inferred type for the expression, but
         // may emit a diagnostic
