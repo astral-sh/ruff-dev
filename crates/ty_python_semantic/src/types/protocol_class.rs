@@ -513,6 +513,68 @@ impl<'db> ProtocolInterfaceView<'db> {
             })
     }
 
+    /// Try one inexpensive return-type comparison before following `Self` through different
+    /// specializations of a generic class.
+    pub(super) fn members_for_disjointness<'a>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: Type<'db>,
+    ) -> impl Iterator<Item = ProtocolMember<'a, 'db>>
+    where
+        'db: 'a,
+    {
+        let preferred = self.disjointness_candidate(db, env, other);
+        let name = preferred.as_ref().map(|member| member.name);
+        preferred.into_iter().chain(
+            self.members(db)
+                .filter(move |member| Some(member.name) != name),
+        )
+    }
+
+    fn disjointness_candidate(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: Type<'db>,
+    ) -> Option<ProtocolMember<'db, 'db>> {
+        let ClassType::Generic(_) = other.as_nominal_instance()?.ordinary_class(db)? else {
+            return None;
+        };
+        let mut members = self.members(db);
+        let first = members.next()?.single_method_return(db)?;
+        if !first.as_typevar()?.typevar(db).is_self(db) {
+            return None;
+        }
+
+        members.find_map(|member| {
+            let expected = member.single_method_return(db)?;
+            if !expected.is_builtin_literal_or_bool(db) {
+                return None;
+            }
+
+            // A protocol on the other side could itself lead to a recursive comparison.
+            // Only look through one layer of an alias or a type variable bound.
+            let Type::BoundMethod(method) = other
+                .member(db, env, member.name)
+                .ignore_possibly_undefined()?
+            else {
+                return None;
+            };
+            for signature in method.bound_signatures(db)?.iter() {
+                let actual = match signature.return_ty {
+                    Type::TypeAlias(alias) => alias.value_type(db),
+                    Type::TypeVar(tv) => tv.typevar(db).upper_bound(db, env)?,
+                    ty => ty,
+                };
+                if !actual.is_nominal_instance() || actual == expected {
+                    return None;
+                }
+            }
+            Some(member)
+        })
+    }
+
     pub(super) fn member_count(self, db: &'db dyn Db) -> usize {
         self.interface.member_count(db)
     }
@@ -2203,6 +2265,18 @@ impl<'a, 'db> ProtocolMember<'a, 'db> {
 
     pub(super) fn is_method(&self) -> bool {
         matches!(self.data.kind, ProtocolMemberKind::Method(..))
+    }
+
+    fn single_method_return(&self, db: &'db dyn Db) -> Option<Type<'db>> {
+        let ProtocolMemberKind::Method(Type::Callable(callable), ProtocolMethodKind::Instance) =
+            self.data.kind
+        else {
+            return None;
+        };
+        let [signature] = callable.signatures(db).overloads.as_slice() else {
+            return None;
+        };
+        Some(signature.return_ty)
     }
 
     /// Returns whether this member has a form supported by
