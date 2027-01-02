@@ -96,3 +96,112 @@ def check(value: int | str | None, flag: bool):
     isinstance(value, str) and (flag or reveal_type(value))  # revealed: str
     reveal_type(value)  # revealed: int | str
 ```
+
+## Repeated guards
+
+If all three clauses fail, `x` can be `None` or a string that differs from each tested literal.
+
+```py
+def check(x: str | None):
+    first_pair = (x is not None and x == "a") or (x is not None and x == "b")
+    if first_pair or (x is not None and x == "c"):
+        reveal_type(x)  # revealed: Literal["a", "b", "c"]
+    else:
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
+        if x is not None:
+            reveal_type(x)  # revealed: str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"]
+
+    if not (first_pair or x == "c"):
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"] & ~Literal["c"])
+```
+
+Since `False == 0`, failing the final comparison rules out both literals.
+
+```py
+def check_numbers(x: int | None):
+    first_pair = (x is not None and x == 2) or (x is not None and x == 3)
+    if not (first_pair or x == 0):
+        reveal_type(x)  # revealed: None | (int & ~Literal[2] & ~Literal[3] & ~Literal[0] & ~Literal[False])
+```
+
+## Checking for None alongside an aliased predicate
+
+`allowed` includes `None` in either ordering. After `present` excludes it, the separate `missing`
+check adds it back.
+
+```py
+def check(x: str | None):
+    missing = x is None
+    allowed = (x is None or x != "a") and (x is None or x != "b")
+    if missing or allowed:
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"])
+    if allowed or missing:
+        reveal_type(x)  # revealed: None | (str & ~Literal["a"] & ~Literal["b"])
+
+    present = allowed and x is not None
+    if present or missing:
+        x.upper()  # error: [missing-union-attribute]
+```
+
+## Combining repeated checks with a type guard
+
+A successful `is_text` call replaces the type of `x` with `str`. Checking `allowed` afterwards
+excludes both literals from that branch. The order of the checks also determines which of `int` and
+`None` appears first in the union.
+
+```py
+from typing import TypeGuard
+
+def is_text(x: object) -> TypeGuard[str]:
+    return isinstance(x, str)
+
+def check(x: object):
+    allowed = (x is None or x != "a") and (x is None or x != "b")
+    supported = is_text(x) or isinstance(x, int) or x is None
+    if allowed and supported:
+        reveal_type(x)  # revealed: str | None | int
+    if supported and allowed:
+        reveal_type(x)  # revealed: (str & ~Literal["a"] & ~Literal["b"]) | int | None
+    if supported and (allowed or is_text(x)):
+        reveal_type(x)  # revealed: str | int | None
+```
+
+## Repeated guards on an unannotated parameter
+
+When both clauses fail, we can exclude the tested literals from `Unknown`.
+
+```py
+def check(x):
+    if (x is not None and x == "a") or (x is not None and x == "b"):
+        return
+    reveal_type(x)  # revealed: Unknown & ~Literal["a"] & ~Literal["b"]
+```
+
+## Repeated guards after excluding a literal
+
+After the early return excludes `"b"`, `matches` can only be true for `"a"`.
+
+```py
+def check(x: str | None):
+    matches = (x is not None and x == "a") or (x is not None and x == "b")
+    if x == "b":
+        return
+    if matches:
+        reveal_type(x)  # revealed: Literal["a"]
+    else:
+        reveal_type(x)  # revealed: None | (str & ~Literal["b"] & ~Literal["a"])
+```
+
+## Overlapping identity checks
+
+Both `left` and `right` have type `list[Any]`. When `right` is `numbers`, the checks `x is numbers`
+and `x is right` can both succeed, so the union also includes `list[int]`.
+
+```py
+from typing import Any
+
+def check(x: object, left: list[Any], right: list[Any], numbers: list[int]):
+    if (x is left or x is numbers) and (x is right or x is None):
+        reveal_type(x)  # revealed: list[Any] | list[int]
+        x.append("bad")  # error: [invalid-argument-type]
+```
