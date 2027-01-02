@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
+use std::io::{BufWriter, Write as _};
 
 use rustc_hash::FxHashMap;
 use serde::{Serialize, Serializer};
@@ -7,11 +9,9 @@ use serde::{Serialize, Serializer};
 use ruff_source_file::{OneIndexed, SourceCode};
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::diagnostic::{
-    Diagnostic, DisplayDiagnosticConfig, LintName, RuleMetadata, SecondaryCode, Severity,
-};
+use crate::diagnostic::{Diagnostic, DisplayDiagnosticConfig, LintName, RuleMetadata, Severity};
 
-use super::{FileResolver, Renderer};
+use super::{FileResolver, FmtAdapter, Renderer};
 
 /// A renderer for producing SARIF 2.1.0-compliant JSON output.
 ///
@@ -42,22 +42,19 @@ impl<'a> SarifRenderer<'a> {
 }
 
 impl Renderer for SarifRenderer<'_> {
-    fn render(&self, f: &mut std::fmt::Formatter, diagnostics: &[Diagnostic]) -> std::fmt::Result {
-        let results = diagnostics
-            .iter()
-            .map(|diagnostic| SarifResult::from_message(diagnostic, self.resolver, self.config))
-            .collect::<Vec<_>>();
-
+    fn render(&self, f: &mut fmt::Formatter, diagnostics: &[Diagnostic]) -> fmt::Result {
         let mut unique_rules = HashMap::new();
-        for result in &results {
-            if let Some(name) = result.lint_name {
+        for diagnostic in diagnostics {
+            if let Some(name) = diagnostic.id().as_lint() {
+                let code = rule_id(diagnostic, self.config);
+                let level = SarifLevel::from(diagnostic.severity());
                 // A rule's severity can differ between files. Keep one descriptor per rule,
                 // using its highest reported severity for GitHub's `problem.severity`;
                 // each result retains its own level.
                 unique_rules
-                    .entry((name, result.rule_id.as_str()))
-                    .and_modify(|level: &mut SarifLevel| *level = (*level).max(result.level))
-                    .or_insert(result.level);
+                    .entry((name, code))
+                    .and_modify(|max: &mut SarifLevel| *max = (*max).max(level))
+                    .or_insert(level);
             }
         }
         let mut rules: Vec<SarifRule> = unique_rules
@@ -88,13 +85,24 @@ impl Renderer for SarifRenderer<'_> {
                         version: self.version,
                     },
                 },
-                results: &results,
+                results: SarifResults {
+                    diagnostics,
+                    resolver: self.resolver,
+                    config: self.config,
+                },
             }],
         };
-        write!(f, "{:#}", serde_json::json!(output))
+        let mut writer = BufWriter::new(FmtAdapter { fmt: f });
+        let result = serde_json::to_writer_pretty(&mut writer, &output)
+            .map_err(|_| fmt::Error)
+            .and_then(|()| writer.flush().map_err(|_| fmt::Error));
+        // A formatter can fail after writing part of a buffer. Don't retry it on drop.
+        let _ = writer.into_parts();
+        result
     }
 }
 
+// Keep fields in key order to preserve the output previously sorted by serde_json::Value.
 #[derive(Serialize)]
 struct SarifOutput<'a> {
     #[serde(rename = "$schema")]
@@ -105,7 +113,7 @@ struct SarifOutput<'a> {
 
 #[derive(Serialize)]
 struct SarifRun<'a> {
-    results: &'a [SarifResult<'a>],
+    results: SarifResults<'a>,
     tool: SarifTool<'a>,
 }
 
@@ -176,38 +184,28 @@ struct SarifReportingConfiguration {
     level: Option<SarifLevel>,
 }
 
-#[derive(Debug)]
-enum RuleCode<'a> {
-    SecondaryCode(&'a SecondaryCode),
-    LintId(&'a str),
-}
-
-impl RuleCode<'_> {
-    fn as_str(&self) -> &str {
-        match self {
-            RuleCode::SecondaryCode(code) => code.as_str(),
-            RuleCode::LintId(id) => id,
-        }
+fn rule_id<'a>(diagnostic: &'a Diagnostic, config: &DisplayDiagnosticConfig) -> &'a str {
+    if config.preview && !config.prefer_rule_codes {
+        diagnostic.id().as_str()
+    } else {
+        diagnostic.secondary_code_or_id()
     }
 }
 
-impl Serialize for RuleCode<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
+/// The results array, serialized one diagnostic at a time.
+struct SarifResults<'a> {
+    diagnostics: &'a [Diagnostic],
+    resolver: &'a dyn FileResolver,
+    config: &'a DisplayDiagnosticConfig,
 }
 
-impl<'a> RuleCode<'a> {
-    fn from_diagnostic(code: &'a Diagnostic, config: &'a DisplayDiagnosticConfig) -> Self {
-        match code.secondary_code() {
-            Some(diagnostic) if !config.preview || config.prefer_rule_codes => {
-                Self::SecondaryCode(diagnostic)
-            }
-            _ => Self::LintId(code.id().as_str()),
-        }
+impl Serialize for SarifResults<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.diagnostics.iter().map(|diagnostic| {
+                SarifResult::from_message(diagnostic, self.resolver, self.config)
+            }),
+        )
     }
 }
 
@@ -223,9 +221,7 @@ struct SarifResult<'a> {
     level: SarifLevel,
     locations: Vec<SarifLocation>,
     message: SarifMessage<'a>,
-    rule_id: RuleCode<'a>,
-    #[serde(skip)]
-    lint_name: Option<LintName>,
+    rule_id: &'a str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -407,14 +403,13 @@ impl<'a> SarifResult<'a> {
         });
 
         Self {
-            rule_id: RuleCode::from_diagnostic(diagnostic, config),
+            rule_id: rule_id(diagnostic, config),
             level: SarifLevel::from(diagnostic.severity()),
             message: SarifMessage {
                 text: diagnostic.concise_message().to_str(),
             },
             fixes,
             locations,
-            lint_name: diagnostic.id().as_lint(),
         }
     }
 }
