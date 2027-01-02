@@ -10,7 +10,7 @@ use crate::metadata::options::{
     AnalysisOptionsContext, InnerOverrideOptions, Options, OutputFormat,
 };
 use crate::script::inline_script_options;
-use crate::{Db, glob::IncludeExcludeFilter};
+use crate::{Db, Project, glob::IncludeExcludeFilter};
 
 /// The resolved [`super::Options`] for the project.
 ///
@@ -19,10 +19,8 @@ use crate::{Db, glob::IncludeExcludeFilter};
 /// It's also not required that this structure precisely resembles the TOML schema, although
 /// it's encouraged to use a similar structure.
 ///
-/// It's worth considering to adding a salsa query for specific settings to
-/// limit the blast radius when only some settings change. For example,
-/// changing the terminal settings shouldn't invalidate any core type-checking queries.
-/// This can be achieved by adding a salsa query for the type checking specific settings.
+/// Prefer queries for individual settings when checking files. Reading all the settings
+/// would invalidate the result on unrelated changes, such as a different output format.
 ///
 /// Settings that are part of [`ty_python_core::program::ProgramSettings`] are not included here.
 #[derive(Clone, Debug, Eq, PartialEq, get_size2::GetSize)]
@@ -31,7 +29,7 @@ pub struct Settings {
     pub(super) rules: Arc<RuleSelection>,
     pub(super) terminal: TerminalSettings,
     pub(super) src: SrcSettings,
-    pub(super) analysis: AnalysisSettings,
+    pub(super) analysis: Arc<AnalysisSettings>,
 
     /// Settings for configuration overrides that apply to specific file patterns.
     ///
@@ -46,16 +44,8 @@ impl Settings {
         self.baseline.as_deref()
     }
 
-    fn rules(&self) -> &RuleSelection {
-        &self.rules
-    }
-
     pub(crate) fn src(&self) -> &SrcSettings {
         &self.src
-    }
-
-    pub(crate) fn to_rules(&self) -> Arc<RuleSelection> {
-        self.rules.clone()
     }
 
     pub fn terminal(&self) -> &TerminalSettings {
@@ -65,9 +55,28 @@ impl Settings {
     fn overrides(&self) -> &[Override] {
         &self.overrides
     }
+}
 
-    fn analysis(&self) -> &AnalysisSettings {
-        &self.analysis
+#[salsa::tracked]
+impl Project {
+    /// Returns the configured baseline path, if any.
+    ///
+    /// Every file check consults the baseline, even if only to see that it's disabled.
+    #[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
+    pub(crate) fn baseline_path(self, db: &dyn Db) -> Option<SystemPathBuf> {
+        self.settings(db).baseline.clone()
+    }
+
+    /// Returns the project rules before applying file overrides.
+    #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+    pub fn rules(self, db: &dyn Db) -> Arc<RuleSelection> {
+        Arc::clone(&self.settings(db).rules)
+    }
+
+    /// Returns the project analysis settings before applying file overrides.
+    #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+    fn analysis(self, db: &dyn Db) -> Arc<AnalysisSettings> {
+        Arc::clone(&self.settings(db).analysis)
     }
 }
 
@@ -235,7 +244,10 @@ fn merge_overrides(db: &dyn Db, overrides: Vec<Arc<InnerOverrideOptions>>, _: ()
 /// The resolved settings for a file.
 #[derive(Debug, Eq, PartialEq, Clone, get_size2::GetSize)]
 pub(crate) enum FileSettings {
-    /// The file uses the global settings.
+    /// The file uses the global settings. Adding an override for another file can leave
+    /// this result unchanged. Reading all of `Project::settings` here would defeat that reuse.
+    /// Keeping rules and analysis separate also protects queries that only read analysis
+    /// settings when a rule changes.
     Global,
 
     /// The file has specific override settings.
@@ -245,14 +257,14 @@ pub(crate) enum FileSettings {
 impl FileSettings {
     pub(crate) fn rules<'a>(&'a self, db: &'a dyn Db) -> &'a RuleSelection {
         match self {
-            FileSettings::Global => db.project().settings(db).rules(),
+            FileSettings::Global => db.project().rules(db),
             FileSettings::File(override_settings) => &override_settings.rules,
         }
     }
 
     pub(crate) fn analysis<'a>(&'a self, db: &'a dyn Db) -> &'a AnalysisSettings {
         match self {
-            FileSettings::Global => db.project().settings(db).analysis(),
+            FileSettings::Global => db.project().analysis(db),
             FileSettings::File(override_settings) => &override_settings.analysis,
         }
     }
@@ -294,5 +306,36 @@ impl OverrideSettings {
             AnalysisSettings::default()
         };
         Self { rules, analysis }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_db::files::system_path_to_file;
+    use ruff_db::system::DbWithWritableSystem as _;
+    use ruff_db::testing::assert_function_query_was_not_run;
+    use salsa::Setter;
+    use ty_python_semantic::Db as _;
+
+    use crate::db::testing::TestDb;
+    use crate::{Db as _, ProjectMetadata, check_file_impl};
+
+    #[test]
+    fn changing_terminal_settings_reuses_file_diagnostics() -> anyhow::Result<()> {
+        let mut db = TestDb::new(ProjectMetadata::new("test", "/project".into()));
+        db.write_file("/project/test.py", "x: int = 'wrong'\n")?;
+        let file = system_path_to_file(&db, "/project/test.py")?;
+        assert_eq!(db.check_file(file).len(), 1);
+        db.take_salsa_events();
+
+        let project = db.project();
+        let mut settings = project.settings(&db).clone();
+        settings.terminal.output_format = super::OutputFormat::Concise;
+        project.set_settings(&mut db).to(Box::new(settings));
+
+        assert_eq!(db.check_file(file).len(), 1);
+        let events = db.take_salsa_events();
+        assert_function_query_was_not_run(&db, check_file_impl, db.program_file(file), &events);
+        Ok(())
     }
 }
