@@ -1350,6 +1350,15 @@ def forward[U](left: Box[U], right: Box[int]):
     reveal_type(Box(left, right))  # revealed: Box[U@forward | int]
 ```
 
+The two arguments can provide the same union in different orders. Substituting their bounds into
+`A | B` should preserve the order from the first argument in each call.
+
+```py
+def combine_reordered(left: Box[str | int], right: Box[int | str]):
+    reveal_type(Box(left, right))  # revealed: Box[str | int]
+    reveal_type(Box(right, left))  # revealed: Box[int | str]
+```
+
 ### Calling a generic initializer on an existing instance
 
 An inherited initializer can infer its own type parameters from the arguments. Its explicit `self`
