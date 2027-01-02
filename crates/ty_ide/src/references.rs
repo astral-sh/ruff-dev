@@ -21,7 +21,7 @@ use ruff_python_ast::{
     name::Name,
     visitor::source_order::{SourceOrderVisitor, TraversalSignal},
 };
-use ruff_python_trivia::NameMatcher;
+use ruff_python_trivia::{NameMatcher, is_python_whitespace};
 use ruff_text_size::Ranged;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -228,6 +228,9 @@ fn references_for_search(
                 } else {
                     // Outside their defining files, parameters can be referenced via keyword
                     // argument labels (e.g. `f(param=...)`). Only consider keyword arguments here.
+                    if !may_have_keyword_argument(&source, search.target_text) {
+                        return Vec::new();
+                    }
                     references_for_keyword_arguments_in_file(db, other_file, search, mode)
                 }
             })
@@ -262,6 +265,32 @@ fn references_for_search(
     } else {
         Some(references)
     }
+}
+
+/// Whether the file could contain a keyword argument with this name. For example,
+/// a file may mention `self` hundreds of times without ever passing `self=...`.
+/// Only use this filter when searching keyword labels, not the parameter's defining file.
+fn may_have_keyword_argument(source: &str, name: &str) -> bool {
+    source.match_indices('=').any(|(offset, _)| {
+        // A named keyword argument requires an actual `=` token, even during
+        // error recovery (see `Parser::parse_arguments`). It can't start with `==`.
+        if source.as_bytes().get(offset + 1) == Some(&b'=') {
+            return false;
+        }
+
+        // Allow parenthesized names, e.g. `f((name)=value)`. A suffix match is
+        // enough here; the reference search checks the parsed name.
+        let before = source[..offset].trim_end_matches(|c| is_python_whitespace(c) || c == ')');
+        // Across lines there may be a comment or line continuation after the name.
+        if before.ends_with(name) || before.ends_with(['\n', '\r']) {
+            return true;
+        }
+        // A non-ASCII identifier such as `Key` might normalize to the name.
+        // Look past the ASCII suffix to see if it could be part of one.
+        before
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .ends_with(|c: char| !c.is_ascii())
+    })
 }
 
 fn references_for_keyword_arguments_in_file(
