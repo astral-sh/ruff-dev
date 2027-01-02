@@ -53,6 +53,152 @@ struct ActiveDiagram {
     fuel: u16,
 }
 
+/// Two kinds of query result have no consequences to replay. An empty
+/// result has no effect. A direct conflict only inserts a normalized edge.
+/// Preserve the exact input order and inference scope even for conflicts:
+/// the *result* is symmetric, but the sequent query need not be.
+#[derive(Default, Debug)]
+pub(super) struct TerminalPairs<'db> {
+    scope: Option<(super::Program<'db>, TypeVarSet<'db>)>,
+    rows: Vec<TerminalRow>,
+}
+
+#[derive(Default, Debug, Clone)]
+struct TerminalRow {
+    empty: u64,
+    conflicts: u64,
+    representative: Option<AtomicConstraintId>,
+}
+
+impl<'db> TerminalPairs<'db> {
+    fn rows(&mut self, scope: (super::Program<'db>, TypeVarSet<'db>)) -> &mut Vec<TerminalRow> {
+        if self.scope != Some(scope) {
+            self.rows.clear();
+            self.scope = Some(scope);
+        }
+        &mut self.rows
+    }
+}
+
+impl<'db> ConstraintSetStorage<'db> {
+    /// Import terminal maps into the path's conflict graph. Return other
+    /// maps for ordinary sequent import. Only small IDs get bit rows, so a
+    /// few large IDs cannot cause quadratic growth in a sparse arena.
+    fn pair_rules(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        inferable: TypeVarSet<'db>,
+        (a, a_data): (AtomicConstraintId, AtomicConstraint<'db>),
+        (b, b_data): (AtomicConstraintId, AtomicConstraint<'db>),
+        path: &mut DirectConflicts,
+    ) -> Option<&'db SequentMap<'db>> {
+        let program = env.program(db);
+        let i = a.into_inner().as_usize();
+        let j = b.into_inner().as_usize();
+        let small = i.max(j) < u64::BITS as usize;
+        let key = (program, inferable, a, b);
+        if small {
+            let rows = self.terminal_pairs.rows((program, inferable));
+            if let Some(row) = rows.get(i) {
+                if row.empty & (1 << j) != 0 {
+                    return None;
+                }
+                if row.conflicts & (1 << j) != 0 {
+                    // Only recorded after both normalized IDs fit the path graph.
+                    path.insert(row.representative.unwrap(), rows[j].representative.unwrap());
+                    return None;
+                }
+            }
+        } else if self.empty_sequent_pairs.contains(&key) {
+            return None;
+        }
+
+        let map = SequentMap::for_constraint_pair(db, env, a_data, b_data, inferable)?;
+        let rows = &mut self.terminal_pairs.rows;
+        match map.sequents.as_ref() {
+            [] => {
+                if small {
+                    if rows.len() <= i {
+                        rows.resize(i + 1, TerminalRow::default());
+                    }
+                    rows[i].empty |= 1 << j;
+                } else {
+                    self.empty_sequent_pairs.insert(key);
+                }
+                None
+            }
+            [SequentGroup::InputConflict(_)] if small => {
+                if rows.len() <= i.max(j) {
+                    rows.resize(i.max(j) + 1, TerminalRow::default());
+                }
+                if path.insert(self.conflict_vertex(a), self.conflict_vertex(b)) {
+                    self.terminal_pairs.rows[i].conflicts |= 1 << j;
+                    None
+                } else {
+                    Some(map)
+                }
+            }
+            _ => Some(map),
+        }
+    }
+
+    /// A representative only depends on the append-only atom arena. Once
+    /// established it is stable for all conflict edges sharing this vertex.
+    fn conflict_vertex(&mut self, id: AtomicConstraintId) -> AtomicConstraintId {
+        let i = id.into_inner().as_usize();
+        if let Some(representative) = self.terminal_pairs.rows[i].representative {
+            return representative;
+        }
+        let representative = self.constraint_representative(id);
+        self.terminal_pairs.rows[i].representative = Some(representative);
+        representative
+    }
+}
+
+/// Symmetric impossibility rules between positive assignments. Discovery lasts
+/// across backtracking, so rows only grow. Query against the path's own membership
+/// set so rollback and duplicate provenance need no separate accounting.
+#[derive(Default, Debug)]
+struct DirectConflicts(Vec<u64>);
+
+impl DirectConflicts {
+    /// Large or sparse IDs keep the ordinary sequent representation.
+    fn insert(&mut self, a: AtomicConstraintId, b: AtomicConstraintId) -> bool {
+        let a = a.into_inner().as_usize();
+        let b = b.into_inner().as_usize();
+        let last = a.max(b);
+        if last >= u64::BITS as usize {
+            return false;
+        }
+        if self.0.len() <= last {
+            self.0.resize(last + 1, 0);
+        }
+        self.0[a] |= 1 << b;
+        self.0[b] |= 1 << a;
+        true
+    }
+
+    fn conflicts(
+        &self,
+        assignment: Assignment<AtomicConstraintId>,
+        active: &FxIndexSet<Assignment<AtomicConstraintId>>,
+    ) -> bool {
+        let Assignment::Positive(id) = assignment else {
+            return false;
+        };
+        let Some(&row) = self.0.get(id.into_inner().as_usize()) else {
+            return false;
+        };
+        row != 0
+            && active.iter().any(|assignment| {
+                matches!(assignment, Assignment::Positive(peer)
+                if peer.into_inner().as_usize() < u64::BITS as usize
+                    && row & (1 << peer.into_inner().as_usize()) != 0)
+            })
+    }
+}
+
 /// The collection of constraints that we know to be true or false at a certain point when
 /// traversing a BDD.
 ///
@@ -83,6 +229,7 @@ struct ActiveDiagram {
 pub(crate) struct PathAssignments<'db> {
     /// All of the rules that we know for inferring derived constraints on the current path.
     sequents: Vec<LocalSequent>,
+    direct_conflicts: DirectConflicts,
     /// Indexed by the conclusion of a diagram implication.
     diagrams: IndexVec<DiagramId, &'db CachedDiagram<'db>>,
     /// During projection, each entry in `diagrams` also has a builder-local copy at the same index.
@@ -235,6 +382,7 @@ impl Default for PathAssignments<'_> {
     fn default() -> Self {
         Self {
             sequents: Vec::default(),
+            direct_conflicts: DirectConflicts::default(),
             diagrams: IndexVec::default(),
             projected_diagrams: None,
             active_diagrams: Vec::new(),
@@ -694,7 +842,10 @@ impl<'db> PathAssignments<'db> {
         // The length check is purely a performance heuristic. If the path contains
         // only a small fraction of the source constraints, it's cheaper to sort
         // the assignments on the path than to scan all the source constraints.
-        if self.sequents.is_empty() && source_orders.len() <= 2 * self.assignments.len() {
+        if self.sequents.is_empty()
+            && self.direct_conflicts.0.is_empty()
+            && source_orders.len() <= 2 * self.assignments.len()
+        {
             constraints.extend(source_orders.iter().enumerate().filter_map(|(order, &id)| {
                 // Only the exact constraint supplies this evidence, including its provenance.
                 self.positive_assignment_indices.get(id)?.as_ref()?;
@@ -886,6 +1037,16 @@ impl<'db> PathAssignments<'db> {
         let start = self.sequents.len();
         for group in &map.sequents {
             match group {
+                SequentGroup::InputConflict(rule) => {
+                    intern_sequents(
+                        db,
+                        env,
+                        storage,
+                        std::slice::from_ref(rule),
+                        self,
+                        construction,
+                    )?;
+                }
                 SequentGroup::Ungrouped(sequents) => {
                     intern_sequents(db, env, storage, sequents, self, construction)?;
                 }
@@ -984,23 +1145,19 @@ impl<'db> PathAssignments<'db> {
             } else {
                 (constraint, constraint_data, *existing, existing_data)
             };
-            let key = (env.program(db), inferable, a, b);
-            if storage.empty_sequent_pairs.contains(&key)
-                || self.pair_replay_consequents.contains_key(&(a, b))
-            {
+            if self.pair_replay_consequents.contains_key(&(a, b)) {
                 continue;
             }
-
-            let Some(map) = SequentMap::for_constraint_pair(db, env, a_data, b_data, inferable)
-            else {
+            let Some(map) = storage.pair_rules(
+                db,
+                env,
+                inferable,
+                (a, a_data),
+                (b, b_data),
+                &mut self.direct_conflicts,
+            ) else {
                 continue;
             };
-            // Empty maps have no path-local effects. Nonempty maps must still be
-            // imported once per walk, even when they produce no replay consequents.
-            if map.sequents.is_empty() {
-                storage.empty_sequent_pairs.insert(key);
-                continue;
-            }
             let added = self.add_sequents(db, env, storage, map, construction)?;
 
             // `projection_source_order` depends on knowing the order that sequents were discovered for
@@ -1192,6 +1349,17 @@ impl<'db> PathAssignments<'db> {
         )
         .map_err(PathError::Limit)?;
         let sequents_len = self.sequents.len();
+
+        // Every newly indexed conflict includes the assignment being discovered.
+        // Discovery must finish even on a rejected branch, as the other rules and
+        // their arena IDs persist across backtracking. No consequences are queued
+        // from a contradictory extension.
+        if self
+            .direct_conflicts
+            .conflicts(representative, &self.assignments_ignoring_provenance)
+        {
+            return Err(PathError::Conflict);
+        }
 
         // Previously discovered sequents can only start firing if the assignment that we just
         // added is one of their antecedents.
@@ -1696,5 +1864,63 @@ mod tests {
                 .unwrap();
             assert_eq!(walker.finish(), expected);
         }
+    }
+
+    #[test]
+    fn conflicts_survive_backtracking_but_assignments_do_not() -> Result<(), ProjectionError> {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        // Exercise both the bit-row and ordinary sequent representations.
+        for padding in [0, 64] {
+            let mut storage = ConstraintSetStorage::default();
+            let mut path = PathAssignments::default();
+            let t = create_typevar(db, "T");
+            for i in 0..padding {
+                let bound = ConcreteEquivalenceBound::new(
+                    ConstraintProvenance::INFERRED,
+                    t,
+                    Type::int_literal(i),
+                );
+                storage.intern_atomic_constraint(db, &env, bound.into());
+            }
+            let [int, string, validity] = [
+                (KnownClass::Int, ConstraintProvenance::INFERRED),
+                (KnownClass::Str, ConstraintProvenance::INFERRED),
+                (KnownClass::Int, ConstraintProvenance::VALIDITY),
+            ]
+            .map(|(ty, provenance)| {
+                let bound = ConcreteEquivalenceBound::new(provenance, t, ty.to_instance(db, &env));
+                storage.intern_atomic_constraint(db, &env, bound.into())
+            });
+            let mut assume = |path: &mut _, assignment| {
+                PathAssignments::assume(
+                    path,
+                    db,
+                    &env,
+                    &mut storage,
+                    TypeVarSet::All,
+                    assignment,
+                    UnspecializedTypeVarPolicy::Ignore,
+                    None,
+                    &ConstructionBudget::Unlimited,
+                )
+            };
+            let start = path.snapshot();
+            assert!(assume(&mut path, int.when_true())?);
+            assert!(!assume(&mut path, string.when_true())?);
+            assert_eq!(path.direct_conflicts.0.is_empty(), padding != 0);
+            path.truncate(&start);
+            assert!(assume(&mut path, string.when_true())?);
+            assert!(!assume(&mut path, validity.when_true())?);
+            path.truncate(&start);
+            assert!(assume(&mut path, string.when_false())?);
+            assert!(assume(&mut path, int.when_true())?);
+            // Start a new walk over the same arena, reusing the ordered result.
+            let mut fresh = PathAssignments::default();
+            assert!(assume(&mut fresh, int.when_true())?);
+            assert!(!assume(&mut fresh, string.when_true())?);
+        }
+        Ok(())
     }
 }
