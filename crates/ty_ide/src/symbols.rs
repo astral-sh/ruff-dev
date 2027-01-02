@@ -28,6 +28,7 @@ pub struct QueryPattern {
     re: Option<Regex>,
     original: String,
     original_is_exact: bool,
+    required_bytes: u32,
 }
 
 impl QueryPattern {
@@ -47,6 +48,7 @@ impl QueryPattern {
             re: Regex::new(&pattern).ok(),
             original: literal_query_string.to_string(),
             original_is_exact: false,
+            required_bytes: ascii_mask(literal_query_string).unwrap_or(0),
         }
     }
 
@@ -56,6 +58,7 @@ impl QueryPattern {
             re: None,
             original: symbol.to_string(),
             original_is_exact: true,
+            required_bytes: ascii_mask(symbol).unwrap_or(0),
         }
     }
 
@@ -65,6 +68,7 @@ impl QueryPattern {
             re: None,
             original: String::new(),
             original_is_exact: false,
+            required_bytes: 0,
         }
     }
 
@@ -131,11 +135,23 @@ impl PartialEq for QueryPattern {
 pub struct FlatSymbols {
     /// The symbols exported by a module.
     symbols: IndexVec<SymbolId, SymbolTree>,
+    /// Scan these together so a failed match doesn't have to load the name.
+    name_masks: IndexVec<SymbolId, u32>,
     /// The names found in an `__all__` for a module.
     ///
     /// This is `None` if the module has no `__all__` at module
     /// scope.
     all_names: Option<FxHashSet<Name>>,
+}
+
+/// Upper and lower case ASCII letters share the same low five bits. Collisions
+/// are fine: we still match the name when all the query bits are present.
+/// Leave Unicode case folding to the matcher if either string isn't ASCII.
+fn ascii_mask(text: &str) -> Option<u32> {
+    text.is_ascii().then(|| {
+        text.bytes()
+            .fold(0, |mask, byte| mask | (1u32 << (byte & 31)))
+    })
 }
 
 impl FlatSymbols {
@@ -169,10 +185,17 @@ impl FlatSymbols {
         &self,
         query: &QueryPattern,
     ) -> impl Iterator<Item = (SymbolId, SymbolInfo<'_>)> {
-        self.symbols
+        self.name_masks
             .iter_enumerated()
-            .filter(|(_, symbol)| query.is_match_symbol_name(&symbol.name))
-            .map(|(id, symbol)| (id, symbol.into()))
+            .filter_map(move |(id, mask)| {
+                if mask & query.required_bytes != query.required_bytes {
+                    return None;
+                }
+                let symbol = &self.symbols[id];
+                query
+                    .is_match_symbol_name(&symbol.name)
+                    .then(|| (id, symbol.into()))
+            })
     }
 
     /// Turns this flat sequence of symbols into a hierarchy of symbols.
@@ -842,6 +865,10 @@ impl<'db> SymbolVisitor<'db> {
         new.shrink_to_fit();
 
         FlatSymbols {
+            name_masks: new
+                .iter()
+                .map(|s| ascii_mask(&s.name).unwrap_or(u32::MAX))
+                .collect(),
             symbols: new,
             all_names: self.all_origin.map(|_| {
                 self.all_names.shrink_to_fit();
