@@ -76,6 +76,20 @@ def consume[T1, T2, S](function: Callable[[T1, T2], S], left: T1, right: T2) -> 
 reveal_type(consume(operator.mul, 1, 1))  # revealed: int
 ```
 
+## A shared concrete bound on the arguments and result
+
+Here both iterables supply a lower bound of `int` for the arguments to `mul`, and `sum` supplies an
+upper bound of `int` for its result. Relating the result type variable to the argument type
+variables through `int` can feed the multiplication protocol back into its own return type.
+
+```py
+import operator
+from typing import assert_type
+
+def checksum(digits: list[int], weights: list[int]):
+    assert_type(sum(map(operator.mul, digits, weights)), int)
+```
+
 ## Repeated substitutions across derived constraints
 
 The repeat-guard introduced in [ty#24660] only suppressed a follow-up substitution when the second

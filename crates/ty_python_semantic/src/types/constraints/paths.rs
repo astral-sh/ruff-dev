@@ -124,6 +124,11 @@ pub(crate) struct PathAssignments<'db> {
     /// discovery.
     independent_typevars: FxHashSet<TypeVarId>,
 
+    /// Only candidate inference can defer propagation through a shared concrete bound.
+    /// Implication checks and projection need all the consequences immediately.
+    defer_pivots: bool,
+    deferred_pivots: Vec<DeferredPivot<'db>>,
+
     /// Derived assignments that have been queued up to be added to the current path.
     assignment_queue: VecDeque<(Assignment<AtomicConstraintId>, AssignmentFuel)>,
 
@@ -132,6 +137,15 @@ pub(crate) struct PathAssignments<'db> {
     /// the most additional progress (more remaining fuel for this derivation chain, less overall
     /// fuel consumed).
     new_assignments: FxIndexMap<Assignment<AtomicConstraintId>, AssignmentFuel>,
+}
+
+/// A relation `S ≤ T` derived through a concrete bound `S ≤ P ≤ T`. The relation holds
+/// immediately. Once the path is complete we decide whether to propagate through it.
+#[derive(Clone, Copy, Debug)]
+struct DeferredPivot<'db> {
+    relation: AtomicConstraintId,
+    bound: Type<'db>,
+    remaining: u16,
 }
 
 /// New facts from assuming an edge. These ranges remain valid until we backtrack.
@@ -147,6 +161,8 @@ pub(super) struct PathSnapshot {
     assignments_ignoring_provenance: usize,
     substituted_constraints: usize,
     fuel_undo: usize,
+    defer_pivots: bool,
+    deferred_pivots: usize,
     remaining_overall_fuel: u16,
 }
 
@@ -250,6 +266,8 @@ impl Default for PathAssignments<'_> {
             single_replay_consequents: FxHashMap::default(),
             pair_replay_consequents: FxHashMap::default(),
             independent_typevars: FxHashSet::default(),
+            defer_pivots: false,
+            deferred_pivots: Vec::new(),
             assignment_queue: VecDeque::default(),
             new_assignments: FxIndexMap::default(),
         }
@@ -257,6 +275,11 @@ impl Default for PathAssignments<'_> {
 }
 
 impl<'db> PathAssignments<'db> {
+    /// Defer propagation through shared concrete bounds until candidate validation.
+    pub(super) fn defer_concrete_pivots(&mut self) {
+        self.defer_pivots = true;
+    }
+
     pub(super) fn for_projection(mut self) -> Self {
         self.projected_diagrams = Some(IndexVec::default());
         self
@@ -576,6 +599,85 @@ impl<'db> PathAssignments<'db> {
         }
     }
 
+    /// Complete the current candidate path, returning any new diagrams to visit or
+    /// `None` if propagating a deferred relation exposed a contradiction.
+    pub(super) fn propagate_deferred_pivots(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        inferable: TypeVarSet<'db>,
+        policy: UnspecializedTypeVarPolicy,
+        construction: &ConstructionBudget,
+    ) -> Result<Option<Range<usize>>, ProjectionError> {
+        let start = self.active_diagrams.len();
+        if self.deferred_pivots.is_empty() {
+            return Ok(Some(start..start));
+        }
+
+        // Include declared bounds in this decision. An equality may have appeared
+        // before or after the relation, or on only one alternative.
+        self.defer_pivots = false;
+        let has_negative = self
+            .assignments
+            .keys()
+            .any(|a| matches!(a, Assignment::Negative(_)));
+        for index in 0..self.deferred_pivots.len() {
+            let DeferredPivot {
+                relation,
+                bound,
+                remaining,
+            } = self.deferred_pivots[index];
+            let Some(&(source, existing)) = self.assignments.get(&relation.when_true()) else {
+                // The overall fuel budget prevented admission of the relation.
+                continue;
+            };
+            if existing >= remaining {
+                // Another proof (including a direct input) already propagated this far.
+                continue;
+            }
+
+            // If S = P or T = P, substituting that endpoint in S ≤ T gives one of
+            // the original bounds. Propagating through S ≤ T again can instead feed
+            // T ≤ SupportsMul[U, S] back into S, producing ever deeper protocols.
+            // A negation can refute a specific intermediate consequence, so always
+            // propagate on paths containing a negative assignment.
+            let TypeVarRange(range) = storage.atomic_constraint_data(relation) else {
+                unreachable!()
+            };
+            if !has_negative
+                && self.positive_constraints().any(|(id, _)| {
+                    matches!(
+                        storage.atomic_constraint_data(id),
+                        ConcreteEquivalence(eq) if eq.bound == bound
+                            && (eq.typevar == range.left || eq.typevar == range.right)
+                    )
+                })
+            {
+                continue;
+            }
+
+            // The original implication already paid for this assignment. Replenish
+            // it with its original source, just as for a second proof with more fuel.
+            self.assignment_queue
+                .push_back((relation.when_true(), AssignmentFuel::derived(0, remaining)));
+            match self.drain_assignment_queue(
+                db,
+                env,
+                storage,
+                inferable,
+                source,
+                policy,
+                construction,
+            ) {
+                Ok(()) => {}
+                Err(PathError::Conflict) => return Ok(None),
+                Err(PathError::Limit(error)) => return Err(error),
+            }
+        }
+        Ok(Some(start..self.active_diagrams.len()))
+    }
+
     pub(super) fn snapshot(&self) -> PathSnapshot {
         PathSnapshot {
             active_diagrams: self.active_diagrams.len(),
@@ -583,12 +685,16 @@ impl<'db> PathAssignments<'db> {
             assignments_ignoring_provenance: self.assignments_ignoring_provenance.len(),
             substituted_constraints: self.substituted_constraints.len(),
             fuel_undo: self.fuel_undo.len(),
+            defer_pivots: self.defer_pivots,
+            deferred_pivots: self.deferred_pivots.len(),
             remaining_overall_fuel: self.remaining_overall_fuel,
         }
     }
 
     pub(super) fn truncate(&mut self, snapshot: &PathSnapshot) {
         self.active_diagrams.truncate(snapshot.active_diagrams);
+        self.defer_pivots = snapshot.defer_pivots;
+        self.deferred_pivots.truncate(snapshot.deferred_pivots);
         self.assignment_queue.clear();
         self.pending_substitutions.clear();
         // A branch can replenish an assignment more than once. Restore in reverse order while
@@ -680,8 +786,8 @@ impl<'db> PathAssignments<'db> {
         result
     }
 
-    /// Return the active candidate constraints in source order, each with its source order
-    /// and whether the path assumes it directly.
+    /// Return all positive constraints in source order, each with its source order and
+    /// whether the path assumes it directly. This includes inputs replaced by substitution.
     pub(super) fn ordered_constraints(
         &self,
         source_orders: &FxIndexSet<AtomicConstraintId>,
@@ -702,14 +808,10 @@ impl<'db> PathAssignments<'db> {
             }));
         } else {
             for (id, source) in self.positive_constraints() {
-                // Ignore constraints that we replaced on this path when we substituted an exact
-                // type for a type variable.
-                if !self.constraint_is_substituted(id) {
-                    let order = source_orders
-                        .get_index_of(&source)
-                        .expect("every TDD constraint should have a source order");
-                    constraints.push((id, order, id == source));
-                }
+                let order = source_orders
+                    .get_index_of(&source)
+                    .expect("every TDD constraint should have a source order");
+                constraints.push((id, order, id == source));
             }
             // Several derived constraints can share a source. `positive_constraints` yields
             // them in a stable order, so use a stable sort to preserve that order within ties.
@@ -1374,11 +1476,50 @@ impl<'db> PathAssignments<'db> {
         }
         let available_fuel = ante1_fuel.min(ante2_fuel);
         if let Some(post_fuel) = available_fuel.checked_sub(fuel_cost) {
+            // Zero fuel keeps S ≤ T available for solution selection and direct
+            // contradictions. A stronger proof can still replenish it as usual.
+            let post_fuel = if self.defer_pivots
+                && post_fuel > 0
+                && matches!(constraint, TypeVarRange(_))
+                && let Some(bound) = Self::concrete_pivot(storage, ante1, ante2)
+            {
+                self.deferred_pivots.push(DeferredPivot {
+                    relation: post,
+                    bound,
+                    remaining: post_fuel,
+                });
+                0
+            } else {
+                post_fuel
+            };
             self.enqueue_assignment(
                 post.when_true(),
                 AssignmentFuel::derived(fuel_cost, post_fuel),
             );
         }
+    }
+
+    /// Returns the common concrete bound in `S ≤ P ≤ T`, if any.
+    fn concrete_pivot(
+        storage: &ConstraintSetStorage<'db>,
+        ante1: AtomicConstraintId,
+        ante2: AtomicConstraintId,
+    ) -> Option<Type<'db>> {
+        let left = storage.atomic_constraint_data(ante1);
+        let right = storage.atomic_constraint_data(ante2);
+        let (Some((_, pivot)), Some((_, other))) = (left.as_concrete(), right.as_concrete()) else {
+            return None;
+        };
+        if pivot != other || !left.provenance().is_evidence() || !right.provenance().is_evidence() {
+            return None;
+        }
+        let first = storage.constraint_support(ante1.into_inner());
+        let second = storage.constraint_support(ante2.into_inner());
+        if !first.is_complete() || !second.is_complete() || first.overlaps_with(second) {
+            return None;
+        }
+
+        Some(pivot)
     }
 
     fn check_single_implication(

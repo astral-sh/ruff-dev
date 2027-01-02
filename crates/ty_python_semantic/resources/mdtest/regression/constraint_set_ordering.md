@@ -114,6 +114,151 @@ def choices[V: (int, bytes), T: (bytes, int, str), U: (int, str, None)]() -> Non
     reveal_type((rejected | linked).solutions(inferable=tuple[T, U, V]))
 ```
 
+## An impossible alternative cannot supply inference evidence
+
+The viable path requires `int ≤ T ≤ SupportsAdd[S, int]`. Comparing `int.__add__` with the protocol
+lets us derive `S ≤ int`. Only the rejected path supplies that bound directly. Adding it in either
+order should leave the solution for the viable path unchanged.
+
+```py
+from _typeshed import SupportsAdd
+from ty_extensions._internal import ConstraintSet
+
+def check[S, T]() -> None:
+    viable = ConstraintSet.range(int, T, SupportsAdd[S, int])
+    rejected = ConstraintSet.range(str, S, int)
+
+    reveal_type(rejected.solutions(inferable=tuple[S, T]))  # revealed: None
+    # revealed: tuple[Solution[T=int | S@check, S=int & T@check & SupportsAdd[S@check, int]]]
+    reveal_type(viable.solutions(inferable=tuple[S, T]))
+    # revealed: tuple[Solution[T=int | S@check, S=int & T@check & SupportsAdd[S@check, int]]]
+    reveal_type((viable | rejected).solutions(inferable=tuple[S, T]))
+    # revealed: tuple[Solution[T=int | S@check, S=int & T@check & SupportsAdd[S@check, int]]]
+    reveal_type((rejected | viable).solutions(inferable=tuple[S, T]))
+```
+
+The input can also supply `S ≤ int` directly. Whether we see that bound before or after deriving it,
+`S ≤ T` still contributes `S` to the lower bound of `T`. The union members can appear in either
+order.
+
+```py
+from ty_extensions import static_assert
+from ty_extensions._internal import TypeOf, is_subtype_of
+
+def direct_bound[S, T]() -> None:
+    viable = ConstraintSet.range(int, T, SupportsAdd[S, int])
+    direct = ConstraintSet.upper_bound(S, int)
+    rejected = ConstraintSet.range(str, S, bytes)
+
+    first = (viable & (direct | rejected)).solutions_for(T, inferable=tuple[S, T])
+    last = ((direct | rejected) & viable).solutions_for(T, inferable=tuple[S, T])
+    reveal_type(first)  # revealed: tuple[Solution[T=int | S@direct_bound]]
+    reverse = ConstraintSet.lower_bound(S | int, T).solutions_for(T, inferable=tuple[S, T])
+    static_assert(is_subtype_of(TypeOf[last], TypeOf[first] | TypeOf[reverse]))
+```
+
+## Two proofs of the same relation
+
+We already know `S ≤ T` through `int`. The rejected alternative introduces `bool ≤ T`, which follows
+from `int ≤ T` on the viable path. Deriving `S ≤ T` a second way through `bool` should leave the
+solution for `T` unchanged.
+
+```py
+from ty_extensions._internal import ConstraintSet
+
+def through_bool[S, T]() -> None:
+    viable = ConstraintSet.range(int, T, int | list[S]) & ConstraintSet.upper_bound(S, int) & ConstraintSet.upper_bound(S, bool)
+    rejected = ConstraintSet.range(bool, T, str)
+
+    reveal_type(rejected.solutions(inferable=tuple[S, T]))  # revealed: None
+    # revealed: tuple[Solution[T=int | S@through_bool]]
+    reveal_type(viable.solutions_for(T, inferable=tuple[S, T]))
+    # revealed: tuple[Solution[T=int | S@through_bool]]
+    reveal_type((viable | rejected).solutions_for(T, inferable=tuple[S, T]))
+    # revealed: tuple[Solution[T=int | S@through_bool]]
+    reveal_type((rejected | viable).solutions_for(T, inferable=tuple[S, T]))
+```
+
+## Alternatives supply different bounds directly
+
+Comparing the tuple elements with the two addition protocols gives us both `S ≤ int` and `U ≤ int`.
+Each alternative also supplies one of those bounds directly. Both variables must contribute to the
+lower bound of `T` regardless of which alternative we visit first.
+
+```py
+from _typeshed import SupportsAdd
+from ty_extensions import static_assert
+from ty_extensions._internal import ConstraintSet, TypeOf, is_subtype_of
+
+def direct_inputs[S, T, U, V]() -> None:
+    s = ConstraintSet.upper_bound(S, int)
+    u = ConstraintSet.upper_bound(U, int)
+    pair = ConstraintSet.range(
+        tuple[int, int],
+        V,
+        tuple[SupportsAdd[S, int], SupportsAdd[U, int]] | tuple[SupportsAdd[V, int], int],
+    )
+    target = ConstraintSet.range(int, T, SupportsAdd[int, T])
+    inferable = tuple[S, T, U, V]
+    left = (target & (s | u) & pair).solutions_for(T, inferable=inferable)
+    right = (target & (u | s) & pair).solutions_for(T, inferable=inferable)
+
+    # The solver can keep both paths when the union members appear in different orders.
+    # Every solution must include all three members.
+    su = ConstraintSet.lower_bound(int | S | U, T).solutions_for(T, inferable=inferable)[0]
+    us = ConstraintSet.lower_bound(int | U | S, T).solutions_for(T, inferable=inferable)[0]
+    solution = TypeOf[su] | TypeOf[us]
+    expected = tuple[solution, *tuple[solution, ...]]
+    static_assert(is_subtype_of(TypeOf[left], expected))
+    static_assert(is_subtype_of(TypeOf[right], expected))
+```
+
+## A negated constraint on an impossible alternative
+
+The constraints on `U` are contradictory. Whether we encounter the negation before or after finding
+that contradiction, the only solution should have the same bindings for `S` and `T` as the viable
+path alone.
+
+```py
+from typing import assert_type
+from ty_extensions._internal import ConstraintSet, TypeOf
+
+def negated[S, T, U]() -> None:
+    viable = ConstraintSet.range(int, T, int | list[S]) & ConstraintSet.upper_bound(S, int)
+    rejected = ConstraintSet.range(str, U, bytes)
+    negative = ~ConstraintSet.upper_bound(U, int)
+    inferable = tuple[S, T, U]
+
+    reveal_type((rejected & negative).solutions(inferable=inferable))  # revealed: None
+    reveal_type((negative & rejected).solutions(inferable=inferable))  # revealed: None
+    reveal_type(viable.solutions_for(T, inferable=inferable))  # revealed: tuple[Solution[T=int | S@negated]]
+    expected = viable.solutions(inferable=inferable)
+    assert_type((viable | (rejected & negative)).solutions(inferable=inferable), TypeOf[expected])
+    assert_type((viable | (negative & rejected)).solutions(inferable=inferable), TypeOf[expected])
+```
+
+## Alternatives with different numbers of derived bounds
+
+Both alternatives imply `S ≤ int ≤ T`. The first fixes `S` to `int`, while the second leaves `S` in
+the solution for `T`. The number of bounds derived from the common inputs should not change which
+solution comes first.
+
+```py
+from _typeshed import SupportsAdd
+from ty_extensions._internal import ConstraintSet
+
+def shared[S, T, U]() -> None:
+    common = ConstraintSet.range(int, T, SupportsAdd[S, int]) & ConstraintSet.upper_bound(S, int)
+    fixed = ConstraintSet.lower_bound(int, S)
+    other = ConstraintSet.lower_bound(str, U)
+    inferable = tuple[S, T, U]
+
+    # revealed: tuple[Solution[T=int], Solution[T=int | S@shared]]
+    reveal_type((common & (fixed | other)).solutions_for(T, inferable=inferable))
+    # revealed: tuple[Solution[T=int | S@shared], Solution[T=int]]
+    reveal_type((common & (other | fixed)).solutions_for(T, inferable=inferable))
+```
+
 ## Nested transitive constraints and an unrelated alternative
 
 In `((T ≤ list[U]) ∧ (U ≤ int) ∧ (list[int] ≤ T)) | (bytes ≤ V)`, the two sides of the union are

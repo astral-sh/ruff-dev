@@ -4901,6 +4901,7 @@ impl<'db> CandidateSolutions<'db> {
             source_orders.unwrap_or_else(|| storage.calculate_source_orders(source_order));
         let (walker, mut path) =
             SolutionWalker::for_node(db, env, storage, source_orders, inferable, context, node);
+        path.defer_concrete_pivots();
         let mut walker = walker
             .with_unspecialized_type_var_policy(unspecialized_type_var_policy)
             .with_search(search);
