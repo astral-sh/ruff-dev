@@ -3,12 +3,10 @@ use std::time::Instant;
 
 use lsp_types::InlayHintRequest;
 use lsp_types::{InlayHintParams, Uri};
-use ruff_db::files::File;
 use ty_ide::{InlayHintKind, InlayHintLabel, InlayHintTextEdit, inlay_hints};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 
-use crate::PositionEncoding;
-use crate::document::{RangeExt, TextSizeExt, ToLink};
+use crate::document::{LocationConverter, RangeConverter, RangeExt};
 use crate::server::api::traits::{
     BackgroundDocumentRequestHandler, RequestHandler, RetriableRequestHandler,
 };
@@ -59,15 +57,15 @@ impl BackgroundDocumentRequestHandler for InlayHintRequestHandler {
             workspace_settings.inlay_hints(),
         );
 
+        let ranges = RangeConverter::new(db, file, snapshot.encoding());
+        // Reuse URIs across hints. Even one `dict[str, list[int]]` can link to builtins.pyi four times.
+        let mut locations = LocationConverter::new(db, snapshot.encoding());
         let inlay_hints: Vec<lsp_types::InlayHint> = inlay_hints
             .into_iter()
             .filter_map(|hint| {
                 Some(lsp_types::InlayHint {
-                    position: hint
-                        .position
-                        .to_lsp_position(db, file, snapshot.encoding())?
-                        .local_position(),
-                    label: inlay_hint_label(&hint.label, db, snapshot.encoding()),
+                    position: ranges.to_local_position(hint.position)?,
+                    label: inlay_hint_label(&hint.label, &mut locations),
                     kind: Some(inlay_hint_kind(&hint.kind)),
                     tooltip: None,
                     padding_left: None,
@@ -76,9 +74,7 @@ impl BackgroundDocumentRequestHandler for InlayHintRequestHandler {
                     text_edits: Some(
                         hint.text_edits
                             .into_iter()
-                            .filter_map(|text_edit| {
-                                inlay_hint_text_edit(text_edit, db, file, snapshot.encoding())
-                            })
+                            .filter_map(|text_edit| inlay_hint_text_edit(text_edit, &ranges))
                             .collect(),
                     ),
                 })
@@ -106,16 +102,13 @@ fn inlay_hint_kind(inlay_hint_kind: &InlayHintKind) -> lsp_types::InlayHintKind 
 
 fn inlay_hint_label(
     inlay_hint_label: &InlayHintLabel,
-    db: &ProjectDatabase,
-    encoding: PositionEncoding,
+    locations: &mut LocationConverter<'_>,
 ) -> lsp_types::Label {
     let mut label_parts = Vec::new();
     for part in inlay_hint_label.parts() {
         label_parts.push(lsp_types::InlayHintLabelPart {
             value: part.text().into(),
-            location: part
-                .target()
-                .and_then(|target| target.to_location(db, encoding)),
+            location: part.target().and_then(|target| locations.location(target)),
             tooltip: None,
             command: None,
         });
@@ -125,22 +118,12 @@ fn inlay_hint_label(
 
 fn inlay_hint_text_edit(
     inlay_hint_text_edit: InlayHintTextEdit,
-    db: &ProjectDatabase,
-    file: File,
-    encoding: PositionEncoding,
+    ranges: &RangeConverter<'_>,
 ) -> Option<lsp_types::TextEdit> {
     Some(lsp_types::TextEdit {
         range: lsp_types::Range {
-            start: inlay_hint_text_edit
-                .range
-                .start()
-                .to_lsp_position(db, file, encoding)?
-                .local_position(),
-            end: inlay_hint_text_edit
-                .range
-                .end()
-                .to_lsp_position(db, file, encoding)?
-                .local_position(),
+            start: ranges.to_local_position(inlay_hint_text_edit.range.start())?,
+            end: ranges.to_local_position(inlay_hint_text_edit.range.end())?,
         },
         new_text: inlay_hint_text_edit.new_text,
     })
