@@ -152,6 +152,36 @@ while random():
 reveal_type(i)  # revealed: int
 ```
 
+### Loop updates with a finite set of results
+
+```py
+from typing import Literal
+
+def bounded_updates(repeat: bool):
+    halved = 8
+    bounded = 0
+    annotated: Literal[0, 1, 2, 3] = 0
+    while repeat:
+        halved //= 2
+        annotated += 1  # error: [invalid-assignment] "Literal[1, 2, 3, 4]"
+        bounded = bounded + 1
+        if bounded == 4:
+            break
+    reveal_type(halved)  # revealed: Literal[8, 4, 2, 1, 0]
+    reveal_type(bounded)  # revealed: Literal[0, 1, 2, 3, 4]
+    reveal_type(annotated)  # revealed: Literal[0, 1, 2, 3]
+
+def unreachable_loop(start: Literal[1, 2], repeat: bool):
+    i = 0
+    while 0 < i:
+        i = start
+        while repeat:
+            i += 1
+        if i:
+            break
+    reveal_type(i)  # revealed: Literal[0]
+```
+
 ### A binding that didn't exist before the loop started
 
 ```py
