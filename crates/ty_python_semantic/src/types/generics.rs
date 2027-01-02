@@ -1931,6 +1931,37 @@ impl<'db> Specialization<'db> {
 }
 
 impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
+    /// When building a union of dictionaries, we compare each dictionary with many
+    /// others. Whether top materialization changes the target doesn't depend on the
+    /// source. Unlike the equivalence checks inside materialization, non-pure
+    /// redundancy starts with its own visitor, so there's no enclosing materialization
+    /// guard to preserve. Fall back to the local visitor if the query encounters a cycle.
+    #[expect(clippy::unnecessary_wraps, reason = "Salsa returns None during cycles")]
+    fn target_is_its_own_top(&self, db: &'db dyn Db, target: Specialization<'db>) -> bool {
+        #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+        fn unchanged_by_top_materialization<'db>(
+            db: &'db dyn Db,
+            target: Specialization<'db>,
+            program: Program<'db>,
+        ) -> Option<bool> {
+            let env = ProgramEnvironment::from_program(program);
+            let visitor = ApplyTypeMappingVisitor::new(&env);
+            Some(target == target.materialize_impl(db, MaterializationKind::Top, &visitor))
+        }
+
+        if target.materialization_kind(db).is_some() {
+            return true;
+        }
+        if !self.visitors.checked_redundancy_target.replace(true)
+            && let Some(unchanged) =
+                unchanged_by_top_materialization(db, target, self.env.program(db))
+        {
+            return unchanged;
+        }
+        target
+            == target.materialize_impl(db, MaterializationKind::Top, self.materialization_visitor)
+    }
+
     pub(super) fn check_specialization_pair(
         &self,
         db: &'db dyn Db,
@@ -1979,12 +2010,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             // due to the need to preserve Divergent markers.
             // TODO: Resolve that issue so we can compare top/bottom subtyping here.
             !matches!(self.relation, TypeRelation::Redundancy { pure: false })
-                || target
-                    == target.materialize_impl(
-                        db,
-                        MaterializationKind::Top,
-                        self.materialization_visitor,
-                    )
+                || self.target_is_its_own_top(db, target)
         ) {
             let source_top =
                 source.materialize_impl(db, MaterializationKind::Top, self.materialization_visitor);
