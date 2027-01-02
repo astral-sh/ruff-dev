@@ -4980,6 +4980,27 @@ class Independent: ...
 class JoinedAgain(Independent, Conflict): ...  # ok
 ```
 
+An annotation on the receiver can supply either side of the conflict, even if the name never appears
+in the class body. A slot in a subclass preserves that annotation.
+
+```py
+from typing import Generic, TypeVar
+
+T = TypeVar("T")
+
+class Field(Generic[T]):
+    def __init__(self, value: T):
+        self.value: T = value
+
+class FieldFirst(Field[int], String): ...  # error: [incompatible-attribute-override]
+class FieldLast(String, Field[int]): ...  # error: [incompatible-attribute-override]
+
+class Slotted(Field[int]):
+    __slots__ = ("value",)
+
+class SlotFirst(Slotted, String): ...  # error: [incompatible-attribute-override]
+```
+
 ## Explicit overrides with multiple bases
 
 An explicit annotation is checked against both bases. The error belongs to that annotation; there is
