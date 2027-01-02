@@ -583,6 +583,46 @@ impl ReplacementSource {
 }
 
 impl<'db> AtomicConstraint<'db> {
+    /// Whether these constraints can produce a sequent together.
+    ///
+    /// Sharing a variable doesn't guarantee that two bounds interact. For example,
+    /// T ≤ A | V and U ≤ B | V both mention V, but neither lets us substitute for
+    /// T or U. Only rule out inequalities on distinct variables here.
+    pub(super) fn may_interact_with(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: Self,
+    ) -> bool {
+        use AtomicConstraint::{ConcreteLower, ConcreteUpper};
+
+        let (Some((t, alpha)), Some((u, beta))) = (self.as_concrete(), other.as_concrete()) else {
+            return true;
+        };
+        if t.is_same_typevar_as(db, u) {
+            return true;
+        }
+
+        let can_substitute = |variance| {
+            alpha.variance_of(db, env, u.identity(db)).evaluate(db) == variance
+                || beta.variance_of(db, env, t.identity(db)).evaluate(db) == variance
+        };
+        match (self, other) {
+            // Tightening two lower bounds or two upper bounds preserves direction.
+            (ConcreteLower(_), ConcreteLower(_)) | (ConcreteUpper(_), ConcreteUpper(_)) => {
+                can_substitute(TypeVarVariance::Covariant)
+            }
+            // Opposite bounds can also give us T ≤ P ≤ U through a shared pivot P.
+            (ConcreteLower(lower), ConcreteUpper(upper))
+            | (ConcreteUpper(upper), ConcreteLower(lower)) => {
+                can_substitute(TypeVarVariance::Contravariant)
+                    || lower.shares_static_pivot(db, env, upper)
+            }
+            // An equality can substitute in other positions, including invariant ones.
+            _ => true,
+        }
+    }
+
     /// Tests a subset of the single implications we can derive between bounds on the same
     /// typevar. This lets the walker prove a conclusion without adding either it or any
     /// other consequences of the pair to the path.
@@ -1596,6 +1636,22 @@ impl<'db> ConcreteLowerBound<'db> {
         }
     }
 
+    fn shares_static_pivot(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: ConcreteUpperBound<'db>,
+    ) -> bool {
+        self.typevar.domain(db) == other.typevar.domain(db)
+            && other.bound != self.typevar.domain(db).bottom(db)
+            && other.bound != self.typevar.domain(db).top(db)
+            && self.bound.is_static_sequent_eligible(db, env)
+            && other.bound.is_static_sequent_eligible(db, env)
+            && other
+                .bound
+                .is_constraint_set_equivalent_to(db, env, self.bound)
+    }
+
     fn add_sequents_with_concrete_upper(
         self,
         db: &'db dyn Db,
@@ -1610,15 +1666,7 @@ impl<'db> ConcreteLowerBound<'db> {
 
             // `(T ≤ pivot) ∧ (pivot ≤ U) → (T ≤ U)` when both constraints use the same
             // statically eligible pivot type.
-            if self.typevar.domain(db) == other.typevar.domain(db)
-                && other.bound != self.typevar.domain(db).bottom(db)
-                && other.bound != self.typevar.domain(db).top(db)
-                && self.bound.is_static_sequent_eligible(db, env)
-                && other.bound.is_static_sequent_eligible(db, env)
-                && other
-                    .bound
-                    .is_constraint_set_equivalent_to(db, env, self.bound)
-            {
+            if self.shares_static_pivot(db, env, other) {
                 let provenance = ConstraintProvenance::derived(self.provenance, other.provenance);
                 let derived = TypeVarRangeBound::new(db, provenance, other.typevar, self.typevar);
                 map.add_pair_implication(self.into(), other.into(), derived.into());

@@ -1344,8 +1344,39 @@ impl<'db> Type<'db> {
             return true;
         }
 
-        self.when_constraint_set_equivalent_to_owned(db, env, other, TypeVarSet::All)
-            .query(|_constraints, when| when.is_always_satisfied_in_isolation(db, env))
+        // Cache the answer for the two types, independently of the variables they bound.
+        // Solving the constraints can compare bounds again, so keep it inside the query.
+        // As in `when_constraint_set_equivalent_to_owned`, start cycles at "always".
+        #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| true, heap_size=ruff_memory_usage::heap_size)]
+        fn is_constraint_set_equivalent_to_impl<'db>(
+            db: &'db dyn Db,
+            types: TypePair<'db>,
+        ) -> bool {
+            let env = ProgramEnvironment::from_program(types.program(db));
+            // As in EquivalenceChecker, check pure redundancy in both directions.
+            // Each direction must hold for every specialization. Checking them
+            // independently lets either search stop at its first counterexample.
+            let redundant = |source: Type<'db>, target: Type<'db>| {
+                ConstraintSetBuilder::is_always(db, &env, |constraints, goal| {
+                    source.query_relation(
+                        db,
+                        &env,
+                        target,
+                        constraints.unlimited(),
+                        TypeVarSet::All,
+                        TypeRelation::Redundancy { pure: true },
+                        TypeVarEvaluation::LazyForSolver,
+                        ConstraintProvenance::INFERRED,
+                        goal,
+                    )
+                })
+            };
+            let left = types.first(db);
+            let right = types.second(db);
+            redundant(left, right) && redundant(right, left)
+        }
+
+        is_constraint_set_equivalent_to_impl(db, TypePair::new(db, env.program(db), self, other))
     }
 
     fn when_equivalent_to_with_materialization_visitor<'c>(
