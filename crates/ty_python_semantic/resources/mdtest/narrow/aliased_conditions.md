@@ -1071,6 +1071,18 @@ def _(x: str | int | None):
             reveal_type(x)  # revealed: str | int | None
 ```
 
+### Using both outcomes of the same alias
+
+```py
+def _(x: str | bytes | int | None, allow_strings: bool):
+    is_string = isinstance(x, str) or isinstance(x, bytes)
+    allowed = (is_string and allow_strings) or (not is_string and x is not None)
+    if allowed:
+        reveal_type(x)  # revealed: str | bytes | int
+    else:
+        reveal_type(x)  # revealed: str | bytes | None
+```
+
 ## Simple name aliases do not have a narrowing effect
 
 This is a technical limitation: simple name aliases are so common in real-world Python code that

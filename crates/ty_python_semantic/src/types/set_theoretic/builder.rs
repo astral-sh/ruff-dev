@@ -656,7 +656,7 @@ impl<'db> Type<'db> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum UnionElement<'db> {
     Type(Type<'db>),
     // A map from integer literals to their promotability.
@@ -1197,6 +1197,13 @@ impl<'db> UnionBuilder<'db> {
     pub(crate) fn add_in_place(&mut self, ty: Type<'db>) {
         ty.assert_not_recursive_var();
         self.add_in_place_impl(ty, &mut vec![]);
+    }
+
+    /// Can this input be skipped without changing how the union will absorb later inputs?
+    /// Comparing the finished types would miss changes to the order or grouping of members.
+    pub(crate) fn ignores(&self, ty: Type<'db>) -> bool {
+        let with = self.clone().add(ty);
+        self.recursively_defined == with.recursively_defined && self.elements == with.elements
     }
 
     /// Maximum size of a literal group before it widens to its instance type.
