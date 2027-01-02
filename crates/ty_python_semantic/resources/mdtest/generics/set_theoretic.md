@@ -879,3 +879,31 @@ def _(
     reveal_type(first)  # revealed: Co[AnyFirst[int]] & Child[object]
     reveal_type(last)  # revealed: Co[AnyLast[int]] & Child[object]
 ```
+
+## Shared intersections in nested generic arguments
+
+An array field can wrap another array field. When the input can also be the original `Field[Any]`,
+the inferred argument contains both a list and an intersection involving the same list. Wrapping it
+again shares the inner intersection across both alternatives. We unroll a few steps of
+[the loop in marshmallow-sqlalchemy](https://github.com/astral-sh/ty/issues/5118) to check the
+inferred type before it widens.
+
+```py
+from typing import Any, Generic, TypeVar, assert_type
+from ty_extensions import Intersection, Top
+
+T = TypeVar("T")
+
+class Field(Generic[T]): ...
+
+class ListField(Field[list[T | None]]):
+    def __init__(self, inner: Field[T] | type[Field[T]]) -> None: ...
+
+Inner = Intersection[Top[list[Any | None]], Any] | list[Any | None]
+Outer = Intersection[Top[list[Inner | None]], Any] | list[Inner | None]
+
+def nest(field: Field[Any], a: bool, b: bool):
+    first = field if a else ListField(field)
+    second = field if b else ListField(first)
+    assert_type(ListField(second), ListField[Outer])
+```
