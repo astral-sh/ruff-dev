@@ -20,8 +20,7 @@ use crate::files::file_root::FileRoots;
 use crate::files::private::FileStatus;
 use crate::source::SourceText;
 use crate::system::{
-    Metadata, SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf,
-    deduplicate_nested_paths,
+    Metadata, PathPrefixes, SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf,
 };
 use crate::vendored::{VendoredPath, VendoredPathBuf};
 use crate::{Db, FxDashMap, vendored};
@@ -272,30 +271,25 @@ impl Files {
         P: AsRef<SystemPath>,
         I: IntoIterator<Item = P>,
     {
-        let current_directory = db.system().current_directory();
-        let paths = deduplicate_nested_paths(
-            paths
-                .into_iter()
-                .map(|path| SystemPath::absolute(path.as_ref(), current_directory)),
-        )
-        .collect::<BTreeSet<_>>();
-
+        let paths = PathPrefixes::new(paths, db.system().current_directory());
         if paths.is_empty() {
             return;
         }
 
+        let mut files = db.files().matching_files(|path| paths.covers(path));
+
+        // Parents are exact matches. Look them up directly instead of testing every known file.
+        // No parent is covered by a prefix because nested prefixes were removed.
         let parents = paths
             .iter()
-            .filter_map(|path| path.parent().map(SystemPath::to_path_buf))
+            .filter_map(SystemPath::parent)
             .collect::<BTreeSet<_>>();
-
-        Self::sync_matching(db, |path| {
-            paths
-                .range(..=path.to_path_buf())
-                .next_back()
-                .is_some_and(|candidate| path.starts_with(candidate.as_path()))
-                || parents.contains(path)
-        });
+        files.extend(
+            parents
+                .into_iter()
+                .filter_map(|parent| db.files().system_by_path.get(parent).map(|entry| *entry)),
+        );
+        Self::sync_files(db, files);
     }
 
     /// Refreshes the state of all known files.
@@ -308,20 +302,21 @@ impl Files {
     /// issuing a system call to get the latest status of each file.
     pub fn sync_all(db: &mut dyn Db) {
         tracing::debug!("Syncing all files");
-        Self::sync_matching(db, |_| true);
+        let files = db.files().matching_files(|_| true);
+        Self::sync_files(db, files);
     }
 
-    fn sync_matching(db: &mut dyn Db, matches: impl Fn(&SystemPath) -> bool) {
+    fn matching_files(&self, matches: impl Fn(&SystemPath) -> bool) -> Vec<File> {
         // A Salsa write waits for snapshots that may need to look up or insert a file
         // in the same shard. Drop the iterator and its shard locks before any writes.
-        let files: Vec<File> = db
-            .files()
-            .system_by_path
+        self.system_by_path
             .iter()
             .filter(|entry| matches(entry.key()))
             .map(|entry| *entry.value())
-            .collect();
+            .collect()
+    }
 
+    fn sync_files(db: &mut dyn Db, files: Vec<File>) {
         for file in files {
             if let Some(path) = file.path(db).as_system_path() {
                 let metadata = db.system().path_metadata(path);
@@ -743,7 +738,7 @@ mod tests {
     use crate::file_revision::FileRevision;
     use crate::files::{File, FileError, system_path_to_file, vendored_path_to_file};
     use crate::source::source_text;
-    use crate::system::{DbWithWritableSystem as _, SystemPath};
+    use crate::system::{DbWithTestSystem as _, DbWithWritableSystem as _, SystemPath};
     use crate::tests::TestDb;
     use crate::vendored::VendoredFileSystemBuilder;
     use zip::CompressionMethod;
@@ -770,6 +765,37 @@ mod tests {
         let test = system_path_to_file(&db, "test.py");
 
         assert_eq!(test, Err(FileError::NotFound));
+    }
+
+    #[test]
+    fn recursive_sync_updates_descendants_and_direct_parents() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.write_files([
+            ("/src/pkg/mod.py", ""),
+            ("/src/pkg_extra.py", ""),
+            ("/src/other.py", ""),
+        ])?;
+        super::system_path_to_directory(&db, "/src").unwrap();
+        let module = system_path_to_file(&db, "/src/pkg/mod.py").unwrap();
+        let sibling = system_path_to_file(&db, "/src/pkg_extra.py").unwrap();
+        let other = system_path_to_file(&db, "/src/other.py").unwrap();
+
+        // Change the file system without notifying the database.
+        let fs = db.memory_file_system();
+        fs.remove_file("/src/pkg/mod.py")?;
+        fs.remove_directory("/src/pkg")?;
+        fs.remove_file("/src/pkg_extra.py")?;
+        fs.remove_file("/src/other.py")?;
+        fs.remove_directory("/src")?;
+
+        super::Files::sync_all_recursive(&mut db, ["/src/pkg/mod.py", "/src/other.py", "/src/pkg"]);
+
+        assert!(!module.exists(&db));
+        assert!(!other.exists(&db));
+        assert!(super::system_path_to_directory(&db, "/src").is_err());
+        // Sharing a parent (or part of a component) doesn't include the sibling.
+        assert!(sibling.exists(&db));
+        Ok(())
     }
 
     #[test]

@@ -947,6 +947,50 @@ impl Borrow<SystemVirtualPath> for SystemVirtualPathBuf {
     }
 }
 
+/// A sorted set of path prefixes with no ancestor-descendant pairs.
+pub struct PathPrefixes(Vec<SystemPathBuf>);
+
+impl PathPrefixes {
+    /// Resolves paths against `cwd` and removes prefixes covered by another prefix.
+    pub fn new<I, P>(paths: I, cwd: &SystemPath) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<SystemPath>,
+    {
+        let absolute = paths
+            .into_iter()
+            .map(|path| SystemPath::absolute(path, cwd));
+        Self(deduplicate_nested_paths(absolute).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &SystemPath> {
+        self.0.iter().map(SystemPathBuf::as_path)
+    }
+
+    /// Returns whether the absolute `path` is one of the prefixes or lies below one.
+    pub fn covers(&self, path: &SystemPath) -> bool {
+        // Paths sort by component, so a prefix and its descendants are contiguous.
+        // Since no prefix covers another, only the last prefix at or before `path` can match.
+        let prefix = match self.0.as_slice() {
+            [] => return false,
+            [only] => only,
+            // Changes often cluster in one directory. Most files then fall on either
+            // side of the changed paths and don't need a binary search.
+            [first, ..] if path < first.as_path() => return false,
+            [.., last] if path >= last.as_path() => last,
+            paths => {
+                let end = paths.partition_point(|prefix| prefix.as_path() <= path);
+                &paths[end - 1]
+            }
+        };
+        path.starts_with(prefix)
+    }
+}
+
 /// Deduplicates identical paths and removes nested paths.
 ///
 /// # Examples
